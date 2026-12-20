@@ -1,0 +1,31 @@
+[package]
+name = "sculta-2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["native", "cli", "bundled-fonts"]
+native = ["sculta-core/native"]
+cli = ["native", "dep:clap"]
+bundled-fonts = ["sculta-scene2d/bundled-fonts"]
+
+[[bin]]
+name = "sculta-2d"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+clap = { workspace = true, optional = true }
+kasuari.workspace = true
+sculta-core = { workspace = true, default-features = false }
+sculta-route = { workspace = true, default-features = false }
+sculta-scene2d = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

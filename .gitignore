@@ -1,0 +1,35 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+
+# Nix & direnv
+/.direnv/
+.envrc.local
+/result
+/result-*
+
+# OS & editors
+.DS_Store
+**/.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Temporary files
+*.tmp
+*.bak
+/tmp/
+
+# Local agent & worktree state
+.gitworktree/
+.t3/
+.claude/.statusline-stats
+.claude/settings.local.json

@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sculta-scene2d",
+    "crates/sculta-route",
+    "crates/sculta-2d",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-only"
+repository = "https://github.com/sculta-variants/sculta-2d"
+publish = false
+
+[workspace.dependencies]
+sculta-core = { git = "https://github.com/sculta-variants/sculta-core.git", branch = "main", default-features = false }
+sculta-scene2d = { path = "crates/sculta-scene2d", default-features = false }
+sculta-route = { path = "crates/sculta-route", default-features = false }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rstar = "0.12"
+kasuari = "0.4.13"
+cosmic-text = { version = "0.19", default-features = false, features = ["swash", "no_std"] }
+usvg = { version = "0.47", default-features = false, features = ["text"] }
+resvg = { version = "0.47", default-features = false, features = ["text"] }
+tiny-skia = "0.12"
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false
