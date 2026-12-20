@@ -9,16 +9,26 @@ use sculta_core::lint::{
 };
 
 use crate::ir::{Scene2D, SceneEdge, SceneNode};
+use crate::render::effective_sublabel_size;
+use crate::theme::ThemeTokens;
 
 const OVERLAP_EPS_AREA: f64 = 0.5;
 const CLIPPING_EPS: f64 = 0.5;
 const NEAR_GAP_MIN: f64 = 0.1;
 const NEAR_GAP_MAX: f64 = 6.0;
-const MIN_LEGIBLE_FONT_SIZE: f64 = 9.0;
-const LARGE_TEXT_THRESHOLD: f64 = 18.0;
+const MIN_LEGIBLE_FONT_PX: f64 = 9.0;
+const LARGE_TEXT_REGULAR_PT: f64 = 18.0;
+const LARGE_TEXT_BOLD_PT: f64 = 14.0;
+const NODE_TITLE_WEIGHT: u16 = 600;
+const SUBLABEL_WEIGHT: u16 = 400;
+const SCENE_LABEL_WEIGHT: u16 = 400;
 
 fn bbox_of(rect: Rect2D) -> [f64; 4] {
     [rect.x0, rect.y0, rect.x1, rect.y1]
+}
+
+fn rect_is_finite(rect: Rect2D) -> bool {
+    rect.x0.is_finite() && rect.y0.is_finite() && rect.x1.is_finite() && rect.y1.is_finite()
 }
 
 fn rect_gap(a: Rect2D, b: Rect2D) -> f64 {
@@ -27,38 +37,157 @@ fn rect_gap(a: Rect2D, b: Rect2D) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
-fn node_is_in_container(scene: &Scene2D, container_id: &str, node_id: &str) -> bool {
-    container_id == node_id || scene.is_ancestor(container_id, node_id)
+fn to_pt(size: f64, units: &str) -> f64 {
+    if units == "pt" { size } else { size * 0.75 }
 }
 
-fn label_owned_or_enclosing(
-    scene: &Scene2D,
-    edge_map: &BTreeMap<&str, &SceneEdge>,
-    owner_id: &str,
-    node: &SceneNode,
-) -> bool {
+fn to_px(size: f64, units: &str) -> f64 {
+    if units == "pt" {
+        size * (4.0 / 3.0)
+    } else {
+        size
+    }
+}
+
+fn is_large_text(size: f64, units: &str, weight: u16) -> bool {
+    let pt = to_pt(size, units);
+    if !pt.is_finite() {
+        return false;
+    }
+    let threshold = if weight >= 700 {
+        LARGE_TEXT_BOLD_PT
+    } else {
+        LARGE_TEXT_REGULAR_PT
+    };
+    pt >= threshold
+}
+
+fn required_contrast(size: f64, units: &str, weight: u16) -> f64 {
+    if is_large_text(size, units, weight) {
+        WCAG_AA_LARGE
+    } else {
+        WCAG_AA_NORMAL
+    }
+}
+
+fn label_owned_or_enclosing(owner_id: &str, node: &SceneNode) -> bool {
     if node.id == owner_id {
         return true;
     }
-    if !node.kind.is_container() {
-        return false;
+    // Exempt Zone/Group body rects from SceneLabel collisions even for cross-boundary edges;
+    // solid nodes (Box/Node/Callout) remain checked.
+    node.kind.is_container()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared text contrast, CVD, and legibility check for nodes, sublabels, and standalone labels"
+)]
+fn check_text_accessibility(
+    diagnostics: &mut Vec<Diagnostic>,
+    target: &str,
+    descriptor: &str,
+    line: Option<u32>,
+    bbox: Option<[f64; 4]>,
+    fg: [u8; 3],
+    bg: [u8; 3],
+    font_size: f64,
+    weight: u16,
+    units: &str,
+    contrast_hint: &str,
+    cvd_hint: &str,
+    legibility_hint: &str,
+) {
+    let required = required_contrast(font_size, units, weight);
+    let ratio = contrast_ratio(fg, bg);
+    if ratio < required {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Contrast,
+            severity: Severity::Error,
+            target: Some(target.to_owned()),
+            location: Some(Location {
+                page: None,
+                line,
+                bbox,
+            }),
+            message: format!(
+                "{descriptor} text contrast {ratio:.2}:1 is below WCAG AA floor {required:.1}:1."
+            ),
+            measured: Some(ratio),
+            limit: Some(required),
+            hint: Some(contrast_hint.to_owned()),
+        });
     }
-    if scene.is_ancestor(&node.id, owner_id) {
-        return true;
+
+    let cvd_min = min_cvd_contrast_ratio(fg, bg);
+    if cvd_min < WCAG_AA_LARGE {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::PerceptualEncoding,
+            severity: Severity::Warning,
+            target: Some(target.to_owned()),
+            location: Some(Location {
+                page: None,
+                line,
+                bbox,
+            }),
+            message: format!(
+                "{descriptor} minimum CVD contrast {cvd_min:.2}:1 falls below {WCAG_AA_LARGE:.1}:1."
+            ),
+            measured: Some(cvd_min),
+            limit: Some(WCAG_AA_LARGE),
+            hint: Some(cvd_hint.to_owned()),
+        });
     }
-    if let Some(edge) = edge_map.get(owner_id)
-        && node_is_in_container(scene, &node.id, &edge.source_id)
-        && node_is_in_container(scene, &node.id, &edge.target_id)
-    {
-        return true;
+
+    let px = to_px(font_size, units);
+    if !px.is_finite() || px < MIN_LEGIBLE_FONT_PX {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Legibility,
+            severity: Severity::Warning,
+            target: Some(target.to_owned()),
+            location: Some(Location {
+                page: None,
+                line,
+                bbox,
+            }),
+            message: format!(
+                "{descriptor} font size {px:.1}px is below legibility floor {MIN_LEGIBLE_FONT_PX:.1}px."
+            ),
+            measured: px.is_finite().then_some(px),
+            limit: Some(MIN_LEGIBLE_FONT_PX),
+            hint: Some(legibility_hint.to_owned()),
+        });
     }
-    false
 }
 
 /// Runs universal spatial, clipping, contrast, legibility, near-gap, and CVD checks on `scene`.
 #[must_use]
 pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let tokens = ThemeTokens::for_theme(scene.theme);
+
+    let canvas_valid = scene.width.is_finite()
+        && scene.height.is_finite()
+        && scene.width > 0.0
+        && scene.height > 0.0;
+    let pad_valid = scene.canvas_pad.is_finite() && scene.canvas_pad >= 0.0;
+    if !canvas_valid || !pad_valid {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Clipping,
+            severity: Severity::Error,
+            target: Some(String::from("canvas")),
+            location: None,
+            message: format!(
+                "Canvas dimensions/padding must be finite and valid (width={}, height={}, canvas_pad={}).",
+                scene.width, scene.height, scene.canvas_pad
+            ),
+            measured: None,
+            limit: None,
+            hint: Some(String::from(
+                "Set finite positive canvas width/height and non-negative finite canvas_pad.",
+            )),
+        });
+    }
     let canvas_rect = Rect2D::new(0.0, 0.0, scene.width, scene.height);
 
     let mut nodes_sorted: Vec<&SceneNode> = scene.nodes.iter().collect();
@@ -66,11 +195,10 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
 
     let node_map: BTreeMap<&str, &SceneNode> =
         nodes_sorted.iter().map(|n| (n.id.as_str(), *n)).collect();
-    let edge_map: BTreeMap<&str, &SceneEdge> =
-        scene.edges.iter().map(|e| (e.id.as_str(), e)).collect();
 
     let node_items: Vec<SpatialItem<String>> = nodes_sorted
         .iter()
+        .filter(|n| rect_is_finite(n.rect))
         .map(|n| SpatialItem {
             id: n.id.clone(),
             rect: n.rect,
@@ -116,6 +244,7 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
 
     let label_items: Vec<SpatialItem<String>> = labels_sorted
         .iter()
+        .filter(|l| rect_is_finite(l.rect))
         .map(|l| SpatialItem {
             id: l.id.clone(),
             rect: l.rect,
@@ -152,9 +281,12 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
         });
     }
 
-    // 3. Label-on-unrelated-node COLLISION (error) using R-tree lookup.
+    // 3. Label-on-unrelated-solid-node COLLISION (error) using R-tree lookup.
     let node_tree = RTree::bulk_load(node_items.clone());
     for label in &labels_sorted {
+        if !rect_is_finite(label.rect) {
+            continue;
+        }
         let env = AABB::from_corners(
             [label.rect.x0, label.rect.y0],
             [label.rect.x1, label.rect.y1],
@@ -164,7 +296,7 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
             let Some(node) = node_map.get(candidate.id.as_str()) else {
                 continue;
             };
-            if label_owned_or_enclosing(scene, &edge_map, &label.owner_id, node) {
+            if label_owned_or_enclosing(&label.owner_id, node) {
                 continue;
             }
             let area = label.rect.intersection_area(&node.rect);
@@ -198,11 +330,13 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     }
 
     // 4. Artboard CLIPPING (error), 5. CONTRAST (error), 6. LEGIBILITY (warning),
-    //    8. PERCEPTUAL_ENCODING (warning) for nodes.
+    //    8. PERCEPTUAL_ENCODING (warning) for nodes and rendered sublabels.
     for node in &nodes_sorted {
         let line = (node.provenance.span.line > 0).then_some(node.provenance.span.line);
-        let overflow = Rect2D::overflow_amount(node.rect, canvas_rect);
-        if overflow > CLIPPING_EPS {
+        let finite_rect = rect_is_finite(node.rect);
+        let bbox = finite_rect.then(|| bbox_of(node.rect));
+
+        if !finite_rect {
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Clipping,
                 severity: Severity::Error,
@@ -210,88 +344,137 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                 location: Some(Location {
                     page: None,
                     line,
-                    bbox: Some(bbox_of(node.rect)),
+                    bbox: None,
+                }),
+                message: format!("Node `{}` has non-finite bounding coordinates.", node.id),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Ensure all node rectangle coordinates are finite numbers.",
+                )),
+            });
+        } else if canvas_valid {
+            let overflow = Rect2D::overflow_amount(node.rect, canvas_rect);
+            if overflow > CLIPPING_EPS {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Clipping,
+                    severity: Severity::Error,
+                    target: Some(node.id.clone()),
+                    location: Some(Location {
+                        page: None,
+                        line,
+                        bbox,
+                    }),
+                    message: format!(
+                        "Node `{}` extends {overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
+                        node.id, scene.width, scene.height
+                    ),
+                    measured: Some(overflow),
+                    limit: Some(CLIPPING_EPS),
+                    hint: Some(String::from(
+                        "Expand canvas dimensions or move node inward.",
+                    )),
+                });
+            }
+        }
+
+        check_text_accessibility(
+            &mut diagnostics,
+            &node.id,
+            &format!("Node `{}`", node.id),
+            line,
+            bbox,
+            node.text_color,
+            node.fill,
+            node.font_size,
+            NODE_TITLE_WEIGHT,
+            &scene.units,
+            "Use a theme palette token pair with higher luminance contrast.",
+            "Increase lightness separation rather than relying on hue alone.",
+            "Increase font size to at least 9.0px.",
+        );
+
+        if node.sublabel.as_deref().is_some_and(|s| !s.is_empty()) {
+            let sub_size = effective_sublabel_size(node.font_size);
+            let sub_target = format!("{}.sublabel", node.id);
+            check_text_accessibility(
+                &mut diagnostics,
+                &sub_target,
+                &format!("Node `{}` sublabel", node.id),
+                line,
+                bbox,
+                tokens.muted_ink,
+                node.fill,
+                sub_size,
+                SUBLABEL_WEIGHT,
+                &scene.units,
+                "Choose a node fill with higher luminance contrast against muted_ink.",
+                "Increase lightness separation between muted_ink and the node fill.",
+                "Increase sublabel font size to at least 9.0px.",
+            );
+        }
+    }
+
+    // Routed edges: finite vertices and canvas-bounds CLIPPING (error).
+    let mut edges_sorted: Vec<&SceneEdge> = scene.edges.iter().collect();
+    edges_sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    for edge in edges_sorted {
+        let line = (edge.provenance.span.line > 0).then_some(edge.provenance.span.line);
+        let mut non_finite = false;
+        let mut max_overflow = 0.0_f64;
+        let mut worst_pt: Option<[f64; 2]> = None;
+
+        for &pt in &edge.points {
+            if !pt[0].is_finite() || !pt[1].is_finite() {
+                non_finite = true;
+                break;
+            }
+            if canvas_valid {
+                let ox = (-pt[0]).max(pt[0] - scene.width).max(0.0);
+                let oy = (-pt[1]).max(pt[1] - scene.height).max(0.0);
+                let overflow = ox.max(oy);
+                if overflow > max_overflow {
+                    max_overflow = overflow;
+                    worst_pt = Some(pt);
+                }
+            }
+        }
+
+        if non_finite {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Clipping,
+                severity: Severity::Error,
+                target: Some(edge.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox: None,
+                }),
+                message: format!("Edge `{}` contains non-finite vertex coordinates.", edge.id),
+                measured: None,
+                limit: None,
+                hint: Some(String::from("Ensure all routed edge vertices are finite.")),
+            });
+        } else if max_overflow > CLIPPING_EPS {
+            let bbox = worst_pt.map(|pt| [pt[0], pt[1], pt[0], pt[1]]);
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Clipping,
+                severity: Severity::Error,
+                target: Some(edge.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox,
                 }),
                 message: format!(
-                    "Node `{}` extends {overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
-                    node.id, scene.width, scene.height
+                    "Edge `{}` extends {max_overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
+                    edge.id, scene.width, scene.height
                 ),
-                measured: Some(overflow),
+                measured: Some(max_overflow),
                 limit: Some(CLIPPING_EPS),
                 hint: Some(String::from(
-                    "Expand canvas dimensions or move node inward.",
+                    "Expand canvas dimensions or adjust node placement/routing.",
                 )),
-            });
-        }
-
-        let required = if node.font_size >= LARGE_TEXT_THRESHOLD {
-            WCAG_AA_LARGE
-        } else {
-            WCAG_AA_NORMAL
-        };
-        let ratio = contrast_ratio(node.text_color, node.fill);
-        if ratio < required {
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::Contrast,
-                severity: Severity::Error,
-                target: Some(node.id.clone()),
-                location: Some(Location {
-                    page: None,
-                    line,
-                    bbox: Some(bbox_of(node.rect)),
-                }),
-                message: format!(
-                    "Node `{}` text contrast {ratio:.2}:1 is below WCAG AA floor {required:.1}:1.",
-                    node.id
-                ),
-                measured: Some(ratio),
-                limit: Some(required),
-                hint: Some(String::from(
-                    "Use a theme palette token pair with higher luminance contrast.",
-                )),
-            });
-        }
-
-        let cvd_min = min_cvd_contrast_ratio(node.text_color, node.fill);
-        if cvd_min < WCAG_AA_LARGE {
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::PerceptualEncoding,
-                severity: Severity::Warning,
-                target: Some(node.id.clone()),
-                location: Some(Location {
-                    page: None,
-                    line,
-                    bbox: Some(bbox_of(node.rect)),
-                }),
-                message: format!(
-                    "Node `{}` minimum CVD contrast {cvd_min:.2}:1 falls below {:.1}:1.",
-                    node.id, WCAG_AA_LARGE
-                ),
-                measured: Some(cvd_min),
-                limit: Some(WCAG_AA_LARGE),
-                hint: Some(String::from(
-                    "Increase lightness separation rather than relying on hue alone.",
-                )),
-            });
-        }
-
-        if node.font_size < MIN_LEGIBLE_FONT_SIZE {
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::Legibility,
-                severity: Severity::Warning,
-                target: Some(node.id.clone()),
-                location: Some(Location {
-                    page: None,
-                    line,
-                    bbox: Some(bbox_of(node.rect)),
-                }),
-                message: format!(
-                    "Node `{}` font size {:.1} is below legibility floor {MIN_LEGIBLE_FONT_SIZE:.1}.",
-                    node.id, node.font_size
-                ),
-                measured: Some(node.font_size),
-                limit: Some(MIN_LEGIBLE_FONT_SIZE),
-                hint: Some(String::from("Increase font size to at least 9.0.")),
             });
         }
     }
@@ -299,8 +482,10 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     // Labels: CLIPPING, CONTRAST, PERCEPTUAL_ENCODING, LEGIBILITY.
     for label in &labels_sorted {
         let line = (label.provenance.span.line > 0).then_some(label.provenance.span.line);
-        let overflow = Rect2D::overflow_amount(label.rect, canvas_rect);
-        if overflow > CLIPPING_EPS {
+        let finite_rect = rect_is_finite(label.rect);
+        let bbox = finite_rect.then(|| bbox_of(label.rect));
+
+        if !finite_rect {
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Clipping,
                 severity: Severity::Error,
@@ -308,90 +493,55 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                 location: Some(Location {
                     page: None,
                     line,
-                    bbox: Some(bbox_of(label.rect)),
+                    bbox: None,
                 }),
-                message: format!(
-                    "Label `{}` extends {overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
-                    label.id, scene.width, scene.height
-                ),
-                measured: Some(overflow),
-                limit: Some(CLIPPING_EPS),
+                message: format!("Label `{}` has non-finite bounding coordinates.", label.id),
+                measured: None,
+                limit: None,
                 hint: Some(String::from(
-                    "Expand canvas dimensions or adjust label placement.",
+                    "Ensure all label rectangle coordinates are finite numbers.",
                 )),
             });
+        } else if canvas_valid {
+            let overflow = Rect2D::overflow_amount(label.rect, canvas_rect);
+            if overflow > CLIPPING_EPS {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Clipping,
+                    severity: Severity::Error,
+                    target: Some(label.id.clone()),
+                    location: Some(Location {
+                        page: None,
+                        line,
+                        bbox,
+                    }),
+                    message: format!(
+                        "Label `{}` extends {overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
+                        label.id, scene.width, scene.height
+                    ),
+                    measured: Some(overflow),
+                    limit: Some(CLIPPING_EPS),
+                    hint: Some(String::from(
+                        "Expand canvas dimensions or adjust label placement.",
+                    )),
+                });
+            }
         }
 
-        let required = if label.font_size >= LARGE_TEXT_THRESHOLD {
-            WCAG_AA_LARGE
-        } else {
-            WCAG_AA_NORMAL
-        };
-        let ratio = contrast_ratio(label.color, label.bg_color);
-        if ratio < required {
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::Contrast,
-                severity: Severity::Error,
-                target: Some(label.id.clone()),
-                location: Some(Location {
-                    page: None,
-                    line,
-                    bbox: Some(bbox_of(label.rect)),
-                }),
-                message: format!(
-                    "Label `{}` text contrast {ratio:.2}:1 is below WCAG AA floor {required:.1}:1.",
-                    label.id
-                ),
-                measured: Some(ratio),
-                limit: Some(required),
-                hint: Some(String::from(
-                    "Use a darker ink or brighter background pill for the label.",
-                )),
-            });
-        }
-
-        let cvd_min = min_cvd_contrast_ratio(label.color, label.bg_color);
-        if cvd_min < WCAG_AA_LARGE {
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::PerceptualEncoding,
-                severity: Severity::Warning,
-                target: Some(label.id.clone()),
-                location: Some(Location {
-                    page: None,
-                    line,
-                    bbox: Some(bbox_of(label.rect)),
-                }),
-                message: format!(
-                    "Label `{}` minimum CVD contrast {cvd_min:.2}:1 falls below {:.1}:1.",
-                    label.id, WCAG_AA_LARGE
-                ),
-                measured: Some(cvd_min),
-                limit: Some(WCAG_AA_LARGE),
-                hint: Some(String::from(
-                    "Ensure label foreground/background maintain luminance contrast under CVD.",
-                )),
-            });
-        }
-
-        if label.font_size < MIN_LEGIBLE_FONT_SIZE {
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::Legibility,
-                severity: Severity::Warning,
-                target: Some(label.id.clone()),
-                location: Some(Location {
-                    page: None,
-                    line,
-                    bbox: Some(bbox_of(label.rect)),
-                }),
-                message: format!(
-                    "Label `{}` font size {:.1} is below legibility floor {MIN_LEGIBLE_FONT_SIZE:.1}.",
-                    label.id, label.font_size
-                ),
-                measured: Some(label.font_size),
-                limit: Some(MIN_LEGIBLE_FONT_SIZE),
-                hint: Some(String::from("Increase label font size to at least 9.0.")),
-            });
-        }
+        check_text_accessibility(
+            &mut diagnostics,
+            &label.id,
+            &format!("Label `{}`", label.id),
+            line,
+            bbox,
+            label.color,
+            label.bg_color,
+            label.font_size,
+            SCENE_LABEL_WEIGHT,
+            &scene.units,
+            "Use a darker ink or brighter background pill for the label.",
+            "Ensure label foreground/background maintain luminance contrast under CVD.",
+            "Increase label font size to at least 9.0px.",
+        );
     }
 
     // 7. NEAR_GAP (warning): non-ancestor, non-overlapping sibling nodes with gap in (0.1, 6.0).

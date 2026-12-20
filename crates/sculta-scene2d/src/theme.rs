@@ -195,10 +195,10 @@ impl ThemeTokens {
     }
 }
 
-/// Formats an 8-bit RGB triplet as an uppercase `#RRGGBB` hex color string.
+/// Formats an 8-bit RGB triplet as a lowercase `#rrggbb` hex color string.
 #[must_use]
 pub fn hex_rgb(rgb: [u8; 3]) -> String {
     let mut out = String::with_capacity(7);
-    let _ = write!(out, "#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+    let _ = write!(out, "#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
     out
 }

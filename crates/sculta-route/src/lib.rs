@@ -194,37 +194,61 @@ impl EdgeRouter for OrthogonalStubRouter {
             } else {
                 let s_side = classify_side(req.source.normal);
                 let t_side = classify_side(req.target.normal);
-                let s_normal = s_side.outward_normal();
-                let t_normal = t_side.outward_normal();
 
-                let s_stub = if s_side == PortSide::Center {
-                    p_src
+                if is_center_collinear_in_front(p_src, s_side, p_dst, t_side) {
+                    vec![p_src, p_dst]
+                } else if let Some(corner) =
+                    perpendicular_stub_corner(p_src, s_side, p_dst, t_side, stub_len)
+                {
+                    vec![p_src, corner, p_dst]
                 } else {
-                    [
-                        p_src[0] + s_normal[0] * stub_len,
-                        p_src[1] + s_normal[1] * stub_len,
-                    ]
-                };
-                let t_stub = if t_side == PortSide::Center {
-                    p_dst
-                } else {
-                    [
-                        p_dst[0] + t_normal[0] * stub_len,
-                        p_dst[1] + t_normal[1] * stub_len,
-                    ]
-                };
+                    let s_normal = s_side.outward_normal();
+                    let t_normal = t_side.outward_normal();
+                    let eff_stub = match (s_side, t_side) {
+                        (PortSide::East, PortSide::West) => {
+                            facing_stub_len(stub_len, p_dst[0] - p_src[0], p_dst[1] - p_src[1])
+                        }
+                        (PortSide::West, PortSide::East) => {
+                            facing_stub_len(stub_len, p_src[0] - p_dst[0], p_dst[1] - p_src[1])
+                        }
+                        (PortSide::South, PortSide::North) => {
+                            facing_stub_len(stub_len, p_dst[1] - p_src[1], p_dst[0] - p_src[0])
+                        }
+                        (PortSide::North, PortSide::South) => {
+                            facing_stub_len(stub_len, p_src[1] - p_dst[1], p_dst[0] - p_src[0])
+                        }
+                        _ => stub_len,
+                    };
 
-                let mut pts = Vec::with_capacity(6);
-                pts.push(p_src);
-                if s_side != PortSide::Center {
-                    pts.push(s_stub);
+                    let s_stub = if s_side == PortSide::Center {
+                        p_src
+                    } else {
+                        [
+                            p_src[0] + s_normal[0] * eff_stub,
+                            p_src[1] + s_normal[1] * eff_stub,
+                        ]
+                    };
+                    let t_stub = if t_side == PortSide::Center {
+                        p_dst
+                    } else {
+                        [
+                            p_dst[0] + t_normal[0] * eff_stub,
+                            p_dst[1] + t_normal[1] * eff_stub,
+                        ]
+                    };
+
+                    let mut pts = Vec::with_capacity(6);
+                    pts.push(p_src);
+                    if s_side != PortSide::Center {
+                        pts.push(s_stub);
+                    }
+                    append_orthogonal_join(&mut pts, s_stub, s_side, t_stub, t_side, detour);
+                    if t_side != PortSide::Center {
+                        pts.push(t_stub);
+                    }
+                    pts.push(p_dst);
+                    pts
                 }
-                append_orthogonal_join(&mut pts, s_stub, s_side, t_stub, t_side, detour);
-                if t_side != PortSide::Center {
-                    pts.push(t_stub);
-                }
-                pts.push(p_dst);
-                pts
             };
 
             polylines.push(simplify_orthogonal(&raw));
@@ -609,7 +633,7 @@ fn append_orthogonal_join(
                 pts.push([s_stub[0], lane_y]);
                 pts.push([t_stub[0], lane_y]);
             } else {
-                pts.push([s_stub[0], t_stub[1]]);
+                pts.push([t_stub[0], s_stub[1]]);
             }
         }
         (PortSide::Center, t @ (PortSide::North | PortSide::South)) => {
@@ -623,7 +647,7 @@ fn append_orthogonal_join(
                 pts.push([lane_x, s_stub[1]]);
                 pts.push([lane_x, t_stub[1]]);
             } else {
-                pts.push([t_stub[0], s_stub[1]]);
+                pts.push([s_stub[0], t_stub[1]]);
             }
         }
         (s @ (PortSide::East | PortSide::West), PortSide::Center) => {
@@ -654,6 +678,71 @@ fn append_orthogonal_join(
                 pts.push([t_stub[0], s_stub[1]]);
             }
         }
+    }
+}
+
+fn facing_stub_len(stub_len: f64, forward_gap: f64, perp_gap: f64) -> f64 {
+    if forward_gap > 0.0 || (forward_gap.abs() <= EPS && perp_gap.abs() <= EPS) {
+        stub_len.min(forward_gap.max(0.0) * 0.5)
+    } else {
+        stub_len
+    }
+}
+
+fn is_center_collinear_in_front(
+    p_src: [f64; 2],
+    s_side: PortSide,
+    p_dst: [f64; 2],
+    t_side: PortSide,
+) -> bool {
+    match (s_side, t_side) {
+        (PortSide::Center, t) if t != PortSide::Center => {
+            let n = t.outward_normal();
+            let rel = [p_src[0] - p_dst[0], p_src[1] - p_dst[1]];
+            cross2(rel, n).abs() <= EPS && dot2(rel, n) >= -EPS
+        }
+        (s, PortSide::Center) if s != PortSide::Center => {
+            let n = s.outward_normal();
+            let rel = [p_dst[0] - p_src[0], p_dst[1] - p_src[1]];
+            cross2(rel, n).abs() <= EPS && dot2(rel, n) >= -EPS
+        }
+        _ => false,
+    }
+}
+
+fn perpendicular_stub_corner(
+    p_src: [f64; 2],
+    s_side: PortSide,
+    p_dst: [f64; 2],
+    t_side: PortSide,
+    stub_len: f64,
+) -> Option<[f64; 2]> {
+    match (s_side, t_side) {
+        (s @ (PortSide::East | PortSide::West), t @ (PortSide::North | PortSide::South)) => {
+            let s_nx = s.outward_normal()[0];
+            let t_ny = t.outward_normal()[1];
+            let s_dist = (p_dst[0] - p_src[0]) * s_nx;
+            let t_dist = (p_src[1] - p_dst[1]) * t_ny;
+            if s_dist > EPS && s_dist <= stub_len + EPS && t_dist > EPS && t_dist <= stub_len + EPS
+            {
+                Some([p_dst[0], p_src[1]])
+            } else {
+                None
+            }
+        }
+        (s @ (PortSide::North | PortSide::South), t @ (PortSide::East | PortSide::West)) => {
+            let s_ny = s.outward_normal()[1];
+            let t_nx = t.outward_normal()[0];
+            let s_dist = (p_dst[1] - p_src[1]) * s_ny;
+            let t_dist = (p_src[0] - p_dst[0]) * t_nx;
+            if s_dist > EPS && s_dist <= stub_len + EPS && t_dist > EPS && t_dist <= stub_len + EPS
+            {
+                Some([p_src[0], p_dst[1]])
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1170,5 +1259,450 @@ mod tests {
         let ranks = DummySeeder.assign_ranks(&["a".to_owned(), "b".to_owned()], &[]);
         assert_eq!(ranks.get("a"), Some(&0));
         assert_eq!(ranks.get("b"), Some(&1));
+    }
+
+    fn point_on_orthogonal_segment(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+        if (a[0] - b[0]).abs() <= EPS {
+            let lo = a[1].min(b[1]) - EPS;
+            let hi = a[1].max(b[1]) + EPS;
+            (pt[0] - a[0]).abs() <= EPS && pt[1] >= lo && pt[1] <= hi
+        } else if (a[1] - b[1]).abs() <= EPS {
+            let lo = a[0].min(b[0]) - EPS;
+            let hi = a[0].max(b[0]) + EPS;
+            (pt[1] - a[1]).abs() <= EPS && pt[0] >= lo && pt[0] <= hi
+        } else {
+            false
+        }
+    }
+
+    fn assert_no_immediate_reversals(points: &[[f64; 2]]) {
+        for win in points.windows(3) {
+            let d1 = [win[1][0] - win[0][0], win[1][1] - win[0][1]];
+            let d2 = [win[2][0] - win[1][0], win[2][1] - win[1][1]];
+            let len1 = hypot(d1[0], d1[1]);
+            let len2 = hypot(d2[0], d2[1]);
+            if len1 <= EPS || len2 <= EPS {
+                continue;
+            }
+            let dot_norm = dot2(d1, d2) / (len1 * len2);
+            assert!(
+                dot_norm >= -EPS,
+                "immediate reversal at {:?} (dot_norm={dot_norm}) in {points:?}",
+                win[1]
+            );
+        }
+    }
+
+    fn assert_no_early_endpoint_visit(points: &[[f64; 2]], src: [f64; 2], dst: [f64; 2]) {
+        let seg_count = points.len().saturating_sub(1);
+        for (i, seg) in points.windows(2).enumerate() {
+            if i > 0 {
+                assert!(
+                    !point_on_orthogonal_segment(src, seg[0], seg[1]),
+                    "route revisits source {src:?} on segment {i} ({seg:?}) in {points:?}"
+                );
+            }
+            if i + 1 < seg_count {
+                assert!(
+                    !point_on_orthogonal_segment(dst, seg[0], seg[1]),
+                    "route visits destination {dst:?} early on segment {i} ({seg:?}) in {points:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_no_self_overlap(points: &[[f64; 2]]) {
+        if points.len() < 4 {
+            return;
+        }
+        let segs: Vec<[[f64; 2]; 2]> = points.windows(2).map(|w| [w[0], w[1]]).collect();
+        for i in 0..segs.len() {
+            for j in (i + 2)..segs.len() {
+                let a = segs[i];
+                let b = segs[j];
+                assert!(
+                    !segments_properly_cross(a[0], a[1], b[0], b[1]),
+                    "self-crossing between segments {i} ({a:?}) and {j} ({b:?}) in {points:?}"
+                );
+                let a_horiz = (a[0][1] - a[1][1]).abs() <= EPS;
+                let b_horiz = (b[0][1] - b[1][1]).abs() <= EPS;
+                if a_horiz && b_horiz && (a[0][1] - b[0][1]).abs() <= EPS {
+                    let lo = a[0][0].min(a[1][0]).max(b[0][0].min(b[1][0]));
+                    let hi = a[0][0].max(a[1][0]).min(b[0][0].max(b[1][0]));
+                    assert!(
+                        hi - lo <= EPS,
+                        "horizontal self-overlap between segments {i} ({a:?}) and {j} ({b:?}) in {points:?}"
+                    );
+                }
+                let a_vert = (a[0][0] - a[1][0]).abs() <= EPS;
+                let b_vert = (b[0][0] - b[1][0]).abs() <= EPS;
+                if a_vert && b_vert && (a[0][0] - b[0][0]).abs() <= EPS {
+                    let lo = a[0][1].min(a[1][1]).max(b[0][1].min(b[1][1]));
+                    let hi = a[0][1].max(a[1][1]).min(b[0][1].max(b[1][1]));
+                    assert!(
+                        hi - lo <= EPS,
+                        "vertical self-overlap between segments {i} ({a:?}) and {j} ({b:?}) in {points:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn router_center_to_cardinal_wrong_side_all_orientations() {
+        let router = OrthogonalStubRouter;
+        let cfg = RouteConfig::default();
+
+        // Exact Critic P2 reproduction example.
+        let exact = router.route_all(
+            &[],
+            &[req(
+                "critic_p2",
+                anchor("s", PortSide::Center, [0.0, 0.0]),
+                anchor("t", PortSide::East, [100.0, 50.0]),
+                true,
+            )],
+            &cfg,
+        );
+        assert_eq!(
+            exact[0].points,
+            vec![[0.0, 0.0], [118.0, 0.0], [118.0, 50.0], [100.0, 50.0]]
+        );
+
+        let detour = cfg.clearance.max(MIN_WRAP_DETOUR);
+        let cases = [
+            // (side, target, non-collinear behind source, collinear behind source, in-front source inside stub)
+            (
+                PortSide::East,
+                [100.0, 50.0],
+                [0.0, 0.0],
+                [0.0, 50.0],
+                [110.0, 50.0],
+            ),
+            (
+                PortSide::West,
+                [100.0, 50.0],
+                [200.0, 0.0],
+                [200.0, 50.0],
+                [90.0, 50.0],
+            ),
+            (
+                PortSide::South,
+                [100.0, 50.0],
+                [50.0, -50.0],
+                [100.0, -50.0],
+                [100.0, 60.0],
+            ),
+            (
+                PortSide::North,
+                [100.0, 50.0],
+                [50.0, 150.0],
+                [100.0, 150.0],
+                [100.0, 40.0],
+            ),
+        ];
+
+        for (t_side, dst, src_non_col, src_col, src_in_front) in cases {
+            let n = t_side.outward_normal();
+            let t_stub = [dst[0] + n[0] * cfg.stub_len, dst[1] + n[1] * cfg.stub_len];
+
+            // Non-collinear wrong-side: turn onto outer stub coordinate first, then enter t_stub -> t.
+            let out_nc = router.route_all(
+                &[],
+                &[req(
+                    "nc",
+                    anchor("s", PortSide::Center, src_non_col),
+                    anchor("t", t_side, dst),
+                    true,
+                )],
+                &cfg,
+            );
+            let pts_nc = &out_nc[0].points;
+            assert_strictly_orthogonal(pts_nc);
+            assert_exit_and_entry_normals(pts_nc, PortSide::Center, t_side);
+            assert_no_immediate_reversals(pts_nc);
+            assert_no_early_endpoint_visit(pts_nc, src_non_col, dst);
+            assert_no_self_overlap(pts_nc);
+            assert_eq!(pts_nc.len(), 4, "{t_side:?} non-collinear: {pts_nc:?}");
+            assert_eq!(pts_nc[2], t_stub, "{t_side:?} non-collinear stub");
+
+            // Collinear wrong-side: detour perpendicular by clearance.max(24.0), run to outer stub, enter t_stub -> t.
+            let out_col = router.route_all(
+                &[],
+                &[req(
+                    "col",
+                    anchor("s", PortSide::Center, src_col),
+                    anchor("t", t_side, dst),
+                    true,
+                )],
+                &cfg,
+            );
+            let pts_col = &out_col[0].points;
+            assert_strictly_orthogonal(pts_col);
+            assert_exit_and_entry_normals(pts_col, PortSide::Center, t_side);
+            assert_no_immediate_reversals(pts_col);
+            assert_no_early_endpoint_visit(pts_col, src_col, dst);
+            assert_no_self_overlap(pts_col);
+            assert_eq!(pts_col.len(), 5, "{t_side:?} collinear: {pts_col:?}");
+            let perp_shift = match t_side {
+                PortSide::East | PortSide::West => (pts_col[1][1] - src_col[1]).abs(),
+                PortSide::North | PortSide::South => (pts_col[1][0] - src_col[0]).abs(),
+                PortSide::Center => unreachable!(),
+            };
+            assert!(
+                (perp_shift - detour).abs() <= EPS,
+                "{t_side:?} expected detour {detour}, got {perp_shift} in {pts_col:?}"
+            );
+
+            // Collinear in-front (between t and t_stub): straight without overshooting t_stub.
+            let out_front = router.route_all(
+                &[],
+                &[req(
+                    "front",
+                    anchor("s", PortSide::Center, src_in_front),
+                    anchor("t", t_side, dst),
+                    true,
+                )],
+                &cfg,
+            );
+            let pts_front = &out_front[0].points;
+            assert_eq!(pts_front, &vec![src_in_front, dst]);
+            assert_exit_and_entry_normals(pts_front, PortSide::Center, t_side);
+            assert_no_immediate_reversals(pts_front);
+            assert_no_early_endpoint_visit(pts_front, src_in_front, dst);
+        }
+    }
+
+    #[test]
+    fn router_cardinal_to_center_wrong_side_all_orientations() {
+        let router = OrthogonalStubRouter;
+        let cfg = RouteConfig::default();
+        let detour = cfg.clearance.max(MIN_WRAP_DETOUR);
+
+        let cases = [
+            // (side, source, non-collinear behind target, collinear behind target, in-front target inside stub)
+            (
+                PortSide::East,
+                [100.0, 50.0],
+                [0.0, 0.0],
+                [0.0, 50.0],
+                [110.0, 50.0],
+            ),
+            (
+                PortSide::West,
+                [100.0, 50.0],
+                [200.0, 0.0],
+                [200.0, 50.0],
+                [90.0, 50.0],
+            ),
+            (
+                PortSide::South,
+                [100.0, 50.0],
+                [50.0, -50.0],
+                [100.0, -50.0],
+                [100.0, 60.0],
+            ),
+            (
+                PortSide::North,
+                [100.0, 50.0],
+                [50.0, 150.0],
+                [100.0, 150.0],
+                [100.0, 40.0],
+            ),
+        ];
+
+        for (s_side, src, dst_non_col, dst_col, dst_in_front) in cases {
+            let n = s_side.outward_normal();
+            let s_stub = [src[0] + n[0] * cfg.stub_len, src[1] + n[1] * cfg.stub_len];
+
+            let out_nc = router.route_all(
+                &[],
+                &[req(
+                    "nc",
+                    anchor("s", s_side, src),
+                    anchor("t", PortSide::Center, dst_non_col),
+                    true,
+                )],
+                &cfg,
+            );
+            let pts_nc = &out_nc[0].points;
+            assert_strictly_orthogonal(pts_nc);
+            assert_exit_and_entry_normals(pts_nc, s_side, PortSide::Center);
+            assert_no_immediate_reversals(pts_nc);
+            assert_no_early_endpoint_visit(pts_nc, src, dst_non_col);
+            assert_no_self_overlap(pts_nc);
+            assert_eq!(pts_nc.len(), 4, "{s_side:?} non-collinear: {pts_nc:?}");
+            assert_eq!(pts_nc[1], s_stub, "{s_side:?} non-collinear stub");
+
+            let out_col = router.route_all(
+                &[],
+                &[req(
+                    "col",
+                    anchor("s", s_side, src),
+                    anchor("t", PortSide::Center, dst_col),
+                    true,
+                )],
+                &cfg,
+            );
+            let pts_col = &out_col[0].points;
+            assert_strictly_orthogonal(pts_col);
+            assert_exit_and_entry_normals(pts_col, s_side, PortSide::Center);
+            assert_no_immediate_reversals(pts_col);
+            assert_no_early_endpoint_visit(pts_col, src, dst_col);
+            assert_no_self_overlap(pts_col);
+            assert_eq!(pts_col.len(), 5, "{s_side:?} collinear: {pts_col:?}");
+            let perp_shift = match s_side {
+                PortSide::East | PortSide::West => (pts_col[2][1] - src[1]).abs(),
+                PortSide::North | PortSide::South => (pts_col[2][0] - src[0]).abs(),
+                PortSide::Center => unreachable!(),
+            };
+            assert!(
+                (perp_shift - detour).abs() <= EPS,
+                "{s_side:?} expected detour {detour}, got {perp_shift} in {pts_col:?}"
+            );
+
+            let out_front = router.route_all(
+                &[],
+                &[req(
+                    "front",
+                    anchor("s", s_side, src),
+                    anchor("t", PortSide::Center, dst_in_front),
+                    true,
+                )],
+                &cfg,
+            );
+            let pts_front = &out_front[0].points;
+            assert_eq!(pts_front, &vec![src, dst_in_front]);
+            assert_exit_and_entry_normals(pts_front, s_side, PortSide::Center);
+            assert_no_immediate_reversals(pts_front);
+            assert_no_early_endpoint_visit(pts_front, src, dst_in_front);
+        }
+    }
+
+    #[test]
+    fn router_close_facing_opposite_ports_do_not_overshoot_or_self_overlap() {
+        let router = OrthogonalStubRouter;
+        let cfg = RouteConfig::default();
+        let gaps = [0.0, 10.0, 35.9];
+        let perp_offsets = [0.0, 50.0];
+        let pairs = [
+            (PortSide::East, PortSide::West, 0usize, 1.0_f64),
+            (PortSide::West, PortSide::East, 0usize, -1.0_f64),
+            (PortSide::South, PortSide::North, 1usize, 1.0_f64),
+            (PortSide::North, PortSide::South, 1usize, -1.0_f64),
+        ];
+
+        for (s_side, t_side, axis, sign) in pairs {
+            let perp_axis = 1 - axis;
+            for gap in gaps {
+                for perp in perp_offsets {
+                    let src = [100.0, 100.0];
+                    let mut dst = src;
+                    dst[axis] += sign * gap;
+                    dst[perp_axis] += perp;
+
+                    let out = router.route_all(
+                        &[],
+                        &[req(
+                            "close_facing",
+                            anchor("a", s_side, src),
+                            anchor("b", t_side, dst),
+                            true,
+                        )],
+                        &cfg,
+                    );
+                    let pts = &out[0].points;
+                    assert!(is_finite_point(out[0].label_anchor));
+
+                    if gap == 0.0 && perp == 0.0 {
+                        assert_eq!(pts, &vec![src]);
+                        continue;
+                    }
+
+                    assert_strictly_orthogonal(pts);
+                    assert_no_immediate_reversals(pts);
+                    assert_no_self_overlap(pts);
+                    assert_no_early_endpoint_visit(pts, src, dst);
+
+                    if gap == 0.0 && perp > 0.0 {
+                        assert_exit_and_entry_normals(pts, s_side, t_side);
+                        continue;
+                    }
+
+                    if gap > 0.0 {
+                        assert_exit_and_entry_normals(pts, s_side, t_side);
+                    }
+
+                    // Every segment must be monotonic along the forward axis (never overshoot or backtrack).
+                    for seg in pts.windows(2) {
+                        let delta = (seg[1][axis] - seg[0][axis]) * sign;
+                        assert!(
+                            delta >= -EPS,
+                            "{s_side:?}->{t_side:?} gap={gap} perp={perp}: backward segment {seg:?} in {pts:?}"
+                        );
+                    }
+
+                    if perp == 0.0 {
+                        assert_eq!(pts, &vec![src, dst]);
+                        assert_eq!(out[0].bends, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn router_perpendicular_cardinal_pairs_never_reverse_or_self_overlap() {
+        let router = OrthogonalStubRouter;
+        let cfg = RouteConfig::default();
+        let perp_pairs = [
+            (PortSide::East, PortSide::North),
+            (PortSide::East, PortSide::South),
+            (PortSide::West, PortSide::North),
+            (PortSide::West, PortSide::South),
+            (PortSide::North, PortSide::East),
+            (PortSide::North, PortSide::West),
+            (PortSide::South, PortSide::East),
+            (PortSide::South, PortSide::West),
+        ];
+        let coords = [-40.0, -18.0, -10.0, 0.0, 10.0, 18.0, 40.0];
+
+        for (s_side, t_side) in perp_pairs {
+            for &dx in &coords {
+                for &dy in &coords {
+                    if dx == 0.0 && dy == 0.0 {
+                        continue;
+                    }
+                    let src = [200.0, 200.0];
+                    let dst = [200.0 + dx, 200.0 + dy];
+                    let out = router.route_all(
+                        &[],
+                        &[req(
+                            "perp",
+                            anchor("a", s_side, src),
+                            anchor("b", t_side, dst),
+                            true,
+                        )],
+                        &cfg,
+                    );
+                    let pts = &out[0].points;
+                    assert_strictly_orthogonal(pts);
+                    assert_exit_and_entry_normals(pts, s_side, t_side);
+                    assert_no_immediate_reversals(pts);
+                    assert_no_self_overlap(pts);
+                    // Only assert non-traversal when the other port's stub does not geometrically
+                    // straddle the opposite endpoint (e.g. East [200,200] -> North [200,210]).
+                    let sn = s_side.outward_normal();
+                    let tn = t_side.outward_normal();
+                    let s_stub = [src[0] + sn[0] * cfg.stub_len, src[1] + sn[1] * cfg.stub_len];
+                    let t_stub = [dst[0] + tn[0] * cfg.stub_len, dst[1] + tn[1] * cfg.stub_len];
+                    if !point_on_orthogonal_segment(src, t_stub, dst)
+                        && !point_on_orthogonal_segment(dst, src, s_stub)
+                    {
+                        assert_no_early_endpoint_visit(pts, src, dst);
+                    }
+                }
+            }
+        }
     }
 }
