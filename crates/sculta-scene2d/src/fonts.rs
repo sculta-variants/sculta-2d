@@ -4,9 +4,12 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight, Wrap, fontdb};
 use serde::{Deserialize, Serialize};
+
+use crate::render::escape_xml;
 
 /// Errors produced while validating or initializing an injected [`FontRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,38 +100,137 @@ pub struct TextLayout {
     pub line_height: f64,
 }
 
+/// Verified font slices and resolved default family names shared by measurement and rendering.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedFonts {
+    pub slices: Vec<Vec<u8>>,
+    pub sans_family: String,
+    pub mono_family: String,
+}
+
+/// Validates each slice in `registry` by probing glyph outline generation in `usvg`.
+///
+/// Only slices whose family produces a non-empty outlined bounding box for `"Ag0"` survive.
+/// Returns [`FontError::NoUsableFonts`] when zero usable slices remain.
+pub(crate) fn verify_font_registry(registry: &FontRegistry) -> Result<VerifiedFonts, FontError> {
+    const PROBE_TEXT: &str = "Ag0";
+
+    let mut verified_slices: Vec<Vec<u8>> = Vec::new();
+    let mut verified_families: Vec<String> = Vec::new();
+
+    for slice in registry.slices() {
+        if slice.is_empty() {
+            continue;
+        }
+        let mut probe_db = usvg::fontdb::Database::new();
+        probe_db.load_font_data(slice.clone());
+        if probe_db.faces().count() == 0 {
+            continue;
+        }
+
+        let mut families: Vec<String> = Vec::new();
+        for face in probe_db.faces() {
+            for (name, _) in &face.families {
+                if !name.is_empty() && !families.contains(name) {
+                    families.push(name.clone());
+                }
+            }
+        }
+        if families.is_empty() {
+            continue;
+        }
+
+        let shared_db = Arc::new(probe_db);
+        let mut slice_usable = false;
+        for family in &families {
+            let escaped = escape_xml(family);
+            let probe_svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"128\" height=\"40\"><text x=\"4\" y=\"28\" font-size=\"16\" font-family=\"{escaped}\">{PROBE_TEXT}</text></svg>"
+            );
+            let opt = usvg::Options {
+                font_family: family.clone(),
+                fontdb: Arc::clone(&shared_db),
+                ..usvg::Options::default()
+            };
+            if let Ok(tree) = usvg::Tree::from_str(&probe_svg, &opt) {
+                let bb = tree.root().bounding_box();
+                if bb.width() > 0.0 && bb.height() > 0.0 {
+                    slice_usable = true;
+                    if !verified_families.contains(family) {
+                        verified_families.push(family.clone());
+                    }
+                }
+            }
+        }
+
+        if slice_usable {
+            verified_slices.push(slice.clone());
+        }
+    }
+
+    if verified_slices.is_empty() || verified_families.is_empty() {
+        return Err(FontError::NoUsableFonts(String::from(
+            "font registry contains no font faces with usable glyph outlines",
+        )));
+    }
+
+    let sans_family = if verified_families.iter().any(|f| f == "IBM Plex Sans") {
+        String::from("IBM Plex Sans")
+    } else {
+        verified_families[0].clone()
+    };
+    let mono_family = if verified_families.iter().any(|f| f == "JetBrains Mono") {
+        String::from("JetBrains Mono")
+    } else {
+        sans_family.clone()
+    };
+
+    Ok(VerifiedFonts {
+        slices: verified_slices,
+        sans_family,
+        mono_family,
+    })
+}
+
 /// Deterministic glyph measurer backed by `cosmic-text` using only injected fonts.
 pub struct TextMeasurer {
     font_system: FontSystem,
+    sans_family: String,
+    mono_family: String,
 }
 
 impl fmt::Debug for TextMeasurer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TextMeasurer").finish_non_exhaustive()
+        f.debug_struct("TextMeasurer")
+            .field("sans_family", &self.sans_family)
+            .field("mono_family", &self.mono_family)
+            .finish_non_exhaustive()
     }
 }
 
 impl TextMeasurer {
-    /// Initializes a `FontSystem` populated exclusively from `registry.slices()`.
+    /// Initializes a `FontSystem` populated exclusively from verified usable slices in `registry`.
     ///
-    /// Returns [`FontError::NoUsableFonts`] before constructing `FontSystem` when the
-    /// registry is empty or contains no parseable font faces.
+    /// Returns [`FontError::NoUsableFonts`] when the registry is empty or contains no faces
+    /// with usable glyph outlines.
     pub fn new(registry: &FontRegistry) -> Result<Self, FontError> {
+        let verified = verify_font_registry(registry)?;
         let mut db = fontdb::Database::new();
-        for font_bytes in registry.slices() {
-            db.load_font_data(font_bytes.clone());
+        for font_bytes in verified.slices {
+            db.load_font_data(font_bytes);
         }
-        if db.faces().count() == 0 {
-            return Err(FontError::NoUsableFonts(String::from(
-                "font registry contains no parseable font faces",
-            )));
-        }
+        db.set_sans_serif_family(&verified.sans_family);
+        db.set_monospace_family(&verified.mono_family);
         let font_system = FontSystem::new_with_locale_and_db(String::from("en-US"), db);
-        Ok(Self { font_system })
+        Ok(Self {
+            font_system,
+            sans_family: verified.sans_family,
+            mono_family: verified.mono_family,
+        })
     }
 
-    /// Shapes and lays out `text` using `IBM Plex Sans` (or `JetBrains Mono` when `mono=true`),
-    /// preserving explicit `\n` breaks and soft wraps constrained by `max_width`.
+    /// Shapes and lays out `text` using the resolved sans family (or mono family when `mono=true`),
+    /// preserving explicit line breaks (`\r\n`, `\n`, `\r`) and soft wraps constrained by `max_width`.
     #[must_use]
     pub fn layout_text(
         &mut self,
@@ -155,9 +257,9 @@ impl TextMeasurer {
         buffer.set_size(eff_max_width, None);
 
         let family = if mono {
-            Family::Name("JetBrains Mono")
+            Family::Name(&self.mono_family)
         } else {
-            Family::Name("IBM Plex Sans")
+            Family::Name(&self.sans_family)
         };
         let attrs = Attrs::new().family(family).weight(Weight(weight));
 

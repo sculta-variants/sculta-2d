@@ -9,7 +9,7 @@ pub mod theme;
 
 pub use fonts::{FontError, FontRegistry, TextLayout, TextMeasurer, TextMetrics};
 pub use ir::{EdgeRole, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, StrokeStyle};
-pub use lint::{lint_scene, repel_points_rstar};
+pub use lint::{hard_inner_bounds, is_supported_units, lint_scene, repel_points_rstar};
 pub use provenance::{SourceProvenance, SourceSpan};
 pub use render::{RenderError, build_sculta_meta, render_png_proof, render_svg};
 pub use theme::{ThemeId, ThemeTokens, hex_rgb};
@@ -788,7 +788,8 @@ mod tests {
             "arch.svg",
             "svg",
             Some([1000, 480]),
-        );
+        )
+        .expect("valid scene emits ScultaMeta");
         meta.validate().expect("valid ScultaMeta");
         assert_eq!(meta.schema_version, SCHEMA_VERSION);
         assert_eq!(meta.producer.tool, "sculta-2d");
@@ -904,5 +905,466 @@ mod tests {
         let decoded = sculta_core::proof::decode_png(&png).expect("decode emitted PNG");
         assert_eq!(decoded.width, 500);
         assert_eq!(decoded.height, 240);
+    }
+
+    #[test]
+    fn mono_only_registry_renders_visible_text_and_rejects_corrupt_or_truncated_plex() {
+        let mono_bytes = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice();
+        let plex_bytes = include_bytes!("../assets/fonts/IBMPlexSans-Regular.otf").as_slice();
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+
+        let text_scene = Scene2D {
+            units: String::from("px"),
+            width: 300.0,
+            height: 140.0,
+            canvas_pad: 10.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![{
+                let mut n = make_node(
+                    "n_t",
+                    NodeKind::Node,
+                    "Test",
+                    Rect2D::new(20.0, 20.0, 280.0, 120.0),
+                    None,
+                    tokens,
+                );
+                n.font_size = 18.0;
+                n
+            }],
+            edges: Vec::new(),
+            labels: Vec::new(),
+        };
+        let control_scene = Scene2D {
+            nodes: vec![{
+                let mut n = text_scene.nodes[0].clone();
+                n.label = String::new();
+                n
+            }],
+            ..text_scene.clone()
+        };
+
+        // 1. JetBrains-Mono-only registry renders visible text distinct from the textless control.
+        let mono_only = crate::FontRegistry::from_slices([mono_bytes]);
+        let mut measurer =
+            crate::TextMeasurer::new(&mono_only).expect("mono-only registry is usable");
+        assert!(
+            measurer
+                .measure_text("Test", 18.0, false, false, None)
+                .width
+                > 10.0
+        );
+
+        let (png_mono, _, _) =
+            crate::render_png_proof(&text_scene, &mono_only, 300).expect("mono-only PNG succeeds");
+        let (png_ctrl, _, _) =
+            crate::render_png_proof(&control_scene, &mono_only, 300).expect("control PNG succeeds");
+        assert_ne!(
+            png_mono, png_ctrl,
+            "mono-only proof must visibly render text instead of matching textless control"
+        );
+
+        // 2. Corrupted CFF table tag is rejected by both TextMeasurer and render_png_proof.
+        let mut corrupt_cff = plex_bytes.to_vec();
+        let cff_pos = corrupt_cff
+            .windows(4)
+            .position(|w| w == b"CFF ")
+            .expect("IBMPlexSans contains CFF table tag");
+        corrupt_cff[cff_pos] = b'X';
+        let corrupt_reg = crate::FontRegistry::from_slices([corrupt_cff.as_slice()]);
+        assert!(matches!(
+            crate::TextMeasurer::new(&corrupt_reg),
+            Err(crate::FontError::NoUsableFonts(_))
+        ));
+        assert!(matches!(
+            crate::render_png_proof(&text_scene, &corrupt_reg, 300),
+            Err(crate::RenderError::NoUsableFonts(_))
+        ));
+
+        // 3. Truncated (15%) IBMPlexSans-Regular.otf is rejected by both paths.
+        let trunc_len = (plex_bytes.len() * 15) / 100;
+        let trunc_reg = crate::FontRegistry::from_slices([&plex_bytes[..trunc_len]]);
+        assert!(matches!(
+            crate::TextMeasurer::new(&trunc_reg),
+            Err(crate::FontError::NoUsableFonts(_))
+        ));
+        assert!(matches!(
+            crate::render_png_proof(&text_scene, &trunc_reg, 300),
+            Err(crate::RenderError::NoUsableFonts(_))
+        ));
+
+        // 4. Mixed [corrupt, valid_jetbrains_mono] skips the corrupt slice and succeeds.
+        let mixed_reg = crate::FontRegistry::from_slices([corrupt_cff.as_slice(), mono_bytes]);
+        assert!(crate::TextMeasurer::new(&mixed_reg).is_ok());
+        let (png_mixed, _, _) =
+            crate::render_png_proof(&text_scene, &mixed_reg, 300).expect("mixed PNG succeeds");
+        assert_ne!(png_mixed, png_ctrl);
+    }
+
+    #[test]
+    fn lint_and_meta_reject_invalid_font_size_rects_ports_and_units() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+
+        // Invalid font sizes on nodes and labels emit Error; 8.0px emits Warning only.
+        for bad_size in [f64::NAN, f64::INFINITY, 0.0, -5.0] {
+            let mut node = make_node(
+                "n_fs",
+                NodeKind::Node,
+                "Text",
+                Rect2D::new(20.0, 20.0, 140.0, 80.0),
+                None,
+                tokens,
+            );
+            node.font_size = bad_size;
+            let lbl = SceneLabel {
+                id: String::from("l_fs"),
+                owner_id: String::from("e1"),
+                text: String::from("Lbl"),
+                rect: Rect2D::new(160.0, 20.0, 240.0, 60.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: bad_size,
+                provenance: SourceProvenance::default(),
+            };
+            let scene = Scene2D {
+                units: String::from("px"),
+                width: 300.0,
+                height: 120.0,
+                canvas_pad: 10.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: vec![node],
+                edges: Vec::new(),
+                labels: vec![lbl],
+            };
+            let diags = lint_scene(&scene);
+            assert!(
+                diags.iter().any(|d| d.code == DiagnosticCode::Legibility
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("n_fs")),
+                "node font_size={bad_size} must emit Legibility Error: {diags:?}"
+            );
+            assert!(
+                diags.iter().any(|d| d.code == DiagnosticCode::Legibility
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("l_fs")),
+                "label font_size={bad_size} must emit Legibility Error: {diags:?}"
+            );
+        }
+
+        let mut small_node = make_node(
+            "n_small",
+            NodeKind::Node,
+            "Tiny",
+            Rect2D::new(20.0, 20.0, 140.0, 80.0),
+            None,
+            tokens,
+        );
+        small_node.font_size = 8.0;
+        let small_scene = Scene2D {
+            units: String::from("px"),
+            width: 300.0,
+            height: 120.0,
+            canvas_pad: 10.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![small_node],
+            edges: Vec::new(),
+            labels: Vec::new(),
+        };
+        let small_diags = lint_scene(&small_scene);
+        assert!(
+            small_diags
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Legibility
+                    && d.severity == Severity::Warning
+                    && d.target.as_deref() == Some("n_small"))
+        );
+        assert!(
+            !small_diags
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Legibility && d.severity == Severity::Error)
+        );
+
+        // Inverted rect (struct literal bypassing Rect2D::new normalization), NaN port coord, and unsupported units ("mm").
+        let inverted = make_node(
+            "n_inv",
+            NodeKind::Node,
+            "Inv",
+            Rect2D {
+                x0: 290.0,
+                y0: 20.0,
+                x1: 280.0,
+                y1: 80.0,
+            },
+            None,
+            tokens,
+        );
+        let inv_scene = Scene2D {
+            units: String::from("px"),
+            width: 320.0,
+            height: 120.0,
+            canvas_pad: 10.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![inverted],
+            edges: Vec::new(),
+            labels: Vec::new(),
+        };
+        assert!(
+            lint_scene(&inv_scene)
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Clipping
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("n_inv"))
+        );
+        assert!(matches!(
+            build_sculta_meta(&inv_scene, "0.1.0", "sha", "a.svg", "svg", None),
+            Err(crate::RenderError::InvalidScene(_))
+        ));
+
+        let mut nan_port = make_node(
+            "n_port",
+            NodeKind::Node,
+            "Port",
+            Rect2D::new(20.0, 20.0, 140.0, 80.0),
+            None,
+            tokens,
+        );
+        nan_port
+            .ports
+            .insert(String::from("east"), [f64::NAN, 50.0]);
+        let port_scene = Scene2D {
+            nodes: vec![nan_port],
+            ..inv_scene.clone()
+        };
+        assert!(
+            lint_scene(&port_scene)
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Clipping
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("n_port.east"))
+        );
+        assert!(matches!(
+            build_sculta_meta(&port_scene, "0.1.0", "sha", "a.svg", "svg", None),
+            Err(crate::RenderError::InvalidScene(_))
+        ));
+
+        let mm_scene = Scene2D {
+            units: String::from("mm"),
+            nodes: Vec::new(),
+            ..inv_scene
+        };
+        assert!(
+            lint_scene(&mm_scene)
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Clipping
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("canvas"))
+        );
+        assert!(matches!(
+            build_sculta_meta(&mm_scene, "0.1.0", "sha", "a.svg", "svg", None),
+            Err(crate::RenderError::InvalidScene(_))
+        ));
+        assert!(matches!(
+            crate::render_png_proof(&mm_scene, &crate::FontRegistry::default(), 256),
+            Err(crate::RenderError::InvalidScene(_))
+        ));
+    }
+
+    #[test]
+    fn lint_enforces_hard_canvas_pad_safe_zone_for_nodes_and_edges() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        let n_margin = make_node(
+            "n_left",
+            NodeKind::Node,
+            "L",
+            Rect2D::new(2.0, 30.0, 80.0, 70.0),
+            None,
+            tokens,
+        );
+        let e_pad = SceneEdge {
+            id: String::from("e_wrap_pad"),
+            source_id: String::from("a"),
+            source_port: String::from("east"),
+            target_id: String::from("b"),
+            target_port: String::from("west"),
+            points: vec![
+                [200.0, 100.0],
+                [218.0, 124.0],
+                [82.0, 124.0],
+                [100.0, 100.0],
+            ],
+            label: None,
+            label_rect: None,
+            role: EdgeRole::Flow,
+            style: StrokeStyle::Solid,
+            bidirectional: false,
+            stroke: tokens.edge_stroke,
+            provenance: SourceProvenance::default(),
+        };
+        let tight = Scene2D {
+            units: String::from("px"),
+            width: 300.0,
+            height: 130.0,
+            canvas_pad: 10.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![n_margin],
+            edges: vec![e_pad.clone()],
+            labels: Vec::new(),
+        };
+        let diags_tight = lint_scene(&tight);
+        assert!(
+            diags_tight
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Clipping
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("n_left")),
+            "node at x=2 with pad=10 must clip: {diags_tight:?}"
+        );
+        assert!(
+            diags_tight
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Clipping
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("e_wrap_pad")),
+            "edge at y=124 on 300x130 with pad=10 must clip: {diags_tight:?}"
+        );
+
+        let roomier = Scene2D {
+            width: 300.0,
+            height: 140.0,
+            canvas_pad: 10.0,
+            nodes: Vec::new(),
+            edges: vec![e_pad],
+            ..tight
+        };
+        let diags_roomier = lint_scene(&roomier);
+        assert!(
+            diags_roomier.is_empty(),
+            "edge at y=124 on 300x140 with pad=10 must be clean: {diags_roomier:?}"
+        );
+    }
+
+    #[test]
+    fn lint_checks_container_header_collisions_while_keeping_body_exempt() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        for kind in [NodeKind::Zone, NodeKind::Group] {
+            let mut container = make_node(
+                "ctr",
+                kind,
+                "Test",
+                Rect2D::new(20.0, 20.0, 250.0, 165.0),
+                None,
+                tokens,
+            );
+            container.font_size = 18.0;
+            let child = make_node(
+                "child",
+                NodeKind::Node,
+                "C",
+                Rect2D::new(50.0, 80.0, 140.0, 130.0),
+                Some("ctr"),
+                tokens,
+            );
+            let lbl_hdr = SceneLabel {
+                id: String::from("lbl_hdr"),
+                owner_id: String::from("e_foreign"),
+                text: String::from("Over"),
+                rect: Rect2D::new(30.0, 25.0, 92.0, 52.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            };
+            let lbl_body = SceneLabel {
+                id: String::from("lbl_body"),
+                owner_id: String::from("e_cross"),
+                text: String::from("Body"),
+                rect: Rect2D::new(168.0, 95.0, 230.0, 115.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.zone_fill,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            };
+            let lbl_child = SceneLabel {
+                id: String::from("lbl_child"),
+                owner_id: String::from("e_other"),
+                text: String::from("Hit"),
+                rect: Rect2D::new(70.0, 95.0, 132.0, 115.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            };
+            let scene = Scene2D {
+                units: String::from("px"),
+                width: 280.0,
+                height: 195.0,
+                canvas_pad: 10.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: vec![container, child],
+                edges: Vec::new(),
+                labels: vec![lbl_hdr, lbl_body, lbl_child],
+            };
+            let diags = lint_scene(&scene);
+            assert!(
+                diags.iter().any(|d| d.code == DiagnosticCode::Collision
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("lbl_hdr <-> ctr.header")),
+                "{kind:?} header collision must be flagged: {diags:?}"
+            );
+            assert!(
+                !diags.iter().any(|d| d.code == DiagnosticCode::Collision
+                    && d.target
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("lbl_body <->"))),
+                "{kind:?} body label must remain clean: {diags:?}"
+            );
+            assert!(
+                diags.iter().any(|d| d.code == DiagnosticCode::Collision
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("lbl_child <-> child")),
+                "{kind:?} solid child collision must be flagged: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lone_cr_produces_two_tspans_matching_layout_text() {
+        let mono_bytes = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice();
+        let reg = crate::FontRegistry::from_slices([mono_bytes]);
+        let mut measurer = crate::TextMeasurer::new(&reg).expect("mono registry loads");
+        let layout = measurer.layout_text("alpha\rbeta", 12.0, 400, true, None);
+        assert_eq!(layout.lines, vec!["alpha", "beta"]);
+
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        let node = make_node(
+            "n_cr",
+            NodeKind::Node,
+            "alpha\rbeta",
+            Rect2D::new(20.0, 20.0, 160.0, 90.0),
+            None,
+            tokens,
+        );
+        let scene = Scene2D {
+            units: String::from("px"),
+            width: 200.0,
+            height: 120.0,
+            canvas_pad: 10.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![node],
+            edges: Vec::new(),
+            labels: Vec::new(),
+        };
+        let svg = render_svg(&scene);
+        assert_eq!(
+            svg.matches("<tspan").count(),
+            layout.lines.len(),
+            "SVG tspan count must match layout_text line count for lone CR: {svg}"
+        );
     }
 }

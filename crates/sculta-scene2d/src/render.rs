@@ -10,8 +10,9 @@ use sculta_core::meta::{
 };
 use sculta_core::proof::{RgbaImage, encode_png};
 
-use crate::fonts::FontRegistry;
+use crate::fonts::{FontRegistry, verify_font_registry};
 use crate::ir::{NodeKind, Scene2D, SceneEdge, SceneNode, StrokeStyle};
+use crate::lint::{hard_inner_bounds, is_supported_units, rect_is_valid};
 use crate::theme::{ThemeId, ThemeTokens, hex_rgb};
 
 /// Errors produced during SVG parsing, raster allocation, font validation, or PNG encoding.
@@ -58,7 +59,7 @@ fn is_valid_xml_char(ch: char) -> bool {
     )
 }
 
-fn escape_xml(input: &str) -> String {
+pub(crate) fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         if !is_valid_xml_char(ch) {
@@ -76,12 +77,13 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
-fn split_lines(text: &str) -> Vec<&str> {
+pub(crate) fn split_lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    text.split('\n')
-        .map(|line| line.trim_end_matches('\r'))
+    text.replace("\r\n", "\n")
+        .split(['\n', '\r'])
+        .map(str::to_owned)
         .collect()
 }
 
@@ -121,7 +123,7 @@ fn write_multiline_text(
     font_size: f64,
     font_weight: u16,
     fill: &str,
-    lines: &[&str],
+    lines: &[String],
 ) {
     if lines.is_empty() || lines.iter().all(|l| l.is_empty()) {
         return;
@@ -204,7 +206,13 @@ fn render_edge_svg(out: &mut String, edge: &SceneEdge, stroke_width: f64) {
     );
 }
 
-fn render_container_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens) {
+fn render_container_svg(
+    out: &mut String,
+    node: &SceneNode,
+    tokens: ThemeTokens,
+    sans_attr: &str,
+    mono_attr: &str,
+) {
     let x = format_num(node.rect.x0);
     let y = format_num(node.rect.y0);
     let w = format_num(node.rect.width());
@@ -241,7 +249,7 @@ fn render_container_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens)
             &tx,
             label_y0,
             None,
-            "IBM Plex Sans, sans-serif",
+            sans_attr,
             node.font_size,
             600,
             &text_color,
@@ -265,7 +273,7 @@ fn render_container_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens)
             &tx,
             sub_y0,
             None,
-            "JetBrains Mono, IBM Plex Sans, monospace",
+            mono_attr,
             sub_size,
             400,
             &muted_color,
@@ -276,7 +284,13 @@ fn render_container_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens)
     let _ = writeln!(out, "    </g>");
 }
 
-fn render_solid_node_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens) {
+fn render_solid_node_svg(
+    out: &mut String,
+    node: &SceneNode,
+    tokens: ThemeTokens,
+    sans_attr: &str,
+    mono_attr: &str,
+) {
     let x = format_num(node.rect.x0);
     let y = format_num(node.rect.y0);
     let w = format_num(node.rect.width());
@@ -334,7 +348,7 @@ fn render_solid_node_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens
             &cx,
             label_y0,
             Some("middle"),
-            "IBM Plex Sans, sans-serif",
+            sans_attr,
             node.font_size,
             600,
             &text_color,
@@ -349,7 +363,7 @@ fn render_solid_node_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens
             &cx,
             sub_y0,
             Some("middle"),
-            "JetBrains Mono, IBM Plex Sans, monospace",
+            mono_attr,
             sub_size,
             400,
             &muted_color,
@@ -360,9 +374,28 @@ fn render_solid_node_svg(out: &mut String, node: &SceneNode, tokens: ThemeTokens
     let _ = writeln!(out, "    </g>");
 }
 
-/// Emits a deterministic, self-contained SVG 1.1 representation of `scene`.
+/// Emits a deterministic, self-contained SVG 1.1 representation of `scene` using the
+/// default `IBM Plex Sans` / `JetBrains Mono` family stacks.
 #[must_use]
 pub fn render_svg(scene: &Scene2D) -> String {
+    render_svg_with_families(scene, "IBM Plex Sans", "JetBrains Mono")
+}
+
+pub(crate) fn render_svg_with_families(
+    scene: &Scene2D,
+    sans_family: &str,
+    mono_family: &str,
+) -> String {
+    let sans_attr = format!("{}, sans-serif", escape_xml(sans_family));
+    let mono_attr = if mono_family == sans_family {
+        format!("{}, monospace", escape_xml(mono_family))
+    } else {
+        format!(
+            "{}, {}, monospace",
+            escape_xml(mono_family),
+            escape_xml(sans_family)
+        )
+    };
     let tokens = ThemeTokens::for_theme(scene.theme);
     let unit = if scene.units == "pt" { "pt" } else { "px" };
     let safe_w = if scene.width.is_finite() && scene.width > 0.0 {
@@ -444,7 +477,7 @@ pub fn render_svg(scene: &Scene2D) -> String {
     // Layer 1: containers (zones & groups).
     let _ = writeln!(out, "  <g id=\"sculta-layer-zones\">");
     for node in nodes_ordered.iter().filter(|n| n.kind.is_container()) {
-        render_container_svg(&mut out, node, tokens);
+        render_container_svg(&mut out, node, tokens, &sans_attr, &mono_attr);
     }
     let _ = writeln!(out, "  </g>");
 
@@ -463,7 +496,7 @@ pub fn render_svg(scene: &Scene2D) -> String {
         .iter()
         .filter(|n| matches!(n.kind, NodeKind::Box | NodeKind::Node | NodeKind::Callout))
     {
-        render_solid_node_svg(&mut out, node, tokens);
+        render_solid_node_svg(&mut out, node, tokens, &sans_attr, &mono_attr);
     }
     let _ = writeln!(out, "  </g>");
 
@@ -500,7 +533,7 @@ pub fn render_svg(scene: &Scene2D) -> String {
             &cx,
             y0,
             Some("middle"),
-            "IBM Plex Sans, sans-serif",
+            &sans_attr,
             label.font_size,
             400,
             &label_color,
@@ -538,6 +571,12 @@ pub fn render_png_proof(
     fonts: &FontRegistry,
     max_edge_px: u32,
 ) -> Result<(Vec<u8>, u32, u32), RenderError> {
+    if !is_supported_units(&scene.units) {
+        return Err(RenderError::InvalidScene(format!(
+            "unsupported scene units `{}`; expected \"px\" or \"pt\"",
+            scene.units
+        )));
+    }
     if !scene.width.is_finite()
         || !scene.height.is_finite()
         || scene.width <= 0.0
@@ -549,23 +588,31 @@ pub fn render_png_proof(
         )));
     }
 
-    let mut db = usvg::fontdb::Database::new();
-    for font_bytes in fonts.slices() {
-        db.load_font_data(font_bytes.clone());
-    }
-    if scene_has_rendered_text(scene) && db.faces().count() == 0 {
-        return Err(RenderError::NoUsableFonts(String::from(
-            "scene contains text but font registry has no parseable font faces",
-        )));
-    }
-
-    let opt = usvg::Options {
-        font_family: String::from("IBM Plex Sans"),
-        fontdb: Arc::new(db),
-        ..usvg::Options::default()
+    let (opt, svg) = if scene_has_rendered_text(scene) {
+        let verified =
+            verify_font_registry(fonts).map_err(|e| RenderError::NoUsableFonts(e.to_string()))?;
+        let mut db = usvg::fontdb::Database::new();
+        for font_bytes in verified.slices {
+            db.load_font_data(font_bytes);
+        }
+        db.set_sans_serif_family(&verified.sans_family);
+        db.set_monospace_family(&verified.mono_family);
+        let svg = render_svg_with_families(scene, &verified.sans_family, &verified.mono_family);
+        let opt = usvg::Options {
+            font_family: verified.sans_family,
+            fontdb: Arc::new(db),
+            ..usvg::Options::default()
+        };
+        (opt, svg)
+    } else {
+        let opt = usvg::Options {
+            font_family: String::from("IBM Plex Sans"),
+            fontdb: Arc::new(usvg::fontdb::Database::new()),
+            ..usvg::Options::default()
+        };
+        (opt, render_svg(scene))
     };
 
-    let svg = render_svg(scene);
     let tree =
         usvg::Tree::from_str(&svg, &opt).map_err(|e| RenderError::SvgParse(e.to_string()))?;
 
@@ -593,7 +640,9 @@ pub fn render_png_proof(
 }
 
 /// Builds the cross-tool `.sculta-meta.json` sidecar descriptor for a rendered [`Scene2D`].
-#[must_use]
+///
+/// Validates supported units, finite positive canvas bounds with valid `canvas_pad`,
+/// finite non-inverted node rectangles, and finite port coordinates before emitting metadata.
 pub fn build_sculta_meta(
     scene: &Scene2D,
     tool_version: &str,
@@ -601,7 +650,37 @@ pub fn build_sculta_meta(
     artifact_path: &str,
     format: &str,
     intrinsic_px: Option<[u32; 2]>,
-) -> ScultaMeta {
+) -> Result<ScultaMeta, RenderError> {
+    if !is_supported_units(&scene.units) {
+        return Err(RenderError::InvalidScene(format!(
+            "unsupported scene units `{}`; expected \"px\" or \"pt\"",
+            scene.units
+        )));
+    }
+    let inner = hard_inner_bounds(scene).ok_or_else(|| {
+        RenderError::InvalidScene(format!(
+            "canvas dimensions/padding must be finite and leave positive interior area (width={}, height={}, canvas_pad={})",
+            scene.width, scene.height, scene.canvas_pad
+        ))
+    })?;
+
+    for node in &scene.nodes {
+        if !rect_is_valid(node.rect) {
+            return Err(RenderError::InvalidScene(format!(
+                "invalid or inverted rectangle on node `{}`",
+                node.id
+            )));
+        }
+        for (port_name, &[px, py]) in &node.ports {
+            if !px.is_finite() || !py.is_finite() {
+                return Err(RenderError::InvalidScene(format!(
+                    "non-finite port coordinate on `{}.{port_name}` ([{px}, {py}])",
+                    node.id
+                )));
+            }
+        }
+    }
+
     let tokens = ThemeTokens::for_theme(scene.theme);
     let mut semantic_anchors = BTreeMap::new();
     for node in &scene.nodes {
@@ -627,15 +706,12 @@ pub fn build_sculta_meta(
         (String::from("border"), hex_rgb(tokens.border)),
     ]);
 
-    let pad = scene.canvas_pad.max(0.0);
-    let inner_x1 = (scene.width - pad).max(pad);
-    let inner_y1 = (scene.height - pad).max(pad);
     let safe_zones = vec![SafeZone {
         name: String::from("canvas_inner"),
-        bbox: [pad, pad, inner_x1, inner_y1],
+        bbox: [inner.x0, inner.y0, inner.x1, inner.y1],
     }];
 
-    ScultaMeta {
+    Ok(ScultaMeta {
         schema_version: String::from(SCHEMA_VERSION),
         producer: ProducerMeta {
             tool: String::from("sculta-2d"),
@@ -656,5 +732,5 @@ pub fn build_sculta_meta(
         timing_cues: Vec::new(),
         keepouts_3d: Vec::new(),
         document_version: None,
-    }
+    })
 }

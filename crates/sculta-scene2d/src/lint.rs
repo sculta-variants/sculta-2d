@@ -9,7 +9,7 @@ use sculta_core::lint::{
 };
 
 use crate::ir::{Scene2D, SceneEdge, SceneNode};
-use crate::render::effective_sublabel_size;
+use crate::render::{effective_sublabel_size, split_lines};
 use crate::theme::ThemeTokens;
 
 const OVERLAP_EPS_AREA: f64 = 0.5;
@@ -23,12 +23,119 @@ const NODE_TITLE_WEIGHT: u16 = 600;
 const SUBLABEL_WEIGHT: u16 = 400;
 const SCENE_LABEL_WEIGHT: u16 = 400;
 
+/// Returns `true` when `units` is a supported scene coordinate unit (`"px"` or `"pt"`).
+#[must_use]
+pub fn is_supported_units(units: &str) -> bool {
+    matches!(units, "px" | "pt")
+}
+
+/// Returns the hard inner safe-zone rectangle `[pad, pad, width - pad, height - pad]`
+/// when canvas dimensions and `canvas_pad` are finite and leave positive interior area.
+#[must_use]
+pub fn hard_inner_bounds(scene: &Scene2D) -> Option<Rect2D> {
+    if !scene.width.is_finite()
+        || !scene.height.is_finite()
+        || !scene.canvas_pad.is_finite()
+        || scene.width <= 0.0
+        || scene.height <= 0.0
+        || scene.canvas_pad < 0.0
+        || 2.0 * scene.canvas_pad >= scene.width
+        || 2.0 * scene.canvas_pad >= scene.height
+    {
+        return None;
+    }
+    let pad = scene.canvas_pad;
+    Some(Rect2D::new(pad, pad, scene.width - pad, scene.height - pad))
+}
+
 fn bbox_of(rect: Rect2D) -> [f64; 4] {
     [rect.x0, rect.y0, rect.x1, rect.y1]
 }
 
 fn rect_is_finite(rect: Rect2D) -> bool {
     rect.x0.is_finite() && rect.y0.is_finite() && rect.x1.is_finite() && rect.y1.is_finite()
+}
+
+pub(crate) fn rect_is_valid(rect: Rect2D) -> bool {
+    rect_is_finite(rect) && rect.x0 <= rect.x1 && rect.y0 <= rect.y1
+}
+
+/// Returns the conservative bounding rectangle covering a `Zone`/`Group` container's
+/// rendered top-left multiline title and optional multiline sublabel.
+///
+/// Mirrors the baseline origin and line-height arithmetic in `render_container_svg`.
+pub(crate) fn container_header_rect(node: &SceneNode, _tokens: &ThemeTokens) -> Option<Rect2D> {
+    if !node.kind.is_container() || !rect_is_valid(node.rect) {
+        return None;
+    }
+
+    let label_lines = split_lines(&node.label);
+    let label_first = label_lines.iter().position(|l| !l.is_empty());
+    let label_last = label_lines.iter().rposition(|l| !l.is_empty());
+
+    let sub_lines = node
+        .sublabel
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(split_lines)
+        .unwrap_or_default();
+    let sub_first = sub_lines.iter().position(|l| !l.is_empty());
+    let sub_last = sub_lines.iter().rposition(|l| !l.is_empty());
+
+    if label_first.is_none() && sub_first.is_none() {
+        return None;
+    }
+
+    let tx = node.rect.x0 + 12.0;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_w = 0.0_f64;
+
+    let valid_label_size = node.font_size.is_finite() && node.font_size > 0.0;
+    if valid_label_size && let (Some(first), Some(last)) = (label_first, label_last) {
+        let label_y0 = node.rect.y0 + node.font_size + 7.0;
+        let label_lh = node.font_size * 1.3;
+        min_y = min_y.min(label_y0 + (first as f64) * label_lh - node.font_size);
+        max_y = max_y.max(label_y0 + (last as f64) * label_lh + node.font_size * 0.3);
+        let max_chars = label_lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        max_w = max_w.max((max_chars as f64) * node.font_size * 0.65);
+    }
+
+    if let (Some(first), Some(last)) = (sub_first, sub_last) {
+        let sub_size = effective_sublabel_size(node.font_size);
+        let sub_lh = sub_size * 1.3;
+        let sub_y0 = if !label_lines.is_empty() && valid_label_size {
+            let label_y0 = node.rect.y0 + node.font_size + 7.0;
+            label_y0 + ((label_lines.len() - 1) as f64) * (node.font_size * 1.3) + sub_lh + 2.0
+        } else {
+            node.rect.y0 + sub_size + 7.0
+        };
+        min_y = min_y.min(sub_y0 + (first as f64) * sub_lh - sub_size);
+        max_y = max_y.max(sub_y0 + (last as f64) * sub_lh + sub_size * 0.3);
+        let max_chars = sub_lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        max_w = max_w.max((max_chars as f64) * sub_size * 0.65);
+    }
+
+    if !min_y.is_finite() || !max_y.is_finite() || max_w <= 0.0 {
+        return None;
+    }
+
+    let x0 = (tx - 2.0).max(node.rect.x0).min(node.rect.x1);
+    let x1 = (tx + max_w + 4.0).min(node.rect.x1).max(x0);
+    let y0 = min_y.max(node.rect.y0).min(node.rect.y1);
+    let y1 = max_y.min(node.rect.y1).max(y0);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rect2D::new(x0, y0, x1, y1))
 }
 
 fn rect_gap(a: Rect2D, b: Rect2D) -> f64 {
@@ -68,15 +175,6 @@ fn required_contrast(size: f64, units: &str, weight: u16) -> f64 {
     } else {
         WCAG_AA_NORMAL
     }
-}
-
-fn label_owned_or_enclosing(owner_id: &str, node: &SceneNode) -> bool {
-    if node.id == owner_id {
-        return true;
-    }
-    // Exempt Zone/Group body rects from SceneLabel collisions even for cross-boundary edges;
-    // solid nodes (Box/Node/Callout) remain checked.
-    node.kind.is_container()
 }
 
 #[expect(
@@ -139,11 +237,10 @@ fn check_text_accessibility(
         });
     }
 
-    let px = to_px(font_size, units);
-    if !px.is_finite() || px < MIN_LEGIBLE_FONT_PX {
+    if !font_size.is_finite() || font_size <= 0.0 {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::Legibility,
-            severity: Severity::Warning,
+            severity: Severity::Error,
             target: Some(target.to_owned()),
             location: Some(Location {
                 page: None,
@@ -151,12 +248,32 @@ fn check_text_accessibility(
                 bbox,
             }),
             message: format!(
-                "{descriptor} font size {px:.1}px is below legibility floor {MIN_LEGIBLE_FONT_PX:.1}px."
+                "{descriptor}: Font size must be finite and positive (got {font_size})."
             ),
-            measured: px.is_finite().then_some(px),
-            limit: Some(MIN_LEGIBLE_FONT_PX),
-            hint: Some(legibility_hint.to_owned()),
+            measured: font_size.is_finite().then_some(font_size),
+            limit: Some(0.0),
+            hint: Some(String::from("Set a finite positive font_size.")),
         });
+    } else {
+        let px = to_px(font_size, units);
+        if !px.is_finite() || px < MIN_LEGIBLE_FONT_PX {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Legibility,
+                severity: Severity::Warning,
+                target: Some(target.to_owned()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox,
+                }),
+                message: format!(
+                    "{descriptor} font size {px:.1}px is below legibility floor {MIN_LEGIBLE_FONT_PX:.1}px."
+                ),
+                measured: px.is_finite().then_some(px),
+                limit: Some(MIN_LEGIBLE_FONT_PX),
+                hint: Some(legibility_hint.to_owned()),
+            });
+        }
     }
 }
 
@@ -166,11 +283,30 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let tokens = ThemeTokens::for_theme(scene.theme);
 
+    if !is_supported_units(&scene.units) {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Clipping,
+            severity: Severity::Error,
+            target: Some(String::from("canvas")),
+            location: None,
+            message: format!(
+                "Unsupported scene units `{}`; expected \"px\" or \"pt\".",
+                scene.units
+            ),
+            measured: None,
+            limit: None,
+            hint: Some(String::from("Set scene.units to \"px\" or \"pt\".")),
+        });
+    }
+
     let canvas_valid = scene.width.is_finite()
         && scene.height.is_finite()
         && scene.width > 0.0
         && scene.height > 0.0;
-    let pad_valid = scene.canvas_pad.is_finite() && scene.canvas_pad >= 0.0;
+    let inner_bounds = hard_inner_bounds(scene);
+    let pad_valid = scene.canvas_pad.is_finite()
+        && scene.canvas_pad >= 0.0
+        && (!canvas_valid || inner_bounds.is_some());
     if !canvas_valid || !pad_valid {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::Clipping,
@@ -184,11 +320,10 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
             measured: None,
             limit: None,
             hint: Some(String::from(
-                "Set finite positive canvas width/height and non-negative finite canvas_pad.",
+                "Set finite positive canvas width/height and non-negative finite canvas_pad < half of width and height.",
             )),
         });
     }
-    let canvas_rect = Rect2D::new(0.0, 0.0, scene.width, scene.height);
 
     let mut nodes_sorted: Vec<&SceneNode> = scene.nodes.iter().collect();
     nodes_sorted.sort_by(|a, b| a.id.cmp(&b.id));
@@ -198,7 +333,7 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
 
     let node_items: Vec<SpatialItem<String>> = nodes_sorted
         .iter()
-        .filter(|n| rect_is_finite(n.rect))
+        .filter(|n| rect_is_valid(n.rect))
         .map(|n| SpatialItem {
             id: n.id.clone(),
             rect: n.rect,
@@ -244,7 +379,7 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
 
     let label_items: Vec<SpatialItem<String>> = labels_sorted
         .iter()
-        .filter(|l| rect_is_finite(l.rect))
+        .filter(|l| rect_is_valid(l.rect))
         .map(|l| SpatialItem {
             id: l.id.clone(),
             rect: l.rect,
@@ -281,45 +416,62 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
         });
     }
 
-    // 3. Label-on-unrelated-solid-node COLLISION (error) using R-tree lookup.
+    // 3. Label-on-unrelated-solid-node and container-header COLLISION (error) using R-tree lookup.
     let node_tree = RTree::bulk_load(node_items.clone());
     for label in &labels_sorted {
-        if !rect_is_finite(label.rect) {
+        if !rect_is_valid(label.rect) {
             continue;
         }
         let env = AABB::from_corners(
             [label.rect.x0, label.rect.y0],
             [label.rect.x1, label.rect.y1],
         );
-        let mut hits: Vec<(&str, f64)> = Vec::new();
+        let mut hits: Vec<(String, f64, bool)> = Vec::new();
         for candidate in node_tree.locate_in_envelope_intersecting(&env) {
             let Some(node) = node_map.get(candidate.id.as_str()) else {
                 continue;
             };
-            if label_owned_or_enclosing(&label.owner_id, node) {
+            if node.id == label.owner_id {
+                continue;
+            }
+            if node.kind.is_container() {
+                if let Some(header_rect) = container_header_rect(node, &tokens) {
+                    let area = label.rect.intersection_area(&header_rect);
+                    if area > OVERLAP_EPS_AREA {
+                        hits.push((format!("{}.header", node.id), area, true));
+                    }
+                }
                 continue;
             }
             let area = label.rect.intersection_area(&node.rect);
             if area > OVERLAP_EPS_AREA {
-                hits.push((node.id.as_str(), area));
+                hits.push((node.id.clone(), area, false));
             }
         }
-        hits.sort_by(|a, b| a.0.cmp(b.0));
-        for (node_id, area) in hits {
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        for (target_id, area, is_header) in hits {
             let line = label.provenance.span.line;
+            let message = if is_header {
+                format!(
+                    "Label `{}` overlaps container header `{target_id}` by {area:.1} sq units.",
+                    label.id
+                )
+            } else {
+                format!(
+                    "Label `{}` overlaps unrelated node `{target_id}` by {area:.1} sq units.",
+                    label.id
+                )
+            };
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Collision,
                 severity: Severity::Error,
-                target: Some(format!("{} <-> {node_id}", label.id)),
+                target: Some(format!("{} <-> {target_id}", label.id)),
                 location: Some(Location {
                     page: None,
                     line: (line > 0).then_some(line),
                     bbox: Some(bbox_of(label.rect)),
                 }),
-                message: format!(
-                    "Label `{}` overlaps unrelated node `{node_id}` by {area:.1} sq units.",
-                    label.id
-                ),
+                message,
                 measured: Some(area),
                 limit: Some(OVERLAP_EPS_AREA),
                 hint: Some(String::from(
@@ -329,14 +481,14 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
         }
     }
 
-    // 4. Artboard CLIPPING (error), 5. CONTRAST (error), 6. LEGIBILITY (warning),
-    //    8. PERCEPTUAL_ENCODING (warning) for nodes and rendered sublabels.
+    // 4. Artboard CLIPPING (error), 5. CONTRAST (error), 6. LEGIBILITY (warning/error),
+    //    8. PERCEPTUAL_ENCODING (warning) for nodes, ports, and rendered sublabels.
     for node in &nodes_sorted {
         let line = (node.provenance.span.line > 0).then_some(node.provenance.span.line);
-        let finite_rect = rect_is_finite(node.rect);
-        let bbox = finite_rect.then(|| bbox_of(node.rect));
+        let valid_rect = rect_is_valid(node.rect);
+        let bbox = rect_is_finite(node.rect).then(|| bbox_of(node.rect));
 
-        if !finite_rect {
+        if !valid_rect {
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Clipping,
                 severity: Severity::Error,
@@ -344,17 +496,17 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                 location: Some(Location {
                     page: None,
                     line,
-                    bbox: None,
+                    bbox,
                 }),
-                message: format!("Node `{}` has non-finite bounding coordinates.", node.id),
+                message: format!("Invalid or inverted rectangle on node `{}`.", node.id),
                 measured: None,
                 limit: None,
                 hint: Some(String::from(
-                    "Ensure all node rectangle coordinates are finite numbers.",
+                    "Ensure all node rectangle coordinates are finite with x0 <= x1 and y0 <= y1.",
                 )),
             });
-        } else if canvas_valid {
-            let overflow = Rect2D::overflow_amount(node.rect, canvas_rect);
+        } else if let Some(inner) = inner_bounds {
+            let overflow = Rect2D::overflow_amount(node.rect, inner);
             if overflow > CLIPPING_EPS {
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::Clipping,
@@ -366,13 +518,37 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                         bbox,
                     }),
                     message: format!(
-                        "Node `{}` extends {overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
-                        node.id, scene.width, scene.height
+                        "Node `{}` extends {overflow:.1} units outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}]).",
+                        node.id, inner.x0, inner.y0, inner.x1, inner.y1
                     ),
                     measured: Some(overflow),
                     limit: Some(CLIPPING_EPS),
                     hint: Some(String::from(
-                        "Expand canvas dimensions or move node inward.",
+                        "Expand canvas dimensions, reduce canvas_pad, or move node inward.",
+                    )),
+                });
+            }
+        }
+
+        for (port_name, &[px, py]) in &node.ports {
+            if !px.is_finite() || !py.is_finite() {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Clipping,
+                    severity: Severity::Error,
+                    target: Some(format!("{}.{port_name}", node.id)),
+                    location: Some(Location {
+                        page: None,
+                        line,
+                        bbox,
+                    }),
+                    message: format!(
+                        "Non-finite port coordinate on `{}` port `{port_name}` ([{px}, {py}]).",
+                        node.id
+                    ),
+                    measured: None,
+                    limit: None,
+                    hint: Some(String::from(
+                        "Ensure all port coordinates are finite numbers.",
                     )),
                 });
             }
@@ -429,9 +605,9 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                 non_finite = true;
                 break;
             }
-            if canvas_valid {
-                let ox = (-pt[0]).max(pt[0] - scene.width).max(0.0);
-                let oy = (-pt[1]).max(pt[1] - scene.height).max(0.0);
+            if let Some(inner) = inner_bounds {
+                let ox = (inner.x0 - pt[0]).max(pt[0] - inner.x1).max(0.0);
+                let oy = (inner.y0 - pt[1]).max(pt[1] - inner.y1).max(0.0);
                 let overflow = ox.max(oy);
                 if overflow > max_overflow {
                     max_overflow = overflow;
@@ -467,8 +643,8 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                     bbox,
                 }),
                 message: format!(
-                    "Edge `{}` extends {max_overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
-                    edge.id, scene.width, scene.height
+                    "Edge `{}` extends {max_overflow:.1} units outside canvas safe zone ({:.0}x{:.0}, pad={:.1}).",
+                    edge.id, scene.width, scene.height, scene.canvas_pad
                 ),
                 measured: Some(max_overflow),
                 limit: Some(CLIPPING_EPS),
@@ -482,10 +658,10 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     // Labels: CLIPPING, CONTRAST, PERCEPTUAL_ENCODING, LEGIBILITY.
     for label in &labels_sorted {
         let line = (label.provenance.span.line > 0).then_some(label.provenance.span.line);
-        let finite_rect = rect_is_finite(label.rect);
-        let bbox = finite_rect.then(|| bbox_of(label.rect));
+        let valid_rect = rect_is_valid(label.rect);
+        let bbox = rect_is_finite(label.rect).then(|| bbox_of(label.rect));
 
-        if !finite_rect {
+        if !valid_rect {
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Clipping,
                 severity: Severity::Error,
@@ -493,17 +669,17 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                 location: Some(Location {
                     page: None,
                     line,
-                    bbox: None,
+                    bbox,
                 }),
-                message: format!("Label `{}` has non-finite bounding coordinates.", label.id),
+                message: format!("Invalid or inverted rectangle on label `{}`.", label.id),
                 measured: None,
                 limit: None,
                 hint: Some(String::from(
-                    "Ensure all label rectangle coordinates are finite numbers.",
+                    "Ensure all label rectangle coordinates are finite with x0 <= x1 and y0 <= y1.",
                 )),
             });
-        } else if canvas_valid {
-            let overflow = Rect2D::overflow_amount(label.rect, canvas_rect);
+        } else if let Some(inner) = inner_bounds {
+            let overflow = Rect2D::overflow_amount(label.rect, inner);
             if overflow > CLIPPING_EPS {
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::Clipping,
@@ -515,13 +691,13 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                         bbox,
                     }),
                     message: format!(
-                        "Label `{}` extends {overflow:.1} units outside canvas bounds ({:.0}x{:.0}).",
-                        label.id, scene.width, scene.height
+                        "Label `{}` extends {overflow:.1} units outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}]).",
+                        label.id, inner.x0, inner.y0, inner.x1, inner.y1
                     ),
                     measured: Some(overflow),
                     limit: Some(CLIPPING_EPS),
                     hint: Some(String::from(
-                        "Expand canvas dimensions or adjust label placement.",
+                        "Expand canvas dimensions, reduce canvas_pad, or adjust label placement.",
                     )),
                 });
             }
