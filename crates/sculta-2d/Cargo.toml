@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = ["native", "cli", "bundled-fonts"]
 native = ["sculta-core/native"]
-cli = ["native", "dep:clap"]
+cli = ["native", "bundled-fonts", "dep:clap"]
 bundled-fonts = ["sculta-scene2d/bundled-fonts"]
 
 [[bin]]

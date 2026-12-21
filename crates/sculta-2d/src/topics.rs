@@ -28,8 +28,8 @@ endpoint = ID(.ID)?
 args = arg (, arg)* ,?
 arg = (ID=)? val
 named = ID=val
-val = STR | NUM | BOOL | ID | [val (, val)* ,?]
-# escapes: \\\" \\n \\t \\\\ (no \\r); no trailing comma in route/arrow
+val = STR | NUM | BOOL | ID | [(val (, val)* ,?)?]
+# comment: #..EOL; escapes: \\\" \\n \\t \\\\ (no \\r); no trailing comma in route/arrow
 # rejected: for while if else fn def let mut return";
 
 const RECIPE_CLEAN_LIGHT_ZONE: &str = r#"pack("figure")
@@ -146,13 +146,6 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "topic": "grammar",
                 "lexical_tokens": count_lexical_tokens(ebnf),
                 "ebnf": ebnf,
-                "lexical_notes": {
-                    "comment": "# to end of line",
-                    "string_escapes": ["\\\"", "\\n", "\\t", "\\\\"],
-                    "disallowed_escapes": ["\\r"],
-                    "trailing_comma": "allowed in arg_list and arrays; disallowed in route/arrow",
-                    "rejected_keywords": ["for", "while", "if", "else", "fn", "def", "let", "mut", "return"]
-                }
             }))
         }
         "recipes" => Ok(json!({
@@ -279,10 +272,22 @@ mod tests {
 
     #[test]
     fn grammar_stays_under_250_lexical_tokens() {
-        let count = count_lexical_tokens(grammar_text());
+        let ebnf = grammar_text();
+        let count = count_lexical_tokens(ebnf);
         assert!(
             count > 0 && count < 250,
             "grammar lexical token count {count} must be strictly < 250"
+        );
+        assert!(
+            ebnf.contains("[(val (, val)* ,?)?]"),
+            "grammar array production must permit empty []"
+        );
+        let payload = topic_reference("grammar").expect("grammar topic");
+        let compact = serde_json::to_string(&payload).expect("serialize grammar topic");
+        let payload_tokens = count_lexical_tokens(&compact);
+        assert!(
+            payload_tokens > 0 && payload_tokens < 250,
+            "full grammar topic JSON token count {payload_tokens} must be strictly < 250: {compact}"
         );
     }
 

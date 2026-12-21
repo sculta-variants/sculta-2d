@@ -4,10 +4,13 @@
 //! `wasm32-unknown-unknown` with `--no-default-features`. Filesystem writes are gated
 //! behind `#[cfg(feature = "native")]`.
 
-#[cfg(feature = "native")]
 use std::collections::BTreeSet;
 #[cfg(feature = "native")]
-use std::path::Path;
+use std::io::Write;
+#[cfg(feature = "native")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "native")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sculta_core::host::Clock;
 #[cfg(not(feature = "native"))]
@@ -38,6 +41,8 @@ pub const MAX_PROOF_SIZE_PX: u32 = 16_384;
 pub struct SceneState {
     /// Active `Sculta-Pipe` 2D source code.
     pub source: String,
+    /// Whether an `eval` has committed a scene (distinguishes an empty program from reset state).
+    pub active: bool,
 }
 
 /// Request arguments for [`SceneSession::eval`].
@@ -290,6 +295,7 @@ impl SceneSession {
                 let mut mutated = false;
                 let _: Result<(), ()> = self.tx.apply(req.strict, |state| {
                     state.source = req.code.clone();
+                    state.active = true;
                     mutated = !req.strict;
                     Err(())
                 });
@@ -308,6 +314,7 @@ impl SceneSession {
             let mut retained = false;
             let _: Result<(), ()> = self.tx.apply(req.strict, |state| {
                 state.source = req.code.clone();
+                state.active = true;
                 retained = !req.strict;
                 Err(())
             });
@@ -316,7 +323,7 @@ impl SceneSession {
             }
             return EvalOutcome {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
                 inline_pngs: Vec::new(),
             };
         }
@@ -324,11 +331,12 @@ impl SceneSession {
         if req.lint && req.strict && !output.report.ok {
             let _: Result<(), ()> = self.tx.apply(true, |state| {
                 state.source = req.code.clone();
+                state.active = true;
                 Err(())
             });
             return EvalOutcome {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
                 inline_pngs: Vec::new(),
             };
         }
@@ -336,7 +344,7 @@ impl SceneSession {
         let Some(scene) = output.scene.as_ref() else {
             return EvalOutcome {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
                 inline_pngs: Vec::new(),
             };
         };
@@ -349,6 +357,7 @@ impl SceneSession {
                     let mut retained = false;
                     let _: Result<(), ()> = self.tx.apply(req.strict, |state| {
                         state.source = req.code.clone();
+                        state.active = true;
                         retained = !req.strict;
                         Err(())
                     });
@@ -370,15 +379,8 @@ impl SceneSession {
         } = match write_prepared_artifacts(&prepared) {
             Ok(v) => v,
             Err(err_msg) => {
-                let mut retained = false;
-                let _: Result<(), ()> = self.tx.apply(req.strict, |state| {
-                    state.source = req.code.clone();
-                    retained = !req.strict;
-                    Err(())
-                });
-                if retained {
-                    self.cache = None;
-                }
+                // Exit 2 (filesystem I/O failure) must never transition state,
+                // revision, history, or cache regardless of `req.strict`.
                 return EvalOutcome {
                     exit_code: ExitCode::CliIoError,
                     json: error_envelope(err_msg, self.tx.revision()),
@@ -390,6 +392,7 @@ impl SceneSession {
         let code_for_cache = req.code.clone();
         let _: Result<(), ()> = self.tx.apply(true, |state| {
             state.source = req.code;
+            state.active = true;
             Ok(())
         });
 
@@ -532,7 +535,22 @@ impl SceneSession {
         });
 
         if req.lint {
-            let lint_val = filtered_lint_json(&output.report, target);
+            let known_ids: BTreeSet<&str> = output
+                .diagram
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .chain(output.diagram.edges.iter().map(|e| e.id.as_str()))
+                .chain(output.scene.iter().flat_map(|scene| {
+                    scene
+                        .nodes
+                        .iter()
+                        .map(|n| n.id.as_str())
+                        .chain(scene.edges.iter().map(|e| e.id.as_str()))
+                        .chain(scene.labels.iter().map(|l| l.id.as_str()))
+                }))
+                .collect();
+            let lint_val = filtered_lint_json(&output.report, target, &known_ids);
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(String::from("lint"), lint_val);
             }
@@ -543,7 +561,7 @@ impl SceneSession {
 
     /// Exports the active clean scene to requested `.svg`/`.png` paths (strict parity).
     pub fn export_current(&mut self, req: ExportRequest) -> Result<ExportOutcome, ExportError> {
-        if self.tx.state().source.trim().is_empty() {
+        if !self.tx.state().active {
             return Err(ExportError {
                 exit_code: ExitCode::EvalError,
                 json: error_envelope("no active scene; call eval first", self.tx.revision()),
@@ -571,14 +589,14 @@ impl SceneSession {
         if !output.report.ok || output.scene.is_none() {
             return Err(ExportError {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
             });
         }
 
         let Some(scene) = output.scene.as_ref() else {
             return Err(ExportError {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
             });
         };
 
@@ -623,7 +641,7 @@ impl SceneSession {
         let Some(scene) = output.scene.as_ref() else {
             return Err(ExportError {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
             });
         };
         Ok(render_svg(scene))
@@ -639,7 +657,7 @@ impl SceneSession {
         let Some(scene) = output.scene.as_ref() else {
             return Err(ExportError {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
             });
         };
         let (png, _, _) =
@@ -651,7 +669,7 @@ impl SceneSession {
     }
 
     fn require_clean_scene(&mut self) -> Result<CompileOutput, ExportError> {
-        if self.tx.state().source.trim().is_empty() {
+        if !self.tx.state().active {
             return Err(ExportError {
                 exit_code: ExitCode::EvalError,
                 json: error_envelope("no active scene; call eval first", self.tx.revision()),
@@ -664,19 +682,19 @@ impl SceneSession {
         if !output.report.ok || output.scene.is_none() {
             return Err(ExportError {
                 exit_code: ExitCode::StrictLintFailure,
-                json: output.report.to_compact_json(),
+                json: strict_failure_report_json(&output.report),
             });
         }
         Ok(output)
     }
 
     fn ensure_compiled(&mut self) -> Result<CompileOutput, String> {
-        let active = self.tx.state().source.clone();
-        if active.trim().is_empty() {
+        if !self.tx.state().active {
             return Err(String::from(
                 "no active scene; call eval first or pass topic=...",
             ));
         }
+        let active = self.tx.state().source.clone();
         if let Some((cached_src, cached_out)) = &self.cache
             && cached_src == &active
         {
@@ -687,6 +705,12 @@ impl SceneSession {
         self.cache = Some((active, output.clone()));
         Ok(output)
     }
+}
+
+fn strict_failure_report_json(report: &LintReport) -> Value {
+    let mut strict_report = report.clone();
+    strict_report.strict_failed = !strict_report.ok;
+    strict_report.to_compact_json()
 }
 
 fn error_envelope(message: impl Into<String>, revision: u64) -> Value {
@@ -707,35 +731,50 @@ fn validate_png_size(size: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn diag_matches_target(diag: &Diagnostic, target: &str) -> bool {
+fn diag_matches_target(diag: &Diagnostic, target: &str, known_ids: &BTreeSet<&str>) -> bool {
     let Some(raw) = diag.target.as_deref() else {
         return false;
     };
+    if raw == target {
+        return true;
+    }
+    if known_ids.contains(raw) {
+        return false;
+    }
     let segment_matches = |seg: &str| {
         seg == target
-            || seg
-                .strip_prefix(target)
-                .is_some_and(|rest| rest.starts_with('.'))
+            || (!known_ids.contains(seg)
+                && seg
+                    .strip_prefix(target)
+                    .is_some_and(|rest| rest.starts_with('.')))
     };
-    segment_matches(raw)
-        || raw.split(" <-> ").any(segment_matches)
-        || raw.split(" -> ").any(segment_matches)
+    if raw.contains(" <-> ") {
+        raw.split(" <-> ").any(segment_matches)
+    } else if raw.contains(" -> ") {
+        raw.split(" -> ").any(segment_matches)
+    } else {
+        segment_matches(raw)
+    }
 }
 
-fn filtered_lint_json(report: &LintReport, target: Option<&str>) -> Value {
+fn filtered_lint_json(
+    report: &LintReport,
+    target: Option<&str>,
+    known_ids: &BTreeSet<&str>,
+) -> Value {
     let Some(t) = target else {
         return report.to_compact_json();
     };
     let errors: Vec<Diagnostic> = report
         .errors
         .iter()
-        .filter(|d| diag_matches_target(d, t))
+        .filter(|d| diag_matches_target(d, t, known_ids))
         .cloned()
         .collect();
     let warnings: Vec<Diagnostic> = report
         .warnings
         .iter()
-        .filter(|d| diag_matches_target(d, t))
+        .filter(|d| diag_matches_target(d, t, known_ids))
         .cloned()
         .collect();
     let filtered = LintReport::from_diagnostics(
@@ -749,17 +788,73 @@ fn filtered_lint_json(report: &LintReport, target: Option<&str>) -> Value {
 
 #[cfg(feature = "native")]
 fn dedup_key(path: &Path) -> String {
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+    let key = if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         let base = if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
             parent
         };
         if let Ok(canon_parent) = std::fs::canonicalize(base) {
-            return canon_parent.join(name).to_string_lossy().into_owned();
+            canon_parent.join(name).to_string_lossy().into_owned()
+        } else {
+            path.to_string_lossy().into_owned()
         }
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        key.to_lowercase()
     }
-    path.to_string_lossy().into_owned()
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        key
+    }
+}
+
+#[cfg(feature = "native")]
+fn check_target_path(
+    path: &Path,
+    label: &str,
+    seen_inodes: Option<&mut BTreeSet<(u64, u64)>>,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{label} `{}` must not be a symlink",
+                    path.display()
+                ));
+            }
+            if meta.file_type().is_dir() {
+                return Err(format!("{label} `{}` is a directory", path.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "{label} `{}` is not a regular file",
+                    path.display()
+                ));
+            }
+            if meta.permissions().readonly() {
+                return Err(format!("{label} `{}` is read-only", path.display()));
+            }
+            #[cfg(unix)]
+            if let Some(inodes) = seen_inodes {
+                use std::os::unix::fs::MetadataExt;
+                if !inodes.insert((meta.dev(), meta.ino())) {
+                    return Err(format!(
+                        "{label} `{}` aliases another output or sidecar",
+                        path.display()
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = seen_inodes;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {label} `{}`: {e}", path.display())),
+    }
 }
 
 fn preflight_outputs(
@@ -784,6 +879,7 @@ fn preflight_outputs(
         let mut planned = Vec::with_capacity(raw_paths.len());
         let mut seen_outputs = BTreeSet::new();
         let mut seen_sidecars = BTreeSet::new();
+        let mut seen_inodes = BTreeSet::new();
         let mut needs_png = false;
 
         for raw in raw_paths {
@@ -799,9 +895,7 @@ fn preflight_outputs(
             if format == ExportFormat::Png {
                 needs_png = true;
             }
-            if path.is_dir() {
-                return Err(format!("output path `{raw}` is a directory"));
-            }
+            check_target_path(path, "output path", Some(&mut seen_inodes))?;
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 return Err(format!("output path `{raw}` has no valid file name"));
             };
@@ -822,9 +916,7 @@ fn preflight_outputs(
 
             let sidecar_path = if emit_meta {
                 let sc = sidecar_path_for(path);
-                if sc.is_dir() {
-                    return Err(format!("sidecar path `{}` is a directory", sc.display()));
-                }
+                check_target_path(&sc, "sidecar path", Some(&mut seen_inodes))?;
                 let sc_key = dedup_key(&sc);
                 if !seen_sidecars.insert(sc_key.clone()) || seen_outputs.contains(&sc_key) {
                     return Err(format!(
@@ -944,38 +1036,250 @@ fn prepare_artifacts(
 }
 
 #[cfg(feature = "native")]
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "native")]
+struct FileWriteEntry<'a> {
+    dest: PathBuf,
+    label: String,
+    bytes: &'a [u8],
+}
+
+#[cfg(feature = "native")]
+struct StagedEntry {
+    dest: PathBuf,
+    label: String,
+    temp: PathBuf,
+}
+
+#[cfg(feature = "native")]
+enum BackupKind {
+    HardLink(PathBuf),
+    Renamed(PathBuf),
+}
+
+#[cfg(feature = "native")]
+struct PublishedEntry {
+    dest: PathBuf,
+    backup: Option<BackupKind>,
+}
+
+#[cfg(feature = "native")]
+fn sibling_path_candidate(dest: &Path, tag: &str) -> Result<PathBuf, std::io::Error> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = dest.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name")
+    })?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(
+        ".{name}.sculta-{tag}-{}-{seq}.tmp",
+        std::process::id()
+    )))
+}
+
+#[cfg(feature = "native")]
+fn create_unique_sibling_temp(
+    dest: &Path,
+    tag: &str,
+) -> Result<(PathBuf, std::fs::File), std::io::Error> {
+    for _ in 0..64 {
+        let candidate = sibling_path_candidate(dest, tag)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique staging file name",
+    ))
+}
+
+#[cfg(feature = "native")]
+fn backup_existing_file(dest: &Path) -> Result<Option<BackupKind>, std::io::Error> {
+    for _ in 0..64 {
+        let bak = sibling_path_candidate(dest, "bak")?;
+        match std::fs::hard_link(dest, &bak) {
+            Ok(()) => return Ok(Some(BackupKind::HardLink(bak))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => match std::fs::symlink_metadata(&bak) {
+                Ok(_) => continue,
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(dest, &bak)?;
+                    return Ok(Some(BackupKind::Renamed(bak)));
+                }
+                Err(meta_err) => return Err(meta_err),
+            },
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique backup file name",
+    ))
+}
+
+#[cfg(feature = "native")]
+fn rollback_publication(
+    staged: &[StagedEntry],
+    current_idx: usize,
+    current_backup: Option<BackupKind>,
+    published: Vec<PublishedEntry>,
+) {
+    for item in &staged[current_idx..] {
+        let _ = std::fs::remove_file(&item.temp);
+    }
+    match current_backup {
+        Some(BackupKind::HardLink(bak)) => {
+            let _ = std::fs::remove_file(bak);
+        }
+        Some(BackupKind::Renamed(bak)) => {
+            let _ = std::fs::rename(bak, &staged[current_idx].dest);
+        }
+        None => {}
+    }
+    for entry in published.into_iter().rev() {
+        match entry.backup {
+            Some(BackupKind::HardLink(bak) | BackupKind::Renamed(bak)) => {
+                let _ = std::fs::rename(bak, &entry.dest);
+            }
+            None => {
+                let _ = std::fs::remove_file(&entry.dest);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+fn write_files_atomically(
+    entries: &[FileWriteEntry<'_>],
+    fail_on_publish_idx: Option<usize>,
+) -> Result<(), String> {
+    #[cfg(not(test))]
+    let _ = fail_on_publish_idx;
+    let mut staged: Vec<StagedEntry> = Vec::with_capacity(entries.len());
+    let mut seen_inodes = BTreeSet::new();
+
+    // Phase 1: stage every artifact and sidecar to a unique sibling temp file.
+    for entry in entries {
+        if let Err(msg) = check_target_path(&entry.dest, "output path", Some(&mut seen_inodes)) {
+            for prev in &staged {
+                let _ = std::fs::remove_file(&prev.temp);
+            }
+            return Err(msg);
+        }
+
+        let (temp_path, mut file) = match create_unique_sibling_temp(&entry.dest, "stage") {
+            Ok(pair) => pair,
+            Err(err) => {
+                for prev in &staged {
+                    let _ = std::fs::remove_file(&prev.temp);
+                }
+                return Err(format!("failed to write `{}`: {err}", entry.label));
+            }
+        };
+
+        let write_res = file.write_all(entry.bytes).and_then(|()| file.flush());
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&temp_path);
+            for prev in &staged {
+                let _ = std::fs::remove_file(&prev.temp);
+            }
+            return Err(format!("failed to write `{}`: {err}", entry.label));
+        }
+
+        staged.push(StagedEntry {
+            dest: entry.dest.clone(),
+            label: entry.label.clone(),
+            temp: temp_path,
+        });
+    }
+
+    // Phase 2: back up pre-existing destinations and atomically rename staged temps.
+    let mut published: Vec<PublishedEntry> = Vec::with_capacity(staged.len());
+    for (idx, item) in staged.iter().enumerate() {
+        let backup = match std::fs::symlink_metadata(&item.dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.file_type().is_file()
+                    || meta.permissions().readonly()
+                {
+                    rollback_publication(&staged, idx, None, published);
+                    return Err(format!(
+                        "output path `{}` changed to an unwritable target before publish",
+                        item.label
+                    ));
+                }
+                match backup_existing_file(&item.dest) {
+                    Ok(bak) => bak,
+                    Err(err) => {
+                        rollback_publication(&staged, idx, None, published);
+                        return Err(format!("failed to back up `{}`: {err}", item.label));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                rollback_publication(&staged, idx, None, published);
+                return Err(format!("cannot inspect `{}`: {err}", item.label));
+            }
+        };
+
+        let rename_res = if cfg!(test) && fail_on_publish_idx == Some(idx) {
+            Err(std::io::Error::other("injected publish failure"))
+        } else {
+            std::fs::rename(&item.temp, &item.dest)
+        };
+        if let Err(err) = rename_res {
+            rollback_publication(&staged, idx, backup, published);
+            return Err(format!("failed to publish `{}`: {err}", item.label));
+        }
+
+        published.push(PublishedEntry {
+            dest: item.dest.clone(),
+            backup,
+        });
+    }
+
+    for entry in published {
+        if let Some(BackupKind::HardLink(bak) | BackupKind::Renamed(bak)) = entry.backup {
+            let _ = std::fs::remove_file(bak);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "native")]
 fn write_prepared_artifacts(prepared: &[PreparedArtifact]) -> Result<WrittenArtifacts, String> {
-    let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+    let mut entries = Vec::with_capacity(prepared.len() * 2);
     let mut exported = Vec::with_capacity(prepared.len());
     let mut sidecars = Vec::new();
     let mut inline_pngs = Vec::new();
 
     for item in prepared {
-        let out_path = Path::new(&item.raw_path);
-        let existed = out_path.exists();
-        if let Err(err) = std::fs::write(out_path, &item.bytes) {
-            for created in &created_files {
-                let _ = std::fs::remove_file(created);
-            }
-            return Err(format!("failed to write `{}`: {err}", item.raw_path));
-        }
-        if !existed {
-            created_files.push(out_path.to_path_buf());
-        }
+        entries.push(FileWriteEntry {
+            dest: PathBuf::from(&item.raw_path),
+            label: item.raw_path.clone(),
+            bytes: &item.bytes,
+        });
         exported.push(item.raw_path.clone());
 
         if let Some((sc_path_str, sc_bytes)) = &item.sidecar {
-            let sc_path = Path::new(sc_path_str);
-            let sc_existed = sc_path.exists();
-            if let Err(err) = std::fs::write(sc_path, sc_bytes) {
-                for created in &created_files {
-                    let _ = std::fs::remove_file(created);
-                }
-                return Err(format!("failed to write sidecar `{sc_path_str}`: {err}"));
-            }
-            if !sc_existed {
-                created_files.push(sc_path.to_path_buf());
-            }
+            entries.push(FileWriteEntry {
+                dest: PathBuf::from(sc_path_str),
+                label: sc_path_str.clone(),
+                bytes: sc_bytes,
+            });
             sidecars.push(sc_path_str.clone());
         }
 
@@ -983,6 +1287,8 @@ fn write_prepared_artifacts(prepared: &[PreparedArtifact]) -> Result<WrittenArti
             inline_pngs.push(png.clone());
         }
     }
+
+    write_files_atomically(&entries, None)?;
 
     Ok(WrittenArtifacts {
         exported,
@@ -1290,5 +1596,370 @@ b = box("B") | east_of(a, gap=20) | west_of(a, gap=20)
         assert!(dir.join("ok.png.sculta-meta.json").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn exit_2_write_failure_preserves_state_even_when_strict_false() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "sculta-2d-exit2-state-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let ro = dir.join("ro");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&ro).expect("mkdir ro");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 555 ro");
+
+            let mut session = SceneSession::with_fonts(test_fonts());
+            let ok = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                ..EvalRequest::default()
+            });
+            assert_eq!(ok.exit_code, ExitCode::Success);
+            let rev_before = session.revision();
+
+            let fail = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC_V2),
+                strict: false,
+                out: vec![ro.join("blocked.svg").to_string_lossy().into_owned()],
+                ..EvalRequest::default()
+            });
+            assert_eq!(fail.exit_code, ExitCode::CliIoError);
+            assert_eq!(session.revision(), rev_before);
+            assert_eq!(session.active_source(), CLEAN_SRC);
+
+            let info = session.inspect(InspectRequest::default()).expect("inspect");
+            assert_eq!(info["theme"], "clean-light");
+            assert_eq!(info["nodes"].as_array().expect("nodes").len(), 2);
+
+            let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn failed_export_preserves_preexisting_files_and_rejects_symlinks_and_case_dups() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sculta-2d-atomic-preserve-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut session = SceneSession::with_fonts(test_fonts());
+
+        // Pre-existing artifact + sidecar with read-only second target dir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro = dir.join("ro");
+            std::fs::create_dir_all(&ro).expect("mkdir ro");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 555 ro");
+
+            let a_svg = dir.join("a.svg");
+            let a_meta = dir.join("a.svg.sculta-meta.json");
+            std::fs::write(&a_svg, b"OLD_SVG").expect("write a.svg");
+            std::fs::write(&a_meta, b"OLD_META").expect("write a.meta");
+
+            let fail = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                out: vec![
+                    a_svg.to_string_lossy().into_owned(),
+                    ro.join("b.svg").to_string_lossy().into_owned(),
+                ],
+                ..EvalRequest::default()
+            });
+            assert_eq!(fail.exit_code, ExitCode::CliIoError);
+            assert_eq!(std::fs::read(&a_svg).expect("read a.svg"), b"OLD_SVG");
+            assert_eq!(std::fs::read(&a_meta).expect("read a.meta"), b"OLD_META");
+            assert_eq!(
+                std::fs::read_dir(&ro).expect("read ro").count(),
+                0,
+                "ro dir must remain empty"
+            );
+            let mut root_names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("read dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            root_names.sort();
+            assert_eq!(root_names, vec!["a.svg", "a.svg.sculta-meta.json", "ro"]);
+
+            // Pre-existing read-only sidecar rejects before modifying artifact.
+            let ro_svg = dir.join("ro_meta.svg");
+            let ro_sc = dir.join("ro_meta.svg.sculta-meta.json");
+            std::fs::write(&ro_svg, b"KEEP_SVG").expect("write ro_svg");
+            std::fs::write(&ro_sc, b"KEEP_META").expect("write ro_sc");
+            std::fs::set_permissions(&ro_sc, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod 444 sidecar");
+            let fail_sc = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                out: vec![ro_svg.to_string_lossy().into_owned()],
+                ..EvalRequest::default()
+            });
+            assert_eq!(fail_sc.exit_code, ExitCode::CliIoError);
+            assert_eq!(std::fs::read(&ro_svg).expect("read ro_svg"), b"KEEP_SVG");
+            assert_eq!(std::fs::read(&ro_sc).expect("read ro_sc"), b"KEEP_META");
+            let _ = std::fs::set_permissions(&ro_sc, std::fs::Permissions::from_mode(0o644));
+
+            // Dangling symlink output after valid first output.
+            let bad_link = dir.join("bad_link.svg");
+            std::os::unix::fs::symlink(dir.join("missing/target.svg"), &bad_link)
+                .expect("symlink dangling");
+            let fail_link = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                out: vec![
+                    a_svg.to_string_lossy().into_owned(),
+                    bad_link.to_string_lossy().into_owned(),
+                ],
+                ..EvalRequest::default()
+            });
+            assert_eq!(fail_link.exit_code, ExitCode::CliIoError);
+            assert_eq!(std::fs::read(&a_svg).expect("read a.svg"), b"OLD_SVG");
+            assert_eq!(std::fs::read(&a_meta).expect("read a.meta"), b"OLD_META");
+
+            // Sidecar symlink aliasing the SVG output.
+            let sym_svg = dir.join("sym.svg");
+            let sym_meta = dir.join("sym.svg.sculta-meta.json");
+            std::fs::write(&sym_svg, b"ORIG_SYM_SVG").expect("write sym.svg");
+            std::os::unix::fs::symlink(&sym_svg, &sym_meta).expect("symlink sidecar->svg");
+            let fail_alias = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                out: vec![sym_svg.to_string_lossy().into_owned()],
+                ..EvalRequest::default()
+            });
+            assert_eq!(fail_alias.exit_code, ExitCode::CliIoError);
+            assert_eq!(
+                std::fs::read(&sym_svg).expect("read sym.svg"),
+                b"ORIG_SYM_SVG"
+            );
+
+            let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+        }
+
+        // Case-insensitive duplicate path guard on macOS/Windows.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let case_dir = dir.join("case");
+            std::fs::create_dir_all(&case_dir).expect("mkdir case");
+            let dup = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                out: vec![
+                    case_dir.join("x.svg").to_string_lossy().into_owned(),
+                    case_dir.join("X.svg").to_string_lossy().into_owned(),
+                ],
+                ..EvalRequest::default()
+            });
+            assert_eq!(dup.exit_code, ExitCode::CliIoError);
+            assert_eq!(std::fs::read_dir(&case_dir).expect("read case").count(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn publish_rollback_restores_existing_and_removes_new_files() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::{FileWriteEntry, write_files_atomically};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sculta-2d-publish-rb-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let existing = dir.join("existing.svg");
+        let created = dir.join("new.svg");
+        let second = dir.join("second.svg");
+        std::fs::write(&existing, b"ORIGINAL").expect("write existing");
+        std::fs::write(&second, b"SECOND_ORIG").expect("write second");
+
+        let entries = [
+            FileWriteEntry {
+                dest: existing.clone(),
+                label: existing.to_string_lossy().into_owned(),
+                bytes: b"NEW_EXISTING",
+            },
+            FileWriteEntry {
+                dest: created.clone(),
+                label: created.to_string_lossy().into_owned(),
+                bytes: b"NEW_CREATED",
+            },
+            FileWriteEntry {
+                dest: second.clone(),
+                label: second.to_string_lossy().into_owned(),
+                bytes: b"NEW_SECOND",
+            },
+        ];
+
+        let err = write_files_atomically(&entries, Some(2)).expect_err("must fail at index 2");
+        assert!(err.contains("failed to publish"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read(&existing).expect("read existing"),
+            b"ORIGINAL"
+        );
+        assert!(!created.exists(), "newly created file must be removed");
+        assert_eq!(std::fs::read(&second).expect("read second"), b"SECOND_ORIG");
+        let mut remaining: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["existing.svg", "second.svg"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diag_matches_target_respects_explicit_ids() {
+        let mut session = SceneSession::with_fonts(test_fonts());
+        let src = r#"
+pack("figure")
+a = box("Alpha")
+b = box("Beta") | east_of(a, gap=80) | align_y(a)
+c = box("Gamma") | east_of(b, gap=80) | align_y(b)
+arrow(b.east -> c.west, id="a.extra", role="flow")
+"#;
+        let out = session.eval(EvalRequest {
+            code: String::from(src),
+            ..EvalRequest::default()
+        });
+        assert_eq!(out.exit_code, ExitCode::Success);
+
+        let insp_a = session
+            .inspect(InspectRequest {
+                lint: true,
+                target: Some(String::from("a")),
+                topic: None,
+            })
+            .expect("inspect a");
+        assert_eq!(insp_a["edges"].as_array().expect("edges").len(), 0);
+        assert_eq!(insp_a["lint"]["summary"]["warnings"], 0);
+
+        let insp_edge = session
+            .inspect(InspectRequest {
+                lint: true,
+                target: Some(String::from("a.extra")),
+                topic: None,
+            })
+            .expect("inspect a.extra");
+        assert_eq!(insp_edge["edges"].as_array().expect("edges").len(), 1);
+        assert_eq!(insp_edge["lint"]["summary"]["warnings"], 1);
+    }
+
+    #[test]
+    fn strict_failed_is_independent_of_cached_eval_strictness() {
+        let mut session = SceneSession::with_fonts(test_fonts());
+        let unconnected = r#"
+pack("figure")
+a = box("Alpha", ports=[])
+b = box("Beta") | east_of(a, gap=80) | align_y(a)
+arrow(a.east -> b.west, role="flow", label="bad")
+"#;
+        let non_strict = session.eval(EvalRequest {
+            code: String::from(unconnected),
+            strict: false,
+            ..EvalRequest::default()
+        });
+        assert_eq!(non_strict.exit_code, ExitCode::Success);
+
+        let mem_err = session
+            .export_svg_memory()
+            .expect_err("must reject unconnected");
+        assert_eq!(mem_err.exit_code, ExitCode::StrictLintFailure);
+        assert_eq!(mem_err.json["strict_failed"], true);
+
+        #[cfg(feature = "native")]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "sculta-2d-strict-flag-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let out_svg = dir.join("out.svg");
+
+            let err1 = session
+                .export_current(ExportRequest {
+                    paths: vec![out_svg.to_string_lossy().into_owned()],
+                    size: 320,
+                    emit_meta: true,
+                })
+                .expect_err("must reject");
+            assert_eq!(err1.exit_code, ExitCode::StrictLintFailure);
+            assert_eq!(err1.json["strict_failed"], true);
+            assert!(!out_svg.exists());
+
+            // Clean eval then undo back to unconnected draft must yield identical strict_failed=true.
+            let clean = session.eval(EvalRequest {
+                code: String::from(CLEAN_SRC),
+                ..EvalRequest::default()
+            });
+            assert_eq!(clean.exit_code, ExitCode::Success);
+            session.tx(TxAction::Undo, None).expect("undo");
+
+            let err2 = session
+                .export_current(ExportRequest {
+                    paths: vec![out_svg.to_string_lossy().into_owned()],
+                    size: 320,
+                    emit_meta: true,
+                })
+                .expect_err("must reject after undo");
+            assert_eq!(err2.exit_code, ExitCode::StrictLintFailure);
+            assert_eq!(err2.json["strict_failed"], true);
+            assert!(!out_svg.exists());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn committed_empty_program_is_distinct_from_reset_state() {
+        let mut session = SceneSession::with_fonts(test_fonts());
+        assert!(session.inspect(InspectRequest::default()).is_err());
+        assert!(session.export_svg_memory().is_err());
+
+        let empty = session.eval(EvalRequest {
+            code: String::from("  \n# empty diagram\n"),
+            ..EvalRequest::default()
+        });
+        assert_eq!(empty.exit_code, ExitCode::Success);
+
+        let info = session
+            .inspect(InspectRequest::default())
+            .expect("committed empty scene should be inspectable");
+        assert_eq!(info["nodes"].as_array().expect("nodes").len(), 0);
+        assert_eq!(info["edges"].as_array().expect("edges").len(), 0);
+        let svg = session
+            .export_svg_memory()
+            .expect("committed empty scene should export svg");
+        assert!(svg.contains("<svg"));
+
+        session.tx(TxAction::Reset, None).expect("reset");
+        assert!(session.inspect(InspectRequest::default()).is_err());
+        assert!(session.export_svg_memory().is_err());
     }
 }

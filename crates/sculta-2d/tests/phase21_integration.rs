@@ -151,9 +151,19 @@ fn mcp_schema_and_lazy_topic_budgets() {
     let reported_tokens = grammar_json["lexical_tokens"]
         .as_u64()
         .expect("lexical_tokens integer");
-    let actual_tokens = count_lexical_tokens(grammar_text()) as u64;
+    let ebnf = grammar_text();
+    assert!(
+        ebnf.contains("[(val (, val)* ,?)?]"),
+        "grammar EBNF must allow empty [] arrays"
+    );
+    let actual_tokens = count_lexical_tokens(ebnf) as u64;
     assert_eq!(reported_tokens, actual_tokens);
     assert!(reported_tokens > 0 && reported_tokens < 250);
+    let payload_tokens = count_lexical_tokens(&grammar_res.text);
+    assert!(
+        payload_tokens > 0 && payload_tokens < 250,
+        "full grammar topic JSON payload ({payload_tokens} tokens) must be < 250"
+    );
 
     assert_eq!(
         AVAILABLE_TOPICS,
@@ -771,6 +781,11 @@ mod cli_tests {
             serde_json::from_slice(&topic_grammar.stdout).expect("grammar JSON");
         assert_eq!(grammar_json["topic"], "grammar");
         assert!(grammar_json["lexical_tokens"].as_u64().expect("tokens") < 250);
+        let compact_grammar = serde_json::to_string(&grammar_json).expect("compact grammar JSON");
+        assert!(
+            super::count_lexical_tokens(&compact_grammar) < 250,
+            "full CLI grammar topic payload must be < 250 lexical tokens"
+        );
 
         assert_eq!(run_cli(&["--help"], None).status.code(), Some(0));
         assert_eq!(run_cli(&["--version"], None).status.code(), Some(0));
@@ -1014,6 +1029,139 @@ mod cli_tests {
         assert!(!dir_nometa.join("fig.png.sculta-meta.json").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cli_atomic_export_and_late_failure_safety() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDirGuard::new("atomic-export");
+        let clean = dir.write_file("clean.sp", CLEAN_V1);
+        let clean_s = clean.to_string_lossy();
+
+        // 1. Pre-existing SVG + sidecar preserved when second target dir is read-only.
+        let ro = dir.path().join("ro");
+        fs::create_dir_all(&ro).expect("mkdir ro");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).expect("chmod 555 ro");
+        let a_svg = dir.path().join("a.svg");
+        let a_meta = dir.path().join("a.svg.sculta-meta.json");
+        fs::write(&a_svg, b"OLD_SVG").expect("write a.svg");
+        fs::write(&a_meta, b"OLD_META").expect("write a.meta");
+
+        let res_ro = run_cli(
+            &[
+                "export",
+                &clean_s,
+                "--out",
+                &a_svg.to_string_lossy(),
+                "--out",
+                &ro.join("b.svg").to_string_lossy(),
+            ],
+            None,
+        );
+        assert_eq!(res_ro.status.code(), Some(2));
+        assert_eq!(fs::read(&a_svg).expect("read a.svg"), b"OLD_SVG");
+        assert_eq!(fs::read(&a_meta).expect("read a.meta"), b"OLD_META");
+        assert_eq!(fs::read_dir(&ro).expect("read ro").count(), 0);
+
+        // 2. Dangling symlink output leaves prior outputs untouched.
+        let bad_link = dir.path().join("bad_link.svg");
+        symlink(dir.path().join("missing/target.svg"), &bad_link).expect("symlink dangling");
+        let res_link = run_cli(
+            &[
+                "export",
+                &clean_s,
+                "--out",
+                &a_svg.to_string_lossy(),
+                "--out",
+                &bad_link.to_string_lossy(),
+            ],
+            None,
+        );
+        assert_eq!(res_link.status.code(), Some(2));
+        assert_eq!(fs::read(&a_svg).expect("read a.svg"), b"OLD_SVG");
+        assert_eq!(fs::read(&a_meta).expect("read a.meta"), b"OLD_META");
+
+        // 3. Sidecar symlink pointing to SVG is rejected without overwriting SVG.
+        let sym_svg = dir.path().join("sym.svg");
+        let sym_meta = dir.path().join("sym.svg.sculta-meta.json");
+        fs::write(&sym_svg, b"KEEP_SVG").expect("write sym.svg");
+        symlink(&sym_svg, &sym_meta).expect("symlink sidecar->svg");
+        let res_alias = run_cli(
+            &["export", &clean_s, "--out", &sym_svg.to_string_lossy()],
+            None,
+        );
+        assert_eq!(res_alias.status.code(), Some(2));
+        assert_eq!(fs::read(&sym_svg).expect("read sym.svg"), b"KEEP_SVG");
+
+        // 4. Late write failure (RLIMIT_FSIZE=128 with SIGXFSZ ignored) leaves zero truncated/temp files.
+        let lim_fresh = dir.path().join("lim_fresh");
+        let lim_existing = dir.path().join("lim_existing");
+        fs::create_dir_all(&lim_fresh).expect("mkdir lim_fresh");
+        fs::create_dir_all(&lim_existing).expect("mkdir lim_existing");
+        let existing_svg = lim_existing.join("fig.svg");
+        fs::write(&existing_svg, b"PRIOR_SVG").expect("write prior svg");
+
+        let py_script = r#"
+import resource, signal, subprocess, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+p = subprocess.run([sys.argv[1], "export", sys.argv[2], "--out", sys.argv[3]], restore_signals=False)
+sys.exit(p.returncode)
+"#;
+        let fresh_out = lim_fresh.join("fig.svg");
+        let lim1 = Command::new("python3")
+            .args([
+                "-c",
+                py_script,
+                bin(),
+                &clean_s,
+                &fresh_out.to_string_lossy(),
+            ])
+            .output()
+            .expect("run python3 rlimit fresh");
+        assert_eq!(
+            lim1.status.code(),
+            Some(2),
+            "rlimit fresh export must exit 2: stderr={}",
+            String::from_utf8_lossy(&lim1.stderr)
+        );
+        assert_eq!(
+            fs::read_dir(&lim_fresh).expect("read lim_fresh").count(),
+            0,
+            "rlimit failure must leave zero truncated or temp files"
+        );
+
+        let lim2 = Command::new("python3")
+            .args([
+                "-c",
+                py_script,
+                bin(),
+                &clean_s,
+                &existing_svg.to_string_lossy(),
+            ])
+            .output()
+            .expect("run python3 rlimit existing");
+        assert_eq!(
+            lim2.status.code(),
+            Some(2),
+            "rlimit overwrite export must exit 2: stderr={}",
+            String::from_utf8_lossy(&lim2.stderr)
+        );
+        assert_eq!(
+            fs::read(&existing_svg).expect("read existing_svg"),
+            b"PRIOR_SVG"
+        );
+        assert_eq!(
+            fs::read_dir(&lim_existing)
+                .expect("read lim_existing")
+                .count(),
+            1,
+            "rlimit failure must leave only the untouched pre-existing file"
+        );
+
+        let _ = fs::set_permissions(&ro, fs::Permissions::from_mode(0o755));
+    }
+
     #[test]
     fn cli_live_stdio_mcp_jsonrpc_roundtrip() {
         let dir = TempDirGuard::new("mcp-stdio");
@@ -1154,6 +1302,72 @@ mod cli_tests {
         .expect("inspect JSON");
         assert_eq!(insp_json["theme"], "clean-light");
         assert_eq!(insp_json["nodes"].as_array().expect("nodes").len(), 2);
+        let rev_v1 = insp_json["revision"].as_u64().expect("v1 revision");
+
+        // Explicit null arguments are rejected without mutating or resetting state.
+        send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "eval", "arguments": { "code": CLEAN_V2, "strict": null } }
+        }));
+        assert_eq!(recv()["result"]["isError"], true);
+
+        send(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "tx", "arguments": { "action": "reset", "tag": null } }
+        }));
+        assert_eq!(recv()["result"]["isError"], true);
+
+        // Exit-2 write failure with strict=false preserves active scene and revision.
+        #[cfg(unix)]
+        let ro_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir.path().join("ro");
+            fs::create_dir_all(&ro).expect("mkdir ro");
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).expect("chmod 555 ro");
+            send(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "eval",
+                    "arguments": {
+                        "code": CLEAN_V2,
+                        "strict": false,
+                        "out": [ro.join("blocked.svg").to_string_lossy()]
+                    }
+                }
+            }));
+            assert_eq!(recv()["result"]["isError"], true);
+            ro
+        };
+
+        send(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "inspect", "arguments": {} }
+        }));
+        let after_err = recv();
+        assert_eq!(after_err["result"]["isError"], false);
+        let after_err_json: Value = serde_json::from_str(
+            after_err["result"]["content"][0]["text"]
+                .as_str()
+                .expect("inspect text"),
+        )
+        .expect("inspect JSON");
+        assert_eq!(after_err_json["revision"].as_u64(), Some(rev_v1));
+        assert_eq!(after_err_json["theme"], "clean-light");
+        assert_eq!(after_err_json["nodes"].as_array().expect("nodes").len(), 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&ro_guard, fs::Permissions::from_mode(0o755));
+        }
 
         // export current clean scene to svg + sidecar
         send(&json!({

@@ -51,7 +51,7 @@ fn opt_bool(
     default: bool,
 ) -> Result<bool, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None => Ok(default),
         Some(Value::Bool(v)) => Ok(*v),
         Some(_) => Err(format!("`{key}` must be a boolean")),
     }
@@ -59,7 +59,7 @@ fn opt_bool(
 
 fn opt_string(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(format!("`{key}` must be a string")),
     }
@@ -67,7 +67,7 @@ fn opt_string(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<
 
 fn opt_u32(obj: &serde_json::Map<String, Value>, key: &str, default: u32) -> Result<u32, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None => Ok(default),
         Some(Value::Number(n)) => n
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
@@ -81,7 +81,7 @@ fn opt_string_array(
     key: &str,
 ) -> Result<Vec<String>, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None => Ok(Vec::new()),
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
@@ -464,5 +464,58 @@ arrow(a.east -> b.west, role="flow", label="send")
             .expect("resp")["result"]["isError"],
             true
         );
+    }
+
+    #[test]
+    fn explicit_null_args_are_rejected_without_mutating_state() {
+        let mut server = Sculta2dMcp::with_fonts(test_fonts());
+        let ok = call(&mut server, 1, "eval", json!({ "code": SAMPLE }));
+        assert_eq!(ok["result"]["isError"], false);
+
+        let before = call(&mut server, 2, "inspect", json!({}));
+        assert_eq!(before["result"]["isError"], false);
+        let before_val: Value = serde_json::from_str(
+            before["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("inspect json");
+        let rev_before = before_val["revision"].as_u64().expect("revision");
+        assert_eq!(before_val["nodes"].as_array().expect("nodes").len(), 2);
+
+        let null_cases = [
+            ("eval", json!({ "code": SAMPLE, "strict": null })),
+            ("eval", json!({ "code": SAMPLE, "lint": null })),
+            ("eval", json!({ "code": SAMPLE, "out": null })),
+            ("eval", json!({ "code": SAMPLE, "size": null })),
+            ("eval", json!({ "code": SAMPLE, "emit_meta": null })),
+            ("inspect", json!({ "lint": null })),
+            ("inspect", json!({ "target": null })),
+            ("inspect", json!({ "topic": null })),
+            ("tx", json!({ "action": "reset", "tag": null })),
+            ("export", json!({ "path": null })),
+            ("export", json!({ "paths": null })),
+            ("export", json!({ "size": null })),
+            ("export", json!({ "emit_meta": null })),
+        ];
+
+        for (idx, (tool, args)) in null_cases.into_iter().enumerate() {
+            let resp = call(&mut server, 100 + idx as u64, tool, args.clone());
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "tool `{tool}` with args {args} must reject explicit null"
+            );
+        }
+
+        let after = call(&mut server, 200, "inspect", json!({}));
+        assert_eq!(after["result"]["isError"], false);
+        let after_val: Value = serde_json::from_str(
+            after["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("inspect json");
+        assert_eq!(after_val["revision"].as_u64(), Some(rev_before));
+        assert_eq!(after_val["nodes"].as_array().expect("nodes").len(), 2);
     }
 }
