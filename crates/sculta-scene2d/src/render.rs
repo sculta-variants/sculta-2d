@@ -81,9 +81,8 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    text.replace("\r\n", "\n")
-        .split(['\n', '\r'])
-        .map(str::to_owned)
+    cosmic_text::LineIter::new(text)
+        .map(|(range, _ending)| text[range].to_owned())
         .collect()
 }
 

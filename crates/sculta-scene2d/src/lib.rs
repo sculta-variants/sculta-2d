@@ -981,17 +981,26 @@ mod tests {
             Err(crate::RenderError::NoUsableFonts(_))
         ));
 
-        // 3. Truncated (15%) IBMPlexSans-Regular.otf is rejected by both paths.
-        let trunc_len = (plex_bytes.len() * 15) / 100;
-        let trunc_reg = crate::FontRegistry::from_slices([&plex_bytes[..trunc_len]]);
-        assert!(matches!(
-            crate::TextMeasurer::new(&trunc_reg),
-            Err(crate::FontError::NoUsableFonts(_))
-        ));
-        assert!(matches!(
-            crate::render_png_proof(&text_scene, &trunc_reg, 300),
-            Err(crate::RenderError::NoUsableFonts(_))
-        ));
+        // 3. Truncated IBMPlexSans-Regular.otf across 5%..=99% (including missing trailing hmtx)
+        // is rejected by both paths.
+        for pct in [5usize, 15, 50, 75, 99] {
+            let trunc_len = (plex_bytes.len() * pct) / 100;
+            let trunc_reg = crate::FontRegistry::from_slices([&plex_bytes[..trunc_len]]);
+            assert!(
+                matches!(
+                    crate::TextMeasurer::new(&trunc_reg),
+                    Err(crate::FontError::NoUsableFonts(_))
+                ),
+                "expected NoUsableFonts for {pct}% truncated Plex in TextMeasurer"
+            );
+            assert!(
+                matches!(
+                    crate::render_png_proof(&text_scene, &trunc_reg, 300),
+                    Err(crate::RenderError::NoUsableFonts(_))
+                ),
+                "expected NoUsableFonts for {pct}% truncated Plex in render_png_proof"
+            );
+        }
 
         // 4. Mixed [corrupt, valid_jetbrains_mono] skips the corrupt slice and succeeds.
         let mixed_reg = crate::FontRegistry::from_slices([corrupt_cff.as_slice(), mono_bytes]);
@@ -1333,22 +1342,117 @@ mod tests {
     }
 
     #[test]
-    fn lone_cr_produces_two_tspans_matching_layout_text() {
+    fn lone_cr_and_mixed_endings_match_cosmic_text_line_iter() {
         let mono_bytes = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice();
         let reg = crate::FontRegistry::from_slices([mono_bytes]);
         let mut measurer = crate::TextMeasurer::new(&reg).expect("mono registry loads");
-        let layout = measurer.layout_text("alpha\rbeta", 12.0, 400, true, None);
-        assert_eq!(layout.lines, vec!["alpha", "beta"]);
-
         let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
-        let node = make_node(
-            "n_cr",
+
+        for (sample, expected_lines) in [
+            ("alpha\rbeta", vec!["alpha", "beta"]),
+            ("a\n\rb", vec!["a", "b"]),
+            ("a\r\nb", vec!["a", "b"]),
+            ("a\r\n\rb", vec!["a", "", "b"]),
+        ] {
+            let layout = measurer.layout_text(sample, 12.0, 400, true, None);
+            assert_eq!(
+                layout.lines, expected_lines,
+                "layout mismatch for {sample:?}"
+            );
+
+            let node = make_node(
+                "n_cr",
+                NodeKind::Node,
+                sample,
+                Rect2D::new(20.0, 20.0, 160.0, 110.0),
+                None,
+                tokens,
+            );
+            let scene = Scene2D {
+                units: String::from("px"),
+                width: 200.0,
+                height: 140.0,
+                canvas_pad: 10.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: vec![node],
+                edges: Vec::new(),
+                labels: Vec::new(),
+            };
+            let svg = render_svg(&scene);
+            let non_empty_count = layout.lines.iter().filter(|l| !l.is_empty()).count();
+            assert_eq!(
+                svg.matches("<tspan").count(),
+                non_empty_count,
+                "SVG non-empty tspan count must match layout_text for {sample:?}: {svg}"
+            );
+            if sample == "a\r\n\rb" {
+                assert!(
+                    svg.contains("dy=\"31.2\">b</tspan>"),
+                    "blank middle line must advance dy by two line heights (31.2): {svg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_container_header_band_and_subpixel_font_floor() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        for kind in [NodeKind::Zone, NodeKind::Group] {
+            for (title, lbl_rect) in [
+                ("WWW", Rect2D::new(73.0, 25.0, 135.0, 52.0)),
+                ("WWW DNS", Rect2D::new(119.0, 25.0, 181.0, 52.0)),
+            ] {
+                let mut container = make_node(
+                    "ctr",
+                    kind,
+                    title,
+                    Rect2D::new(20.0, 20.0, 250.0, 165.0),
+                    None,
+                    tokens,
+                );
+                container.font_size = 18.0;
+                let lbl = SceneLabel {
+                    id: String::from("lbl"),
+                    owner_id: String::from("e_cross"),
+                    text: String::from("Over"),
+                    rect: lbl_rect,
+                    color: tokens.primary_ink,
+                    bg_color: tokens.surface,
+                    font_size: 10.0,
+                    provenance: SourceProvenance::default(),
+                };
+                let scene = Scene2D {
+                    units: String::from("px"),
+                    width: 300.0,
+                    height: 200.0,
+                    canvas_pad: 10.0,
+                    theme: ThemeId::CleanLight,
+                    title: None,
+                    nodes: vec![container],
+                    edges: Vec::new(),
+                    labels: vec![lbl],
+                };
+                let diags = lint_scene(&scene);
+                assert!(
+                    diags.iter().any(|d| d.code == DiagnosticCode::Collision
+                        && d.severity == Severity::Error
+                        && d.target.as_deref() == Some("lbl <-> ctr.header")),
+                    "{kind:?} wide header `{title}` collision missed: {diags:?}"
+                );
+            }
+        }
+
+        // Sub-pixel font size (< 1.0px) must be Error, while 8.0px stays Warning.
+        let mut subpx = make_node(
+            "n_subpx",
             NodeKind::Node,
-            "alpha\rbeta",
-            Rect2D::new(20.0, 20.0, 160.0, 90.0),
+            "Invisible",
+            Rect2D::new(20.0, 20.0, 140.0, 80.0),
             None,
             tokens,
         );
+        subpx.font_size = 0.001;
         let scene = Scene2D {
             units: String::from("px"),
             width: 200.0,
@@ -1356,15 +1460,16 @@ mod tests {
             canvas_pad: 10.0,
             theme: ThemeId::CleanLight,
             title: None,
-            nodes: vec![node],
+            nodes: vec![subpx],
             edges: Vec::new(),
             labels: Vec::new(),
         };
-        let svg = render_svg(&scene);
-        assert_eq!(
-            svg.matches("<tspan").count(),
-            layout.lines.len(),
-            "SVG tspan count must match layout_text line count for lone CR: {svg}"
+        let diags = lint_scene(&scene);
+        assert!(
+            diags.iter().any(|d| d.code == DiagnosticCode::Legibility
+                && d.severity == Severity::Error
+                && d.target.as_deref() == Some("n_subpx")),
+            "expected sub-pixel Legibility Error: {diags:?}"
         );
     }
 }

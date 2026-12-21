@@ -108,18 +108,107 @@ pub(crate) struct VerifiedFonts {
     pub mono_family: String,
 }
 
-/// Validates each slice in `registry` by probing glyph outline generation in `usvg`.
+fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn check_sfnt_offset_table(bytes: &[u8], table_start: usize) -> bool {
+    let Some(sfnt) = bytes.get(table_start..table_start.saturating_add(4)) else {
+        return false;
+    };
+    if !matches!(sfnt, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true") {
+        return false;
+    }
+    let Some(num_tables) = read_be_u16(bytes, table_start + 4) else {
+        return false;
+    };
+    if num_tables == 0 {
+        return false;
+    }
+    let Some(dir_start) = table_start.checked_add(12) else {
+        return false;
+    };
+    let Some(dir_bytes) = usize::from(num_tables).checked_mul(16) else {
+        return false;
+    };
+    let Some(dir_end) = dir_start.checked_add(dir_bytes) else {
+        return false;
+    };
+    if dir_end > bytes.len() {
+        return false;
+    }
+    for idx in 0..usize::from(num_tables) {
+        let rec = dir_start + idx * 16;
+        let Some(offset) = read_be_u32(bytes, rec + 8).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(length) = read_be_u32(bytes, rec + 12).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(length) else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ensures every SFNT table record `(offset, length)` lies completely within `bytes`.
 ///
-/// Only slices whose family produces a non-empty outlined bounding box for `"Ag0"` survive.
+/// Rejects fonts truncated in trailing tables (such as `hmtx`) even if outline tables still parse.
+fn sfnt_tables_within_bounds(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if &bytes[0..4] == b"ttcf" {
+        let Some(num_fonts) = read_be_u32(bytes, 8).map(|v| v as usize) else {
+            return false;
+        };
+        if num_fonts == 0 {
+            return false;
+        }
+        let Some(offsets_bytes) = num_fonts.checked_mul(4) else {
+            return false;
+        };
+        let Some(offsets_end) = 12usize.checked_add(offsets_bytes) else {
+            return false;
+        };
+        if offsets_end > bytes.len() {
+            return false;
+        }
+        for idx in 0..num_fonts {
+            let Some(table_start) = read_be_u32(bytes, 12 + idx * 4).map(|v| v as usize) else {
+                return false;
+            };
+            if !check_sfnt_offset_table(bytes, table_start) {
+                return false;
+            }
+        }
+        return true;
+    }
+    check_sfnt_offset_table(bytes, 0)
+}
+
+/// Validates each slice in `registry` by checking SFNT table bounds, probing glyph outline
+/// generation in `usvg`, and confirming `usvg`/`cosmic-text` width agreement on `"Hello World"`.
+///
 /// Returns [`FontError::NoUsableFonts`] when zero usable slices remain.
 pub(crate) fn verify_font_registry(registry: &FontRegistry) -> Result<VerifiedFonts, FontError> {
-    const PROBE_TEXT: &str = "Ag0";
+    const PROBE_TEXT: &str = "Hello World";
 
     let mut verified_slices: Vec<Vec<u8>> = Vec::new();
     let mut verified_families: Vec<String> = Vec::new();
 
     for slice in registry.slices() {
-        if slice.is_empty() {
+        if !sfnt_tables_within_bounds(slice) {
             continue;
         }
         let mut probe_db = usvg::fontdb::Database::new();
@@ -140,12 +229,19 @@ pub(crate) fn verify_font_registry(registry: &FontRegistry) -> Result<VerifiedFo
             continue;
         }
 
+        let mut c_db = fontdb::Database::new();
+        c_db.load_font_data(slice.clone());
+        if c_db.faces().count() == 0 {
+            continue;
+        }
+        let mut c_fs = FontSystem::new_with_locale_and_db(String::from("en-US"), c_db);
+
         let shared_db = Arc::new(probe_db);
         let mut slice_usable = false;
         for family in &families {
             let escaped = escape_xml(family);
             let probe_svg = format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"128\" height=\"40\"><text x=\"4\" y=\"28\" font-size=\"16\" font-family=\"{escaped}\">{PROBE_TEXT}</text></svg>"
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512\" height=\"48\"><text x=\"4\" y=\"32\" font-size=\"18\" font-family=\"{escaped}\">{PROBE_TEXT}</text></svg>"
             );
             let opt = usvg::Options {
                 font_family: family.clone(),
@@ -154,7 +250,24 @@ pub(crate) fn verify_font_registry(registry: &FontRegistry) -> Result<VerifiedFo
             };
             if let Ok(tree) = usvg::Tree::from_str(&probe_svg, &opt) {
                 let bb = tree.root().bounding_box();
-                if bb.width() > 0.0 && bb.height() > 0.0 {
+                let usvg_w = f64::from(bb.width());
+                let usvg_h = f64::from(bb.height());
+                if usvg_w <= 0.0 || usvg_h <= 0.0 {
+                    continue;
+                }
+                let mut buf = Buffer::new(&mut c_fs, Metrics::new(18.0, 18.0 * 1.3));
+                buf.set_size(None, None);
+                buf.set_wrap(Wrap::None);
+                let attrs = Attrs::new()
+                    .family(Family::Name(family))
+                    .weight(Weight::NORMAL);
+                buf.set_text(PROBE_TEXT, &attrs, Shaping::Advanced, None);
+                buf.shape_until_scroll(&mut c_fs, false);
+                let cosmic_w = buf
+                    .layout_runs()
+                    .map(|r| f64::from(r.line_w))
+                    .fold(0.0_f64, f64::max);
+                if cosmic_w > 0.0 && usvg_w >= 0.65 * cosmic_w && usvg_w <= 1.30 * cosmic_w {
                     slice_usable = true;
                     if !verified_families.contains(family) {
                         verified_families.push(family.clone());

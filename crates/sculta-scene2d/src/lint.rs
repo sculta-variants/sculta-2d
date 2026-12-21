@@ -86,10 +86,9 @@ pub(crate) fn container_header_rect(node: &SceneNode, _tokens: &ThemeTokens) -> 
         return None;
     }
 
-    let tx = node.rect.x0 + 12.0;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    let mut max_w = 0.0_f64;
+    let mut has_header_text = false;
 
     let valid_label_size = node.font_size.is_finite() && node.font_size > 0.0;
     if valid_label_size && let (Some(first), Some(last)) = (label_first, label_last) {
@@ -97,12 +96,7 @@ pub(crate) fn container_header_rect(node: &SceneNode, _tokens: &ThemeTokens) -> 
         let label_lh = node.font_size * 1.3;
         min_y = min_y.min(label_y0 + (first as f64) * label_lh - node.font_size);
         max_y = max_y.max(label_y0 + (last as f64) * label_lh + node.font_size * 0.3);
-        let max_chars = label_lines
-            .iter()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0);
-        max_w = max_w.max((max_chars as f64) * node.font_size * 0.65);
+        has_header_text = true;
     }
 
     if let (Some(first), Some(last)) = (sub_first, sub_last) {
@@ -116,20 +110,21 @@ pub(crate) fn container_header_rect(node: &SceneNode, _tokens: &ThemeTokens) -> 
         };
         min_y = min_y.min(sub_y0 + (first as f64) * sub_lh - sub_size);
         max_y = max_y.max(sub_y0 + (last as f64) * sub_lh + sub_size * 0.3);
-        let max_chars = sub_lines
-            .iter()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0);
-        max_w = max_w.max((max_chars as f64) * sub_size * 0.65);
+        has_header_text = true;
     }
 
-    if !min_y.is_finite() || !max_y.is_finite() || max_w <= 0.0 {
+    if !min_y.is_finite() || !max_y.is_finite() || !has_header_text {
         return None;
     }
 
-    let x0 = (tx - 2.0).max(node.rect.x0).min(node.rect.x1);
-    let x1 = (tx + max_w + 4.0).min(node.rect.x1).max(x0);
+    // Reserve the full horizontal header band across the container (inset by 8 units when wide
+    // enough, falling back to full node width when narrow) so wide glyphs (e.g. `WWW`) cannot be
+    // obscured by edge labels, while keeping the container body below `y1` exempt from collisions.
+    let (x0, x1) = if node.rect.width() > 16.0 {
+        (node.rect.x0 + 8.0, node.rect.x1 - 8.0)
+    } else {
+        (node.rect.x0, node.rect.x1)
+    };
     let y0 = min_y.max(node.rect.y0).min(node.rect.y1);
     let y1 = max_y.min(node.rect.y1).max(y0);
     if x1 <= x0 || y1 <= y0 {
@@ -256,7 +251,24 @@ fn check_text_accessibility(
         });
     } else {
         let px = to_px(font_size, units);
-        if !px.is_finite() || px < MIN_LEGIBLE_FONT_PX {
+        if !px.is_finite() || px < 1.0 {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Legibility,
+                severity: Severity::Error,
+                target: Some(target.to_owned()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox,
+                }),
+                message: format!(
+                    "{descriptor} font size {px:.3}px is below minimum visible 1.0px floor."
+                ),
+                measured: px.is_finite().then_some(px),
+                limit: Some(1.0),
+                hint: Some(legibility_hint.to_owned()),
+            });
+        } else if px < MIN_LEGIBLE_FONT_PX {
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Legibility,
                 severity: Severity::Warning,
@@ -269,7 +281,7 @@ fn check_text_accessibility(
                 message: format!(
                     "{descriptor} font size {px:.1}px is below legibility floor {MIN_LEGIBLE_FONT_PX:.1}px."
                 ),
-                measured: px.is_finite().then_some(px),
+                measured: Some(px),
                 limit: Some(MIN_LEGIBLE_FONT_PX),
                 hint: Some(legibility_hint.to_owned()),
             });
