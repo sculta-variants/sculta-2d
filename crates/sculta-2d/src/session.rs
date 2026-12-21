@@ -873,6 +873,12 @@ mod macos_fs {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
     }
 
+    /// Rejects parent directories carrying any `ACL_ENTRY_FILE_INHERIT` extended ACL entry.
+    ///
+    /// This fail-closed check is intentional: newly created sibling staging files would inherit
+    /// directory ACL entries at creation time, which can leave unremovable staging residue
+    /// (inherited `deny delete`) or expose private replacement contents before permissions and
+    /// target ACLs are copied (inherited `allow read`).
     fn parent_has_file_inherit_acl(c_path: &CString) -> Result<bool, io::Error> {
         // SAFETY: `c_path` is a valid NUL-terminated path; returned handle is owned by us if non-null.
         let acl = unsafe { acl_get_file(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
@@ -966,7 +972,7 @@ mod macos_fs {
         }
         match parent_has_file_inherit_acl(&c_path) {
             Ok(true) => Err(format!(
-                "parent directory `{}` has file-inheritable ACL entries that prevent safe private staging and cleanup",
+                "parent directory `{}` has file-inheritable ACL entries that prevent safe private staging and cleanup; export to a directory without file_inherit ACLs (inspect with 'ls -led')",
                 parent.display()
             )),
             Ok(false) => Ok(()),
@@ -1341,6 +1347,9 @@ fn create_unique_sibling_temp(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+            // Intentionally fail-closed private mode (`0o600`): fresh staging files must not
+            // open an exposure window before atomic publication or before Phase 2 copies the
+            // mode/ACL of an existing target file on replacement.
             opts.mode(0o600);
         }
         match opts.open(&candidate) {
@@ -2644,6 +2653,17 @@ arrow(a.east -> b.west, role="flow", label="bad")
             ..EvalRequest::default()
         });
         assert_eq!(res1.exit_code, ExitCode::CliIoError);
+        let err1 = res1.json["error"].as_str().expect("error string");
+        assert!(
+            err1.contains(
+                "file-inheritable ACL entries that prevent safe private staging and cleanup"
+            ),
+            "expected preserved ACL prefix, got: {err1}"
+        );
+        assert!(
+            err1.contains("ls -led"),
+            "expected actionable `ls -led` hint, got: {err1}"
+        );
         assert_eq!(std::fs::read_dir(&dd_inh).expect("read dd_inh").count(), 0);
 
         // Case 2: cross-dir with normal first dir and file_inherit second dir leaves both clean.

@@ -6,7 +6,7 @@
 //! deterministic soft preferences for auto-sizing, container shrink-wrap, and
 //! overlap-free staggering.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 
@@ -1679,11 +1679,27 @@ fn build_soft_rules(
         peers.sort_by_key(|&peer| (!flush_peers.contains(&(anchor, side, peer)), peer));
     }
 
+    // Build deterministic directional child adjacency across all four sides (including
+    // symmetric inverse views so e.g. `u north_of v` also registers `v` as a South-child of `u`).
+    let mut dir_children: BTreeMap<(usize, PeerSide), Vec<usize>> = BTreeMap::new();
+    for &(u, v, side, _) in &directional_records {
+        dir_children.entry((v, side)).or_default().push(u);
+        dir_children
+            .entry((u, side.opposite()))
+            .or_default()
+            .push(v);
+    }
+    for children in dir_children.values_mut() {
+        children.sort_unstable();
+        children.dedup();
+    }
+
     // Tier 2: Unified peer staggering across inverse directions and perpendicular alignments.
     let mut suppress_pref_gap: BTreeSet<(usize, usize, PeerSide)> = BTreeSet::new();
     let mut suppress_perp_x: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut suppress_perp_y: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut staggered_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut staggered_dir: BTreeMap<(usize, usize), PeerSide> = BTreeMap::new();
 
     for (&(anchor, side), peers) in &peer_buckets {
         if peers.len() < 2 {
@@ -1754,52 +1770,108 @@ fn build_soft_rules(
             prev = curr;
         }
 
-        // Stagger perpendicularly pinned peers along the directional axis and suppress
-        // their preferred-gap equality to `anchor` so they do not pile onto `first`.
+        // Stagger perpendicularly pinned peers along the directional axis past the full
+        // directional descendant chain of each predecessor, and suppress their
+        // preferred-gap equality to `anchor` so they do not pile onto `first` or its subtree.
         if let Some(&first_dir) = dir_peers.first() {
-            let mut staggered_first_dir = false;
-            for pred in std::iter::once(first).chain(perp_peers.iter().copied()) {
-                let pair_key = ordered_pair(pred, first_dir);
-                if !direct_dir_pairs.contains(&pair_key) && staggered_pairs.insert(pair_key) {
-                    push_directional_stagger(
-                        pred,
-                        first_dir,
-                        side,
-                        input.default_gap,
-                        pred == first,
-                        &mut rules,
-                    );
-                    if is_horiz_side {
-                        x_edges.push((first_dir, pred));
-                    } else {
-                        y_edges.push((first_dir, pred));
+            let mut stagger_past_chain = |pred: usize, curr: usize, allow_exact: bool| {
+                // If `(pred, curr)` was already directionally staggered in an earlier bucket
+                // (e.g. a diamond `hub -> {p1, p2} -> q`), suppress the anchor's preferred gap
+                // to whichever peer sits further along `side`.
+                if let Some(&existing_side) = staggered_dir.get(&(pred, curr)) {
+                    if existing_side == side {
+                        suppress_pref_gap.insert((anchor, curr, side));
+                    } else if existing_side == side.opposite() {
+                        suppress_pref_gap.insert((anchor, pred, side));
                     }
-                    staggered_first_dir = true;
                 }
-            }
-            if staggered_first_dir {
-                suppress_pref_gap.insert((anchor, first_dir, side));
+
+                let empty_excl: BTreeSet<usize> = BTreeSet::new();
+                let curr_descendants: BTreeSet<usize> =
+                    directional_descendants(curr, side, &dir_children, &empty_excl)
+                        .into_keys()
+                        .collect();
+                let pred_descendants =
+                    directional_descendants(pred, side, &dir_children, &curr_descendants);
+
+                let curr_parent = effective_parent[curr];
+                let valid_preds: Vec<(usize, usize)> = pred_descendants
+                    .iter()
+                    .filter_map(|(&d, &depth)| {
+                        if d != pred && effective_parent[d] != curr_parent {
+                            return None;
+                        }
+                        let pair_key = ordered_pair(d, curr);
+                        if direct_dir_pairs.contains(&pair_key)
+                            || staggered_pairs.contains(&pair_key)
+                        {
+                            return None;
+                        }
+                        Some((d, depth))
+                    })
+                    .collect();
+
+                if valid_preds.is_empty() {
+                    return;
+                }
+
+                // Emit `STRENGTH_STAGGER_EXACT` only on a single terminal leaf of
+                // `pred_descendants` (deepest BFS depth, preferring non-containers and later
+                // declaration indices), leaving intermediate ancestors with only
+                // `STRENGTH_STAGGER_MIN` so child chains preserve `STRENGTH_PREFERRED_GAP`.
+                let exact_target: Option<usize> = if allow_exact {
+                    valid_preds
+                        .iter()
+                        .copied()
+                        .filter(|&(d, _)| {
+                            dir_children.get(&(d, side)).is_none_or(|children| {
+                                !children.iter().any(|&child| {
+                                    pred_descendants.contains_key(&child)
+                                        && (child == pred || effective_parent[child] == curr_parent)
+                                })
+                            })
+                        })
+                        .max_by_key(|&(d, depth)| {
+                            let is_leaf_node = !(input.nodes[d].is_container || has_children[d]);
+                            (depth, is_leaf_node, d)
+                        })
+                        .map(|(d, _)| d)
+                } else {
+                    None
+                };
+
+                let mut emitted = false;
+                for (d, _) in valid_preds {
+                    let pair_key = ordered_pair(d, curr);
+                    if staggered_pairs.insert(pair_key) {
+                        push_directional_stagger(
+                            d,
+                            curr,
+                            side,
+                            input.default_gap,
+                            exact_target == Some(d),
+                            &mut rules,
+                        );
+                        staggered_dir.insert((d, curr), side);
+                        staggered_dir.insert((curr, d), side.opposite());
+                        if is_horiz_side {
+                            x_edges.push((curr, d));
+                        } else {
+                            y_edges.push((curr, d));
+                        }
+                        emitted = true;
+                    }
+                }
+                if emitted {
+                    suppress_pref_gap.insert((anchor, curr, side));
+                }
+            };
+
+            for pred in std::iter::once(first).chain(perp_peers.iter().copied()) {
+                stagger_past_chain(pred, first_dir, pred == first);
             }
             for pair in dir_peers.windows(2) {
-                let prev_dir = pair[0];
-                let curr_dir = pair[1];
-                let pair_key = ordered_pair(prev_dir, curr_dir);
-                if !direct_dir_pairs.contains(&pair_key) && staggered_pairs.insert(pair_key) {
-                    push_directional_stagger(
-                        prev_dir,
-                        curr_dir,
-                        side,
-                        input.default_gap,
-                        true,
-                        &mut rules,
-                    );
-                    if is_horiz_side {
-                        x_edges.push((curr_dir, prev_dir));
-                    } else {
-                        y_edges.push((curr_dir, prev_dir));
-                    }
-                    suppress_pref_gap.insert((anchor, curr_dir, side));
-                }
+                stagger_past_chain(pair[0], pair[1], true);
             }
         }
     }
@@ -2018,6 +2090,38 @@ fn build_soft_rules(
     }
 
     (rules, aux_count)
+}
+
+/// Collects `root` and all descendants reachable by following `side`-children
+/// in `dir_children`, using bounded cycle-safe BFS and stopping before entering
+/// any node in `excluded`. Returns each visited node paired with its BFS depth.
+fn directional_descendants(
+    root: usize,
+    side: PeerSide,
+    dir_children: &BTreeMap<(usize, PeerSide), Vec<usize>>,
+    excluded: &BTreeSet<usize>,
+) -> BTreeMap<usize, usize> {
+    let mut visited: BTreeMap<usize, usize> = BTreeMap::new();
+    if excluded.contains(&root) {
+        return visited;
+    }
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    visited.insert(root, 0);
+    queue.push_back((root, 0));
+
+    while let Some((curr, depth)) = queue.pop_front() {
+        if let Some(children) = dir_children.get(&(curr, side)) {
+            for &child in children {
+                if excluded.contains(&child) || visited.contains_key(&child) {
+                    continue;
+                }
+                visited.insert(child, depth + 1);
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+
+    visited
 }
 
 /// Emits directional stagger rules placing `curr` past `prev` along `side`.
@@ -4176,5 +4280,666 @@ mod tests {
                 "flush_first={flush_first}: peers must not overlap anchor a"
             );
         }
+    }
+
+    #[test]
+    fn tree_chain_peer_stagger_fu008_repro() {
+        let gap = 24.0;
+        let input = SolverInput {
+            nodes: vec![
+                node("hub", 120.0, 40.0, 1),
+                node("p1", 100.0, 36.0, 2),
+                node("p2", 100.0, 36.0, 3),
+                node("q", 100.0, 36.0, 4),
+            ],
+            constraints: vec![
+                constraint(
+                    "p1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p1 south_of hub",
+                    2,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p1 align_x hub",
+                    2,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p2 south_of hub",
+                    3,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p2 align_x hub",
+                    3,
+                ),
+                constraint(
+                    "q",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p1"),
+                        gap,
+                        flush: false,
+                    },
+                    "q south_of p1",
+                    4,
+                ),
+                constraint(
+                    "q",
+                    ConstraintKind::AlignX {
+                        target: String::from("p1"),
+                    },
+                    "q align_x p1",
+                    4,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: gap,
+        };
+
+        let layout = solve_layout(&input).expect("FU-008 tree-chain repro must solve");
+        let rects: Vec<_> = layout.rects.values().copied().collect();
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects_overlap(rects[i], rects[j]),
+                    "unexpected overlap between {:?} and {:?}",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
+
+        let r_p1 = layout.rects["p1"];
+        let r_q = layout.rects["q"];
+        let r_p2 = layout.rects["p2"];
+        assert!(
+            r_p2.y0 >= r_q.y1 + gap - 1e-3,
+            "p2 must clear q by default_gap: p2={r_p2:?}, q={r_q:?}"
+        );
+        assert!(
+            (r_q.y0 - (r_p1.y1 + gap)).abs() < 1e-3,
+            "q must preserve preferred gap below p1: p1={r_p1:?}, q={r_q:?}"
+        );
+        assert!(
+            (r_p2.y0 - (r_q.y1 + gap)).abs() < 1e-3,
+            "p2 must hug default_gap below q: q={r_q:?}, p2={r_p2:?}"
+        );
+        assert_eq!(
+            layout,
+            solve_layout(&input).expect("repeated solve must be deterministic")
+        );
+    }
+
+    #[test]
+    fn tree_chain_peer_stagger_multilevel_and_branching() {
+        let gap = 20.0;
+        // Multi-level chains: hub -> p1 -> q1 -> q2, hub -> p2 -> r1, hub -> p3.
+        let chain_layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("hub", 120.0, 40.0, 1),
+                node("p1", 100.0, 36.0, 2),
+                node("q1", 100.0, 36.0, 3),
+                node("q2", 100.0, 36.0, 4),
+                node("p2", 100.0, 36.0, 5),
+                node("r1", 100.0, 36.0, 6),
+                node("p3", 100.0, 36.0, 7),
+            ],
+            constraints: vec![
+                constraint(
+                    "p1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p1 south_of hub",
+                    2,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p1 align_x hub",
+                    2,
+                ),
+                constraint(
+                    "q1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p1"),
+                        gap,
+                        flush: false,
+                    },
+                    "q1 south_of p1",
+                    3,
+                ),
+                constraint(
+                    "q1",
+                    ConstraintKind::AlignX {
+                        target: String::from("p1"),
+                    },
+                    "q1 align_x p1",
+                    3,
+                ),
+                constraint(
+                    "q2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("q1"),
+                        gap,
+                        flush: false,
+                    },
+                    "q2 south_of q1",
+                    4,
+                ),
+                constraint(
+                    "q2",
+                    ConstraintKind::AlignX {
+                        target: String::from("q1"),
+                    },
+                    "q2 align_x q1",
+                    4,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p2 south_of hub",
+                    5,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p2 align_x hub",
+                    5,
+                ),
+                constraint(
+                    "r1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p2"),
+                        gap,
+                        flush: false,
+                    },
+                    "r1 south_of p2",
+                    6,
+                ),
+                constraint(
+                    "r1",
+                    ConstraintKind::AlignX {
+                        target: String::from("p2"),
+                    },
+                    "r1 align_x p2",
+                    6,
+                ),
+                constraint(
+                    "p3",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p3 south_of hub",
+                    7,
+                ),
+                constraint(
+                    "p3",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p3 align_x hub",
+                    7,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: gap,
+        })
+        .expect("multi-level tree-chain layout must solve");
+
+        let ordered = ["hub", "p1", "q1", "q2", "p2", "r1", "p3"];
+        for pair in ordered.windows(2) {
+            let prev = chain_layout.rects[pair[0]];
+            let curr = chain_layout.rects[pair[1]];
+            assert!(
+                (curr.y0 - (prev.y1 + gap)).abs() < 1e-3,
+                "{} must sit exactly {gap} below {}: prev={prev:?}, curr={curr:?}",
+                pair[1],
+                pair[0]
+            );
+        }
+        let all_chain: Vec<_> = chain_layout.rects.values().copied().collect();
+        for i in 0..all_chain.len() {
+            for j in (i + 1)..all_chain.len() {
+                assert!(!rects_overlap(all_chain[i], all_chain[j]));
+            }
+        }
+
+        // Branching children under p1: q1 (height 36) and q2 (height 72) both south_of(p1).
+        let branch_layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("hub", 120.0, 40.0, 1),
+                node("p1", 100.0, 36.0, 2),
+                node("q1", 90.0, 36.0, 3),
+                node("q2", 90.0, 72.0, 4),
+                node("p2", 100.0, 36.0, 5),
+            ],
+            constraints: vec![
+                constraint(
+                    "p1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p1 south_of hub",
+                    2,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p1 align_x hub",
+                    2,
+                ),
+                constraint(
+                    "q1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p1"),
+                        gap,
+                        flush: false,
+                    },
+                    "q1 south_of p1",
+                    3,
+                ),
+                constraint(
+                    "q2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p1"),
+                        gap,
+                        flush: false,
+                    },
+                    "q2 south_of p1",
+                    4,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p2 south_of hub",
+                    5,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p2 align_x hub",
+                    5,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: gap,
+        })
+        .expect("branching children layout must solve");
+
+        let r_q1 = branch_layout.rects["q1"];
+        let r_q2 = branch_layout.rects["q2"];
+        let r_p2 = branch_layout.rects["p2"];
+        assert!(r_p2.y0 >= r_q1.y1 + gap - 1e-3);
+        assert!(r_p2.y0 >= r_q2.y1 + gap - 1e-3);
+        let all_branch: Vec<_> = branch_layout.rects.values().copied().collect();
+        for i in 0..all_branch.len() {
+            for j in (i + 1)..all_branch.len() {
+                assert!(!rects_overlap(all_branch[i], all_branch[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn tree_chain_peer_stagger_all_four_directions_symmetric() {
+        let gap = 24.0;
+        let dir_cases = [
+            ("east", super::PeerSide::East),
+            ("west", super::PeerSide::West),
+            ("north", super::PeerSide::North),
+            ("south", super::PeerSide::South),
+        ];
+
+        let mk_dir = |side: super::PeerSide, target: &str| match side {
+            super::PeerSide::East => ConstraintKind::EastOf {
+                target: target.to_owned(),
+                gap,
+                flush: false,
+            },
+            super::PeerSide::West => ConstraintKind::WestOf {
+                target: target.to_owned(),
+                gap,
+                flush: false,
+            },
+            super::PeerSide::North => ConstraintKind::NorthOf {
+                target: target.to_owned(),
+                gap,
+                flush: false,
+            },
+            super::PeerSide::South => ConstraintKind::SouthOf {
+                target: target.to_owned(),
+                gap,
+                flush: false,
+            },
+        };
+        let mk_align = |side: super::PeerSide, target: &str| {
+            if side.is_horizontal() {
+                ConstraintKind::AlignY {
+                    target: target.to_owned(),
+                }
+            } else {
+                ConstraintKind::AlignX {
+                    target: target.to_owned(),
+                }
+            }
+        };
+
+        for (label, side) in dir_cases {
+            let layout = solve_layout(&SolverInput {
+                nodes: vec![
+                    node("hub", 110.0, 44.0, 1),
+                    node("p1", 96.0, 38.0, 2),
+                    node("p2", 96.0, 38.0, 3),
+                    node("q", 96.0, 38.0, 4),
+                ],
+                constraints: vec![
+                    constraint("p1", mk_dir(side, "hub"), "p1 dir hub", 2),
+                    constraint("p1", mk_align(side, "hub"), "p1 align hub", 2),
+                    constraint("p2", mk_dir(side, "hub"), "p2 dir hub", 3),
+                    constraint("p2", mk_align(side, "hub"), "p2 align hub", 3),
+                    constraint("q", mk_dir(side, "p1"), "q dir p1", 4),
+                    constraint("q", mk_align(side, "p1"), "q align p1", 4),
+                ],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: gap,
+            })
+            .expect("symmetric 4-direction chain must solve");
+
+            let all: Vec<_> = layout.rects.values().copied().collect();
+            for i in 0..all.len() {
+                for j in (i + 1)..all.len() {
+                    assert!(
+                        !rects_overlap(all[i], all[j]),
+                        "{label}: unexpected overlap {:?} vs {:?}",
+                        all[i],
+                        all[j]
+                    );
+                }
+            }
+
+            let r_hub = layout.rects["hub"];
+            let r_p1 = layout.rects["p1"];
+            let r_q = layout.rects["q"];
+            let r_p2 = layout.rects["p2"];
+            match side {
+                super::PeerSide::East => {
+                    assert!((r_p1.x0 - (r_hub.x1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_q.x0 - (r_p1.x1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_p2.x0 - (r_q.x1 + gap)).abs() < 1e-3, "{label}");
+                }
+                super::PeerSide::West => {
+                    assert!((r_hub.x0 - (r_p1.x1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_p1.x0 - (r_q.x1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_q.x0 - (r_p2.x1 + gap)).abs() < 1e-3, "{label}");
+                }
+                super::PeerSide::North => {
+                    assert!((r_hub.y0 - (r_p1.y1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_p1.y0 - (r_q.y1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_q.y0 - (r_p2.y1 + gap)).abs() < 1e-3, "{label}");
+                }
+                super::PeerSide::South => {
+                    assert!((r_p1.y0 - (r_hub.y1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_q.y0 - (r_p1.y1 + gap)).abs() < 1e-3, "{label}");
+                    assert!((r_p2.y0 - (r_q.y1 + gap)).abs() < 1e-3, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tree_chain_peer_stagger_diamond_no_conflict_or_overlap() {
+        let gap = 24.0;
+        let constraints = vec![
+            constraint(
+                "p1",
+                ConstraintKind::SouthOf {
+                    target: String::from("hub"),
+                    gap,
+                    flush: false,
+                },
+                "p1 south_of hub",
+                2,
+            ),
+            constraint(
+                "p1",
+                ConstraintKind::AlignX {
+                    target: String::from("hub"),
+                },
+                "p1 align_x hub",
+                2,
+            ),
+            constraint(
+                "p2",
+                ConstraintKind::SouthOf {
+                    target: String::from("hub"),
+                    gap,
+                    flush: false,
+                },
+                "p2 south_of hub",
+                3,
+            ),
+            constraint(
+                "p2",
+                ConstraintKind::AlignX {
+                    target: String::from("hub"),
+                },
+                "p2 align_x hub",
+                3,
+            ),
+            constraint(
+                "q",
+                ConstraintKind::SouthOf {
+                    target: String::from("p1"),
+                    gap,
+                    flush: false,
+                },
+                "q south_of p1",
+                4,
+            ),
+            constraint(
+                "q",
+                ConstraintKind::AlignX {
+                    target: String::from("p1"),
+                },
+                "q align_x p1",
+                4,
+            ),
+            constraint(
+                "q",
+                ConstraintKind::SouthOf {
+                    target: String::from("p2"),
+                    gap,
+                    flush: false,
+                },
+                "q south_of p2",
+                5,
+            ),
+        ];
+
+        // Test both forward and reversed declaration orders.
+        for reverse in [false, true] {
+            let mut nodes = vec![
+                node("hub", 110.0, 40.0, 1),
+                node("p1", 100.0, 36.0, 2),
+                node("p2", 100.0, 36.0, 3),
+                node("q", 100.0, 36.0, 4),
+            ];
+            if reverse {
+                nodes.reverse();
+            }
+            let layout = solve_layout(&SolverInput {
+                nodes,
+                constraints: constraints.clone(),
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: gap,
+            })
+            .expect("diamond layout must solve cleanly");
+
+            let all: Vec<_> = layout.rects.values().copied().collect();
+            for i in 0..all.len() {
+                for j in (i + 1)..all.len() {
+                    assert!(
+                        !rects_overlap(all[i], all[j]),
+                        "reverse={reverse}: diamond overlap {:?} vs {:?}",
+                        all[i],
+                        all[j]
+                    );
+                }
+            }
+            let r_hub = layout.rects["hub"];
+            let r_p1 = layout.rects["p1"];
+            let r_p2 = layout.rects["p2"];
+            let r_q = layout.rects["q"];
+            assert!(r_p1.y0 >= r_hub.y1 + gap - EPS);
+            assert!(r_p2.y0 >= r_hub.y1 + gap - EPS);
+            assert!(r_q.y0 >= r_p1.y1 + gap - EPS);
+            assert!(r_q.y0 >= r_p2.y1 + gap - EPS);
+        }
+    }
+
+    #[test]
+    fn tree_chain_peer_stagger_explicit_peer_order_no_regression() {
+        let gap = 24.0;
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("hub", 110.0, 40.0, 1),
+                node("p1", 100.0, 36.0, 2),
+                node("p2", 100.0, 36.0, 3),
+                node("q", 100.0, 36.0, 4),
+            ],
+            constraints: vec![
+                constraint(
+                    "p1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p1 south_of hub",
+                    2,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p1 align_x hub",
+                    2,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap,
+                        flush: false,
+                    },
+                    "p2 south_of hub",
+                    3,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p2 align_x hub",
+                    3,
+                ),
+                constraint(
+                    "p2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p1"),
+                        gap,
+                        flush: false,
+                    },
+                    "p2 south_of p1",
+                    3,
+                ),
+                constraint(
+                    "q",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p1"),
+                        gap,
+                        flush: false,
+                    },
+                    "q south_of p1",
+                    4,
+                ),
+                constraint(
+                    "q",
+                    ConstraintKind::AlignX {
+                        target: String::from("p1"),
+                    },
+                    "q align_x p1",
+                    4,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: gap,
+        })
+        .expect("explicit p2 south_of p1 with sibling child q must solve");
+
+        let all: Vec<_> = layout.rects.values().copied().collect();
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert!(
+                    !rects_overlap(all[i], all[j]),
+                    "unexpected overlap {:?} vs {:?}",
+                    all[i],
+                    all[j]
+                );
+            }
+        }
+        assert!(layout.rects["p2"].y0 >= layout.rects["p1"].y1 + gap - EPS);
+        assert!(layout.rects["q"].y0 >= layout.rects["p1"].y1 + gap - EPS);
     }
 }

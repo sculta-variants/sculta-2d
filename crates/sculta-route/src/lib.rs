@@ -1,14 +1,20 @@
-//! Narrow-waist 2D port/obstacle routing IR, router traits, and deterministic stub router.
+//! Narrow-waist 2D port/obstacle routing IR, router traits, Hanan A* router, and Sugiyama seeder.
+
+pub mod hanan;
+pub mod sugiyama;
 
 use std::collections::BTreeMap;
 
 use sculta_core::lint::Rect2D;
 use serde::{Deserialize, Serialize};
 
+pub use hanan::{HananAStarRouter, HananRouterConfig};
+pub use sugiyama::LayeredSugiyamaSeeder;
+
 /// Geometric tolerance for coordinate coincidence and orthogonality checks.
-const EPS: f64 = 1e-6;
+pub(crate) const EPS: f64 = 1e-6;
 /// Minimum vertical/horizontal detour offset for wrap-around orthogonal routes.
-const MIN_WRAP_DETOUR: f64 = 24.0;
+pub(crate) const MIN_WRAP_DETOUR: f64 = 24.0;
 
 /// Cardinal port attachment side on a node in 2D y-down SVG coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -168,6 +174,31 @@ pub trait SugiyamaSeeder {
         node_ids: &[String],
         edges: &[(String, String)],
     ) -> BTreeMap<String, usize>;
+
+    /// Assigns dense `(rank, order_in_rank)` coordinates for `node_ids` given directed
+    /// `(source, target)` edges.
+    ///
+    /// The default implementation derives dense per-rank ordering from [`Self::assign_ranks`]
+    /// using deterministic lexicographical node-ID order.
+    fn assign_layers(
+        &self,
+        node_ids: &[String],
+        edges: &[(String, String)],
+    ) -> BTreeMap<String, (usize, usize)> {
+        let ranks = self.assign_ranks(node_ids, edges);
+        let mut by_rank: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for (id, rank) in ranks {
+            by_rank.entry(rank).or_default().push(id);
+        }
+        let mut out = BTreeMap::new();
+        for (rank, mut ids) in by_rank {
+            ids.sort();
+            for (order, id) in ids.into_iter().enumerate() {
+                out.insert(id, (rank, order));
+            }
+        }
+        out
+    }
 }
 
 /// Deterministic Phase 2.1 orthogonal port-stub router.
@@ -681,7 +712,7 @@ fn append_orthogonal_join(
     }
 }
 
-fn facing_stub_len(stub_len: f64, forward_gap: f64, perp_gap: f64) -> f64 {
+pub(crate) fn facing_stub_len(stub_len: f64, forward_gap: f64, perp_gap: f64) -> f64 {
     if forward_gap > 0.0 || (forward_gap.abs() <= EPS && perp_gap.abs() <= EPS) {
         stub_len.min(forward_gap.max(0.0) * 0.5)
     } else {
@@ -746,7 +777,7 @@ fn perpendicular_stub_corner(
     }
 }
 
-fn classify_side(normal: [f64; 2]) -> PortSide {
+pub(crate) fn classify_side(normal: [f64; 2]) -> PortSide {
     if !is_finite_point(normal) {
         return PortSide::Center;
     }
@@ -767,14 +798,14 @@ fn classify_side(normal: [f64; 2]) -> PortSide {
     }
 }
 
-fn sanitize_point(pt: [f64; 2]) -> [f64; 2] {
+pub(crate) fn sanitize_point(pt: [f64; 2]) -> [f64; 2] {
     [
         if pt[0].is_finite() { pt[0] } else { 0.0 },
         if pt[1].is_finite() { pt[1] } else { 0.0 },
     ]
 }
 
-fn sanitize_non_negative(val: f64) -> f64 {
+pub(crate) fn sanitize_non_negative(val: f64) -> f64 {
     if val.is_finite() && val > 0.0 {
         val
     } else {
@@ -782,11 +813,11 @@ fn sanitize_non_negative(val: f64) -> f64 {
     }
 }
 
-fn is_finite_point(pt: [f64; 2]) -> bool {
+pub(crate) fn is_finite_point(pt: [f64; 2]) -> bool {
     pt[0].is_finite() && pt[1].is_finite()
 }
 
-fn points_close(a: [f64; 2], b: [f64; 2]) -> bool {
+pub(crate) fn points_close(a: [f64; 2], b: [f64; 2]) -> bool {
     (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() <= EPS
 }
 
@@ -811,7 +842,7 @@ fn dot2(a: [f64; 2], b: [f64; 2]) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
 
-fn hypot(dx: f64, dy: f64) -> f64 {
+pub(crate) fn hypot(dx: f64, dy: f64) -> f64 {
     dx.hypot(dy)
 }
 
