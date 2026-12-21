@@ -117,14 +117,10 @@ pub(crate) fn container_header_rect(node: &SceneNode, _tokens: &ThemeTokens) -> 
         return None;
     }
 
-    // Reserve the full horizontal header band across the container (inset by 8 units when wide
-    // enough, falling back to full node width when narrow) so wide glyphs (e.g. `WWW`) cannot be
-    // obscured by edge labels, while keeping the container body below `y1` exempt from collisions.
-    let (x0, x1) = if node.rect.width() > 16.0 {
-        (node.rect.x0 + 8.0, node.rect.x1 - 8.0)
-    } else {
-        (node.rect.x0, node.rect.x1)
-    };
+    // Reserve the full horizontal header band across the container so title glyphs near either
+    // edge (e.g. `WWW` on a narrow container) cannot be obscured by edge labels, while keeping
+    // the container body below `y1` exempt from collisions.
+    let (x0, x1) = (node.rect.x0, node.rect.x1);
     let y0 = min_y.max(node.rect.y0).min(node.rect.y1);
     let y1 = max_y.min(node.rect.y1).max(y0);
     if x1 <= x0 || y1 <= y0 {

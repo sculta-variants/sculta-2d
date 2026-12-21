@@ -1353,11 +1353,21 @@ mod tests {
             ("a\n\rb", vec!["a", "b"]),
             ("a\r\nb", vec!["a", "b"]),
             ("a\r\n\rb", vec!["a", "", "b"]),
+            ("a\n", vec!["a", ""]),
+            ("a\r", vec!["a", ""]),
+            ("a\r\n", vec!["a", ""]),
+            ("a\n\r", vec!["a", ""]),
+            ("\n", vec!["", ""]),
         ] {
             let layout = measurer.layout_text(sample, 12.0, 400, true, None);
             assert_eq!(
                 layout.lines, expected_lines,
                 "layout mismatch for {sample:?}"
+            );
+            assert_eq!(
+                crate::render::split_lines(sample),
+                layout.lines,
+                "split_lines mismatch for {sample:?}"
             );
 
             let node = make_node(
@@ -1441,6 +1451,148 @@ mod tests {
                     "{kind:?} wide header `{title}` collision missed: {diags:?}"
                 );
             }
+
+            // Narrow container right-edge regression (critic re-audit 3):
+            // `ctr` [20,20,85,165] with title `WWW` at 18px has ink through x=82;
+            // a foreign label at x=78 must collide with `ctr.header` without any inset.
+            let mut narrow_ctr = make_node(
+                "ctr",
+                kind,
+                "WWW",
+                Rect2D::new(20.0, 20.0, 85.0, 165.0),
+                None,
+                tokens,
+            );
+            narrow_ctr.font_size = 18.0;
+            let child_a = make_node(
+                "a",
+                NodeKind::Node,
+                "A",
+                Rect2D::new(34.0, 80.0, 72.0, 130.0),
+                Some("ctr"),
+                tokens,
+            );
+            let node_b = make_node(
+                "b",
+                NodeKind::Node,
+                "B",
+                Rect2D::new(295.0, 80.0, 385.0, 130.0),
+                None,
+                tokens,
+            );
+            let e_cross = SceneEdge {
+                id: String::from("e_cross"),
+                source_id: String::from("a"),
+                source_port: String::from("north"),
+                target_id: String::from("b"),
+                target_port: String::from("north"),
+                points: vec![[53.0, 80.0], [53.0, 54.0], [340.0, 54.0], [340.0, 80.0]],
+                label: Some(String::from("Over")),
+                label_rect: Some(Rect2D::new(78.0, 25.0, 140.0, 52.0)),
+                role: EdgeRole::Flow,
+                style: StrokeStyle::Solid,
+                bidirectional: false,
+                stroke: tokens.edge_stroke,
+                provenance: SourceProvenance::default(),
+            };
+            let lbl_edge = SceneLabel {
+                id: String::from("lbl"),
+                owner_id: String::from("e_cross"),
+                text: String::from("Over"),
+                rect: Rect2D::new(78.0, 25.0, 140.0, 52.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            };
+            let narrow_scene = Scene2D {
+                units: String::from("px"),
+                width: 420.0,
+                height: 220.0,
+                canvas_pad: 10.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: vec![narrow_ctr, child_a, node_b],
+                edges: vec![e_cross],
+                labels: vec![lbl_edge],
+            };
+            let narrow_diags = lint_scene(&narrow_scene);
+            assert!(
+                narrow_diags
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::Collision
+                        && d.severity == Severity::Error
+                        && d.target.as_deref() == Some("lbl <-> ctr.header")),
+                "{kind:?} narrow container right-edge header collision missed: {narrow_diags:?}"
+            );
+
+            // Retain clean-body and solid-child controls for `ctr` [20,20,250,165].
+            let mut wide_ctr = make_node(
+                "ctr",
+                kind,
+                "WWW",
+                Rect2D::new(20.0, 20.0, 250.0, 165.0),
+                None,
+                tokens,
+            );
+            wide_ctr.font_size = 18.0;
+            let ctrl_child = make_node(
+                "a",
+                NodeKind::Node,
+                "A",
+                Rect2D::new(34.0, 80.0, 90.0, 130.0),
+                Some("ctr"),
+                tokens,
+            );
+            let lbl_body = SceneLabel {
+                id: String::from("lbl_body"),
+                owner_id: String::from("e_cross"),
+                text: String::from("Body"),
+                rect: Rect2D::new(168.0, 95.0, 230.0, 115.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            };
+            let lbl_child = SceneLabel {
+                id: String::from("lbl_child"),
+                owner_id: String::from("e_cross"),
+                text: String::from("Hit"),
+                rect: Rect2D::new(40.0, 95.0, 102.0, 115.0),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            };
+            let ctrl_scene = Scene2D {
+                units: String::from("px"),
+                width: 420.0,
+                height: 220.0,
+                canvas_pad: 10.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: vec![wide_ctr, ctrl_child],
+                edges: Vec::new(),
+                labels: vec![lbl_body, lbl_child],
+            };
+            let ctrl_diags = lint_scene(&ctrl_scene);
+            assert!(
+                !ctrl_diags
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::Collision
+                        && d.target
+                            .as_deref()
+                            .is_some_and(|t| t.starts_with("lbl_body <->"))),
+                "{kind:?} body label control must stay clean: {ctrl_diags:?}"
+            );
+            assert!(
+                ctrl_diags
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::Collision
+                        && d.severity == Severity::Error
+                        && d.target.as_deref() == Some("lbl_child <-> a")),
+                "{kind:?} solid child control collision missed: {ctrl_diags:?}"
+            );
         }
 
         // Sub-pixel font size (< 1.0px) must be Error, while 8.0px stays Warning.

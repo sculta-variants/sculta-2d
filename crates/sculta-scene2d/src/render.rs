@@ -81,9 +81,16 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    cosmic_text::LineIter::new(text)
-        .map(|(range, _ending)| text[range].to_owned())
-        .collect()
+    let mut lines = Vec::new();
+    let mut ends_with_break = false;
+    for (range, ending) in cosmic_text::LineIter::new(text) {
+        lines.push(text[range].to_owned());
+        ends_with_break = ending != cosmic_text::LineEnding::None;
+    }
+    if ends_with_break {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn format_num(val: f64) -> String {
