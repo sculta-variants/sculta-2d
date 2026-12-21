@@ -1238,6 +1238,33 @@ arrow(n2 -> n8, label="l4")
     }
 }
 
+#[test]
+fn layer2_incremental_repair_12node_fixture_is_byte_identical_across_20_runs() {
+    let fonts = test_fonts();
+    let src = build_dense_layered_with_pipes(4, 3, &[2], 2);
+    let first = compile_source(&src, &fonts, CompileConfig::default()).expect("first compile");
+    assert_eq!(first.exit_code(), ExitCode::Success);
+    assert!(first.report.errors.is_empty(), "{:?}", first.report.errors);
+    let first_scene = first.scene.as_ref().expect("scene");
+    for r in 0..2 {
+        let ra = node_rect(first_scene, &format!("n_0_{r}"));
+        let rc = node_rect(first_scene, &format!("n_2_{r}"));
+        assert!(
+            ((rc.x0 - ra.x1) - 20.0).abs() <= 1e-2,
+            "exact east_of gap=20 violated for r={r}: {ra:?} -> {rc:?}"
+        );
+    }
+    let first_svg = sculta_scene2d::render_svg(first_scene);
+
+    for run in 1..20 {
+        let out = compile_source(&src, &fonts, CompileConfig::default())
+            .unwrap_or_else(|e| panic!("run {run} compile failed: {e}"));
+        assert_eq!(out.exit_code(), ExitCode::Success);
+        let svg = sculta_scene2d::render_svg(out.scene.as_ref().expect("scene"));
+        assert_eq!(svg, first_svg, "SVG bytes diverged on run {run}");
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn dense_20_and_40_node_warm_render_and_lint_latency_report() {
@@ -1246,6 +1273,18 @@ fn dense_20_and_40_node_warm_render_and_lint_latency_report() {
     let fonts = test_fonts();
     let cases = [
         ("layered_20", build_dense_layered_dag(5, 4)),
+        (
+            "four_cols_4pipes",
+            build_dense_layered_with_pipes(4, 10, &[2, 3], 2),
+        ),
+        (
+            "four_cols_10pipes",
+            build_dense_layered_with_pipes(4, 10, &[2, 3], 5),
+        ),
+        (
+            "four_cols_20pipes",
+            build_dense_layered_with_pipes(4, 10, &[2, 3], 10),
+        ),
         ("manual_20", build_dense_manual_grid(5, 4)),
         ("layered_40", build_dense_layered_dag(8, 5)),
         ("manual_40", build_dense_manual_grid(8, 5)),
@@ -1277,9 +1316,17 @@ fn dense_20_and_40_node_warm_render_and_lint_latency_report() {
             warm.report.errors
         );
         let warm_scene = warm.scene.as_ref().expect("warmup scene");
-        if *name == "layered_40_4pipes" {
-            for c in [2, 5] {
-                for r in 0..2 {
+        let pipe_checks: &[(&[usize], usize)] = match *name {
+            "layered_40_4pipes" => &[(&[2, 5], 2)],
+            "layered_40_2pipes_4x10" => &[(&[2], 2)],
+            "four_cols_4pipes" => &[(&[2, 3], 2)],
+            "four_cols_10pipes" => &[(&[2, 3], 5)],
+            "four_cols_20pipes" => &[(&[2, 3], 10)],
+            _ => &[],
+        };
+        for &(cols, rows) in pipe_checks {
+            for &c in cols {
+                for r in 0..rows {
                     let ra = node_rect(warm_scene, &format!("n_{}_{r}", c - 2));
                     let rc = node_rect(warm_scene, &format!("n_{c}_{r}"));
                     assert!(

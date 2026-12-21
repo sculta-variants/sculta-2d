@@ -53,18 +53,23 @@ const STRENGTH_PARENT_PIN: Strength = Strength::new(10.0);
 const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(4.0);
 const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(0.05);
 
-/// Maximum bounded repair iterations for residual seeded sibling overlaps.
-const MAX_SEED_REPAIR_ITERS: usize = 16;
-
-/// Maximum incremental trial evaluations across all Layer 2 repair iterations.
-const MAX_SEED_REPAIR_TRIALS: usize = 64;
-
-/// Initial overlap count above which Layer 2 skips straight to Layer 3a/3b fallback.
-const MAX_LAYER2_INITIAL_OVERLAPS: usize = 12;
+/// Returns deterministic `(max_initial_overlaps, max_iters, max_trials)` budgets for
+/// Layer 2 incremental repair, scaled by node count so dense 25–40+ node graphs avoid
+/// expensive multi-round `remove_constraint` cascades and fall back promptly to Layer 3a/3b.
+const fn layer2_repair_budget(n_nodes: usize) -> (usize, usize, usize) {
+    if n_nodes <= 16 {
+        (12, 16, 64)
+    } else if n_nodes <= 24 {
+        (8, 10, 32)
+    } else {
+        (4, 4, 12)
+    }
+}
 
 /// Applies a strictly decreasing, strictly convex deterministic perturbation in `(0.995, 1.0]`
-/// to every non-`REQUIRED` rule so equal-tier LP ties (including multi-rule sums) resolve to
-/// a unique optimum independent of `kasuari`'s internal HashMap iteration order.
+/// as a tie-breaking heuristic well above `kasuari`'s `near_zero = 1e-8` while preserving
+/// separation between priority tiers. (Strict convexity alone does not guarantee unique
+/// multi-rule sums across all index pairs.)
 fn perturb_strength(base: Strength, seq: usize) -> Strength {
     if base == Strength::REQUIRED {
         return base;
@@ -2481,12 +2486,14 @@ fn repair_or_fallback_seeded_layout(
     type RepairTrial = (Constraint, Constraint, Vec<[f64; 4]>, Vec<(usize, usize)>);
     let mut scope_cache: BTreeMap<Option<usize>, ScopeAxisRels> = BTreeMap::new();
 
-    if curr_overlaps.len() <= MAX_LAYER2_INITIAL_OVERLAPS {
+    let (max_layer2_overlaps, max_iters, max_trials) = layer2_repair_budget(n_nodes);
+
+    if curr_overlaps.len() <= max_layer2_overlaps {
         let mut trials_used = 0usize;
         let mut repair_seq = soft_rule_count;
 
-        for _ in 0..MAX_SEED_REPAIR_ITERS {
-            if trials_used >= MAX_SEED_REPAIR_TRIALS {
+        for _ in 0..max_iters {
+            if trials_used >= max_trials {
                 break;
             }
             let Some(&(u, v)) = curr_overlaps.iter().find(|p| !unfixable.contains(*p)) else {
@@ -2520,7 +2527,7 @@ fn repair_or_fallback_seeded_layout(
 
             let mut accepted: Option<RepairTrial> = None;
             for strength in [STRENGTH_REPAIR_SOFT, STRENGTH_REPAIR_STRONG] {
-                if trials_used >= MAX_SEED_REPAIR_TRIALS {
+                if trials_used >= max_trials {
                     break;
                 }
                 let ge_strength = perturb_strength(strength, repair_seq);
@@ -2567,7 +2574,7 @@ fn repair_or_fallback_seeded_layout(
 
                 let mut best_cand: Option<RepairTrial> = None;
                 for (ge_rule, eq_rule) in candidates {
-                    if trials_used >= MAX_SEED_REPAIR_TRIALS {
+                    if trials_used >= max_trials {
                         break;
                     }
                     trials_used += 1;
