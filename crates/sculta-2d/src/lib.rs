@@ -565,4 +565,110 @@ z = zone("Zone", w=200) {
             out_wrap.report.errors
         );
     }
+
+    #[test]
+    fn quantized_drawability_parity_catches_sub_cent_svg_collapse() {
+        let fonts = test_fonts();
+        for gap in ["0.001", "0.004"] {
+            let src = format!(
+                r#"
+pack("figure")
+a = box()
+b = box() | east_of(a, gap={gap})
+arrow(a -> b)
+"#
+            );
+            let out = compile_source(&src, &fonts, CompileConfig::default())
+                .expect("compiles with parity error");
+            assert_eq!(out.exit_code(), ExitCode::StrictLintFailure);
+            assert!(
+                out.report
+                    .errors
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::EvidenceCompleteness),
+                "gap={gap} must fail quantized drawability parity: {:?}",
+                out.report.errors
+            );
+        }
+
+        let src_ok = r#"
+pack("figure")
+a = box()
+b = box() | east_of(a, gap=0.01)
+arrow(a -> b)
+"#;
+        let out_ok =
+            compile_source(src_ok, &fonts, CompileConfig::default()).expect("gap=0.01 compiles");
+        assert!(
+            out_ok.report.ok,
+            "gap=0.01 must stay clean: {:?}",
+            out_ok.report.errors
+        );
+        let svg = sculta_scene2d::render_svg(out_ok.scene.as_ref().expect("scene exists"));
+        assert!(
+            svg.contains("d=\"M 72 40 L 72.01 40\""),
+            "SVG path must have distinct endpoints: {svg}"
+        );
+    }
+
+    #[test]
+    fn flush_peer_last_derived_pad_bounds_and_unique_lbl_ids() {
+        let fonts = test_fonts();
+        let src_flush_last = r#"
+pack("figure")
+a = box()
+b = box() | east_of(a) | align_top(a)
+c = box(w=120) | east_of(a, flush=true) | align_top(a)
+"#;
+        let out = compile_source(src_flush_last, &fonts, CompileConfig::default())
+            .expect("flush peer last compiles");
+        assert!(
+            out.report.ok,
+            "flush-last peer must not collide: {:?}",
+            out.report.errors
+        );
+        assert_eq!(out.exit_code(), ExitCode::Success);
+
+        for pad in ["1000000000", "500000000"] {
+            let src_pad = format!(
+                r#"
+pack("figure")
+a = box("Hello", pad={pad})
+"#
+            );
+            let err = compile_source(&src_pad, &fonts, CompileConfig::default())
+                .expect_err("oversized derived pad must fail as SemaError");
+            assert!(
+                matches!(err, CompileError::Sema(_)),
+                "pad={pad} must return CompileError::Sema, got {err:?}"
+            );
+        }
+
+        let src_lbl = r#"
+pack("figure")
+lbl_e1 = box("X")
+a = box("A") | east_of(lbl_e1)
+b = box("B") | east_of(a)
+route(a -> b, id="e1", label="go")
+"#;
+        let out_lbl = compile_source(src_lbl, &fonts, CompileConfig::default())
+            .expect("lbl_e1 node + edge e1 compiles");
+        assert!(
+            out_lbl.report.ok,
+            "expected clean compile: {:?}",
+            out_lbl.report.errors
+        );
+        let scene = out_lbl.scene.expect("scene exists");
+        assert_eq!(scene.labels.len(), 1);
+        assert_ne!(
+            scene.labels[0].id, "lbl_e1",
+            "edge label ID must avoid colliding with user node lbl_e1"
+        );
+        let svg = sculta_scene2d::render_svg(&scene);
+        assert_eq!(
+            svg.matches("data-sculta-id=\"lbl_e1\"").count(),
+            1,
+            "data-sculta-id=\"lbl_e1\" must appear only once in SVG: {svg}"
+        );
+    }
 }

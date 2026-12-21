@@ -14,8 +14,8 @@ use crate::ast::{
 const KNOWN_PORTS: &[&str] = &["north", "south", "east", "west", "center"];
 const FUTURE_PACKS: &[&str] = &["arch", "plan", "cad2d", "wire"];
 const MIN_EXTENT: f64 = 1e-3;
-const MAX_LAYOUT_COORD: f64 = 1e9;
-const MAX_FONT_SIZE: f64 = 1e6;
+const MAX_LAYOUT_COORD: f64 = 1e8;
+const MAX_FONT_SIZE: f64 = 1e4;
 
 /// Static semantic validation error.
 #[derive(Debug, Clone, PartialEq, Eq)]

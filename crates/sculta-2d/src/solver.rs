@@ -33,9 +33,6 @@ const EMPTY_CANVAS_W: f64 = 320.0;
 /// Default canvas height returned when solving an empty node list without `canvas_h`.
 const EMPTY_CANVAS_H: f64 = 180.0;
 
-/// Maximum solver satisfiability trials budgeted during QuickXplain MUS extraction.
-const MAX_MUS_TRIALS: usize = 4096;
-
 /// Soft constraint strength tiers (strictly below `Strength::REQUIRED`).
 const STRENGTH_LEAF_AUTOFIT: Strength = Strength::MEDIUM; // 1_000.0
 const STRENGTH_PREFERRED_GAP: Strength = Strength::new(800.0);
@@ -1335,32 +1332,18 @@ struct MusContext<'a> {
     n_nodes: usize,
     base_rules: &'a [LinearRule],
     groups: &'a [TaggedGroup],
-    trials: usize,
-    max_trials: usize,
 }
 
 impl<'a> MusContext<'a> {
-    fn new(
-        n_nodes: usize,
-        base_rules: &'a [LinearRule],
-        groups: &'a [TaggedGroup],
-        max_trials: usize,
-    ) -> Self {
+    const fn new(n_nodes: usize, base_rules: &'a [LinearRule], groups: &'a [TaggedGroup]) -> Self {
         Self {
             n_nodes,
             base_rules,
             groups,
-            trials: 0,
-            max_trials,
         }
     }
 
-    const fn budget_exhausted(&self) -> bool {
-        self.trials >= self.max_trials
-    }
-
-    fn is_unsat(&mut self, selected_indices: &[usize]) -> Result<bool, SolverError> {
-        self.trials += 1;
+    fn is_unsat(&self, selected_indices: &[usize]) -> Result<bool, SolverError> {
         Ok(
             check_hard_sat(self.n_nodes, self.base_rules, self.groups, selected_indices)?
                 == HardSat::Unsat,
@@ -1397,20 +1380,20 @@ fn canonical_group_key(rules: &[LinearRule]) -> Vec<CanonicalRule> {
 ///
 /// Precondition: `background ∪ candidates` is unsatisfiable.
 /// Postcondition: returns a subset `X ⊆ candidates` such that `background ∪ X` is
-/// unsatisfiable, and `X` is exact 1-minimal whenever the trial budget is not exhausted.
-fn quickxplain(
-    ctx: &mut MusContext<'_>,
+/// unsatisfiable and strictly 1-minimal (at most `2 * candidates.len() - 1` oracle calls).
+fn quickxplain_with<F>(
+    is_unsat: &mut F,
     background: &[usize],
     delta_non_empty: bool,
     candidates: &[usize],
-) -> Result<Vec<usize>, SolverError> {
+) -> Result<Vec<usize>, SolverError>
+where
+    F: FnMut(&[usize]) -> Result<bool, SolverError>,
+{
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    if ctx.budget_exhausted() {
-        return Ok(candidates.to_vec());
-    }
-    if delta_non_empty && ctx.is_unsat(background)? {
+    if delta_non_empty && is_unsat(background)? {
         return Ok(Vec::new());
     }
     if candidates.len() == 1 {
@@ -1423,20 +1406,20 @@ fn quickxplain(
     let mut bg_with_c1 = Vec::with_capacity(background.len() + c1.len());
     bg_with_c1.extend_from_slice(background);
     bg_with_c1.extend_from_slice(c1);
-    let d2 = quickxplain(ctx, &bg_with_c1, !c1.is_empty(), c2)?;
+    let d2 = quickxplain_with(is_unsat, &bg_with_c1, !c1.is_empty(), c2)?;
 
     let mut bg_with_d2 = Vec::with_capacity(background.len() + d2.len());
     bg_with_d2.extend_from_slice(background);
     bg_with_d2.extend_from_slice(&d2);
-    let mut d1 = quickxplain(ctx, &bg_with_d2, !d2.is_empty(), c1)?;
+    let mut d1 = quickxplain_with(is_unsat, &bg_with_d2, !d2.is_empty(), c1)?;
 
     d1.extend(d2);
     Ok(d1)
 }
 
-/// Extracts an exact Minimal Unsatisfiable Subset (MUS) from a failing candidate slice
-/// via structural deduplication, `O(log N)` prefix shrinking, and QuickXplain
-/// (`O(m log(N/m))` solver calls).
+/// Extracts an exact 1-minimal Unsatisfiable Subset (MUS) from a failing candidate slice
+/// via structural deduplication, `O(log N)` prefix shrinking, and exact QuickXplain
+/// (`O(m log(N/m))` solver calls, never truncated before 1-minimality).
 fn extract_mus(
     n_nodes: usize,
     base_rules: &[LinearRule],
@@ -1468,14 +1451,15 @@ fn extract_mus(
         )));
     }
 
-    let mut ctx = MusContext::new(n_nodes, base_rules, groups, MAX_MUS_TRIALS);
+    let ctx = MusContext::new(n_nodes, base_rules, groups);
+    let mut is_unsat = |selected: &[usize]| ctx.is_unsat(selected);
 
     // 2. Monotonic binary search for the shortest failing prefix `dedup_indices[..lo]`.
     let mut lo: usize = 1;
     let mut hi: usize = dedup_indices.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if ctx.is_unsat(&dedup_indices[..mid])? {
+        if is_unsat(&dedup_indices[..mid])? {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -1490,7 +1474,7 @@ fn extract_mus(
     let mut active = if prefix_candidates.is_empty() {
         Vec::new()
     } else {
-        quickxplain(&mut ctx, &[last_required], true, prefix_candidates)?
+        quickxplain_with(&mut is_unsat, &[last_required], true, prefix_candidates)?
     };
     active.push(last_required);
 
@@ -1578,6 +1562,7 @@ fn build_soft_rules(
     let mut y_edges: Vec<(usize, usize)> = Vec::new();
     let mut direct_dir_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut peer_buckets: BTreeMap<(usize, PeerSide), Vec<usize>> = BTreeMap::new();
+    let mut flush_peers: BTreeSet<(usize, PeerSide, usize)> = BTreeSet::new();
     let mut directional_records: Vec<(usize, usize, PeerSide, Option<f64>)> = Vec::new();
 
     for constraint in &input.constraints {
@@ -1590,6 +1575,10 @@ fn build_soft_rules(
                 direct_dir_pairs.insert(ordered_pair(u, v));
                 peer_buckets.entry((v, PeerSide::East)).or_default().push(u);
                 peer_buckets.entry((u, PeerSide::West)).or_default().push(v);
+                if *flush {
+                    flush_peers.insert((v, PeerSide::East, u));
+                    flush_peers.insert((u, PeerSide::West, v));
+                }
                 directional_records.push((u, v, PeerSide::East, (!*flush).then_some(*gap)));
             }
             ConstraintKind::WestOf { gap, flush, .. } => {
@@ -1598,6 +1587,10 @@ fn build_soft_rules(
                 direct_dir_pairs.insert(ordered_pair(u, v));
                 peer_buckets.entry((v, PeerSide::West)).or_default().push(u);
                 peer_buckets.entry((u, PeerSide::East)).or_default().push(v);
+                if *flush {
+                    flush_peers.insert((v, PeerSide::West, u));
+                    flush_peers.insert((u, PeerSide::East, v));
+                }
                 directional_records.push((u, v, PeerSide::West, (!*flush).then_some(*gap)));
             }
             ConstraintKind::SouthOf { gap, flush, .. } => {
@@ -1612,6 +1605,10 @@ fn build_soft_rules(
                     .entry((u, PeerSide::North))
                     .or_default()
                     .push(v);
+                if *flush {
+                    flush_peers.insert((v, PeerSide::South, u));
+                    flush_peers.insert((u, PeerSide::North, v));
+                }
                 directional_records.push((u, v, PeerSide::South, (!*flush).then_some(*gap)));
             }
             ConstraintKind::NorthOf { gap, flush, .. } => {
@@ -1626,6 +1623,10 @@ fn build_soft_rules(
                     .entry((u, PeerSide::South))
                     .or_default()
                     .push(v);
+                if *flush {
+                    flush_peers.insert((v, PeerSide::North, u));
+                    flush_peers.insert((u, PeerSide::South, v));
+                }
                 directional_records.push((u, v, PeerSide::North, (!*flush).then_some(*gap)));
             }
             ConstraintKind::AlignX { .. }
@@ -1662,16 +1663,20 @@ fn build_soft_rules(
                     .entry((u, peer_side.opposite()))
                     .or_default()
                     .push(v);
+                flush_peers.insert((v, peer_side, u));
+                flush_peers.insert((u, peer_side.opposite(), v));
                 directional_records.push((u, v, peer_side, None));
             }
             ConstraintKind::Inside { .. } => {}
         }
     }
 
-    // Deduplicate and deterministically sort peer buckets by node declaration index (0..n).
-    for peers in peer_buckets.values_mut() {
+    // Deduplicate and deterministically sort peer buckets, prioritizing hard-flush peers
+    // before flexible peers (breaking ties by node declaration index `0..n`).
+    for (&(anchor, side), peers) in &mut peer_buckets {
         peers.sort_unstable();
         peers.dedup();
+        peers.sort_by_key(|&peer| (!flush_peers.contains(&(anchor, side, peer)), peer));
     }
 
     // Tier 2: Unified peer staggering across inverse directions and perpendicular alignments.
@@ -4059,6 +4064,117 @@ mod tests {
                 );
             }
             other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quickxplain_exact_on_2052_alignment_chain_without_truncation_critic_p1() {
+        // Group 0: irrelevant fixed width `n0=box(w=100)`.
+        // Groups 1..=2050: chain of `align_left` links forcing `x[2050] == x[0]`.
+        // Background: `east_of(n0)` requiring `x[2050] >= x[0] + min_w`.
+        let n_links = 2_050_usize;
+        let prefix: Vec<usize> = (0..=n_links).collect();
+        let last = n_links + 1;
+        let mut is_unsat = |selected: &[usize]| -> Result<bool, SolverError> {
+            let mut present = vec![false; n_links + 2];
+            for &idx in selected {
+                present[idx] = true;
+            }
+            let has_all_links = (1..=n_links).all(|i| present[i]);
+            Ok(has_all_links && present[last])
+        };
+
+        let active = super::quickxplain_with(&mut is_unsat, &[last], true, &prefix)
+            .expect("exact quickxplain succeeds");
+        assert_eq!(
+            active.len(),
+            n_links,
+            "irrelevant group 0 must be dropped even past 4096 trials"
+        );
+        assert!(!active.contains(&0));
+        assert_eq!(active, (1..=n_links).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn flush_peer_declared_last_precedes_flexible_peer_without_overlap_critic_p2() {
+        let make_constraints = |flush_first: bool| {
+            let c_flex = SolverConstraint {
+                node_id: String::from("b"),
+                kind: ConstraintKind::EastOf {
+                    target: String::from("a"),
+                    gap: 48.0,
+                    flush: false,
+                },
+                description: String::from("b east_of a"),
+                provenance: prov(2),
+            };
+            let c_flex_align = SolverConstraint {
+                node_id: String::from("b"),
+                kind: ConstraintKind::AlignTop {
+                    target: String::from("a"),
+                },
+                description: String::from("b align_top a"),
+                provenance: prov(2),
+            };
+            let c_flush = SolverConstraint {
+                node_id: String::from("c"),
+                kind: ConstraintKind::EastOf {
+                    target: String::from("a"),
+                    gap: 0.0,
+                    flush: true,
+                },
+                description: String::from("c east_of a flush"),
+                provenance: prov(3),
+            };
+            let c_flush_align = SolverConstraint {
+                node_id: String::from("c"),
+                kind: ConstraintKind::AlignTop {
+                    target: String::from("a"),
+                },
+                description: String::from("c align_top a"),
+                provenance: prov(3),
+            };
+            if flush_first {
+                vec![c_flush, c_flush_align, c_flex, c_flex_align]
+            } else {
+                vec![c_flex, c_flex_align, c_flush, c_flush_align]
+            }
+        };
+
+        for flush_first in [false, true] {
+            let a = node("a", 48.0, 32.0, 1);
+            let b = node("b", 48.0, 32.0, 2);
+            let mut c = node("c", 48.0, 32.0, 3);
+            c.fixed_w = Some(120.0);
+            let nodes = if flush_first {
+                vec![a, c, b]
+            } else {
+                vec![a, b, c]
+            };
+            let solved = solve_layout(&SolverInput {
+                nodes,
+                constraints: make_constraints(flush_first),
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 24.0,
+                default_gap: 48.0,
+            })
+            .expect("flush + flexible peers must solve cleanly");
+            let ra = solved.rects["a"];
+            let rb = solved.rects["b"];
+            let rc = solved.rects["c"];
+            assert!(
+                (rc.x0 - ra.x1).abs() < 1e-3,
+                "flush_first={flush_first}: c must remain flush to a: a={ra:?}, c={rc:?}"
+            );
+            assert!(
+                rb.intersection_area(&rc) < 1e-6,
+                "flush_first={flush_first}: b and c must not overlap: b={rb:?}, c={rc:?}"
+            );
+            assert!(
+                rb.intersection_area(&ra) < 1e-6 && rc.intersection_area(&ra) < 1e-6,
+                "flush_first={flush_first}: peers must not overlap anchor a"
+            );
         }
     }
 }

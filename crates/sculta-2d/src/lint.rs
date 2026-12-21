@@ -151,6 +151,12 @@ pub fn diagnostics_for_crossings(
         .collect()
 }
 
+fn svg_quantize(val: f64) -> f64 {
+    let clean = if val.abs() < 1e-9 { 0.0 } else { val };
+    let parsed = format!("{clean:.2}").parse::<f64>().unwrap_or(clean);
+    if parsed == 0.0 { 0.0 } else { parsed }
+}
+
 fn is_drawable_edge(edge: &SceneEdge) -> bool {
     if edge.points.len() < 2 {
         return false;
@@ -165,7 +171,13 @@ fn is_drawable_edge(edge: &SceneEdge) -> bool {
     let arc_len: f64 = edge
         .points
         .windows(2)
-        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .map(|w| {
+            let x0 = svg_quantize(w[0][0]);
+            let y0 = svg_quantize(w[0][1]);
+            let x1 = svg_quantize(w[1][0]);
+            let y1 = svg_quantize(w[1][1]);
+            (x1 - x0).hypot(y1 - y0)
+        })
         .sum();
     arc_len.is_finite() && arc_len > 1e-6
 }

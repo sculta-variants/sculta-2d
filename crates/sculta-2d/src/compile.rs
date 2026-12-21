@@ -148,6 +148,15 @@ pub fn compile_source(
             })
         }
         Err(FigureBuildError::Font(err)) => Err(CompileError::Font(err)),
+        Err(FigureBuildError::RangeExceeded { message, span }) => {
+            Err(CompileError::Sema(SemaError {
+                message,
+                span,
+                hint: Some(String::from(
+                    "Reduce node padding, font size, or label length so derived bounds stay within solver limits.",
+                )),
+            }))
+        }
         Err(FigureBuildError::SolverInternal(msg)) => Err(CompileError::SolverInternal(msg)),
     }
 }

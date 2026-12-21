@@ -11,7 +11,7 @@ use sculta_route::{
 };
 use sculta_scene2d::{
     FontError, FontRegistry, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance,
-    TextLayout, TextMeasurer, ThemeTokens, repel_points_rstar,
+    SourceSpan, TextLayout, TextMeasurer, ThemeTokens, repel_points_rstar,
 };
 
 use crate::sema::{self, ConstraintOp, ResolvedDiagram, ResolvedNode};
@@ -37,11 +37,20 @@ const CONTAINER_HEADER_PAD_X: f64 = 24.0;
 /// Minimum margin kept around placed edge labels when avoiding obstacles and other labels.
 const LABEL_CLEARANCE_MARGIN: f64 = 2.0;
 
+const MAX_DERIVED_EXTENT: f64 = 1e9;
+
 /// Errors returned by [`compile_figure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FigureBuildError {
     /// No usable fonts were available in the supplied [`FontRegistry`].
     Font(FontError),
+    /// A derived measured extent exceeded the layout solver coordinate ceiling.
+    RangeExceeded {
+        /// Human-readable error naming the offending node and derived extent.
+        message: String,
+        /// Source span of the node declaration.
+        span: SourceSpan,
+    },
     /// Hard layout constraints were unsatisfiable; carries the exact MUS.
     Overconstrained(Vec<ConflictStatement>),
     /// Malformed solver input or unexpected internal solver failure.
@@ -52,6 +61,7 @@ impl fmt::Display for FigureBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Font(err) => write!(f, "{err}"),
+            Self::RangeExceeded { message, .. } => write!(f, "{message}"),
             Self::Overconstrained(conflicts) => {
                 write!(
                     f,
@@ -68,7 +78,7 @@ impl Error for FigureBuildError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Font(err) => Some(err),
-            Self::Overconstrained(_) | Self::SolverInternal(_) => None,
+            Self::RangeExceeded { .. } | Self::Overconstrained(_) | Self::SolverInternal(_) => None,
         }
     }
 }
@@ -447,6 +457,21 @@ pub fn compile_figure(
 
     for node in &diagram.nodes {
         let m = measure_node(node, tokens, &mut measurer);
+        if !m.min_w.is_finite()
+            || !m.min_h.is_finite()
+            || !m.header_reserve.is_finite()
+            || m.min_w > MAX_DERIVED_EXTENT
+            || m.min_h > MAX_DERIVED_EXTENT
+            || m.header_reserve > MAX_DERIVED_EXTENT
+        {
+            return Err(FigureBuildError::RangeExceeded {
+                message: format!(
+                    "node '{}' derived size ({:.1}x{:.1}, header {:.1}) exceeds maximum layout coordinate {MAX_DERIVED_EXTENT}",
+                    node.id, m.min_w, m.min_h, m.header_reserve
+                ),
+                span: node.provenance.span,
+            });
+        }
         if node.kind.is_container() {
             container_pads.insert(node.id.as_str(), m.pad);
         }
@@ -784,6 +809,11 @@ pub fn compile_figure(
 
     // 6. Repel coincident edge-label anchors and place pills clear of obstacles.
     let repelled_anchors = repel_points_rstar(&label_anchors, max_pill_h.max(18.0), 64);
+    let mut used_label_ids: BTreeSet<String> = scene_nodes
+        .iter()
+        .map(|n| n.id.clone())
+        .chain(scene_edges.iter().map(|e| e.id.clone()))
+        .collect();
     let mut placed_labels: Vec<Rect2D> = Vec::with_capacity(labeled_indices.len());
     let mut scene_labels: Vec<SceneLabel> = Vec::with_capacity(labeled_indices.len());
 
@@ -842,8 +872,15 @@ pub fn compile_figure(
         placed_labels.push(chosen_rect);
         let edge = &mut scene_edges[edge_idx];
         edge.label_rect = Some(chosen_rect);
+        let mut label_id = format!("lbl_{}", edge.id);
+        let mut suffix = 2_usize;
+        while used_label_ids.contains(&label_id) {
+            label_id = format!("lbl_{}_{suffix}", edge.id);
+            suffix += 1;
+        }
+        used_label_ids.insert(label_id.clone());
         scene_labels.push(SceneLabel {
-            id: format!("lbl_{}", edge.id),
+            id: label_id,
             owner_id: edge.id.clone(),
             text: lbl.text.clone(),
             rect: chosen_rect,
