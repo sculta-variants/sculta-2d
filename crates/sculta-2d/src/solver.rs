@@ -1,0 +1,3133 @@
+//! Kasuari linear layout solver and exact deletion-based MUS conflict attribution.
+//!
+//! Solves 2D node bounding boxes `(left, right, top, bottom)` from linear layout
+//! constraints using `kasuari`, extracts exact Minimal Unsatisfiable Subsets (MUS)
+//! when hard constraints conflict, and applies deterministic soft preferences for
+//! auto-sizing, container shrink-wrap, and overlap-free staggering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+
+use kasuari::{
+    AddConstraintError, Constraint, Expression, RelationalOperator, Solver, Strength, Term,
+    Variable,
+};
+use sculta_core::lint::Rect2D;
+use sculta_scene2d::SourceProvenance;
+use serde::{Deserialize, Serialize};
+
+/// Minimum positive extent enforced on fixed-dimension axes in base axioms.
+const MIN_FIXED_EXTENT: f64 = 1e-3;
+
+/// Default canvas width returned when solving an empty node list without `canvas_w`.
+const EMPTY_CANVAS_W: f64 = 320.0;
+
+/// Default canvas height returned when solving an empty node list without `canvas_h`.
+const EMPTY_CANVAS_H: f64 = 180.0;
+
+/// Maximum tagged hard constraint groups admitted into deletion-based MUS search.
+const MAX_MUS_GROUPS: usize = 512;
+
+/// Soft constraint strength tiers (strictly below `Strength::REQUIRED`).
+const STRENGTH_LEAF_AUTOFIT: Strength = Strength::MEDIUM; // 1_000.0
+const STRENGTH_PREFERRED_GAP: Strength = Strength::new(800.0);
+const STRENGTH_BBOX_BOUND: Strength = Strength::new(500.0);
+const STRENGTH_STAGGER_MIN: Strength = Strength::new(200.0);
+const STRENGTH_STAGGER_EXACT: Strength = Strength::new(50.0);
+const STRENGTH_PERP_ALIGN: Strength = Strength::new(20.0);
+const STRENGTH_CONTAINER_SHRINK: Strength = Strength::WEAK; // 1.0
+const STRENGTH_BBOX_TIGHT: Strength = Strength::new(0.2);
+const STRENGTH_PARENT_PIN: Strength = Strength::new(0.05);
+const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(0.02);
+const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(1e-5);
+
+/// Side along which two nodes touch flush with zero gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlushSide {
+    /// Subject's left edge equals target's right edge.
+    #[default]
+    East,
+    /// Subject's right edge equals target's left edge.
+    West,
+    /// Subject's bottom edge equals target's top edge.
+    North,
+    /// Subject's top edge equals target's bottom edge.
+    South,
+}
+
+/// Dimension axis along which an explicit fixed dimension under-sizes a node's minimum bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverflowAxis {
+    /// Horizontal width axis.
+    Width,
+    /// Vertical height axis.
+    Height,
+}
+
+/// Solver input specification for a single 2D node or container.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolverNodeSpec {
+    /// Unique semantic node identifier.
+    pub id: String,
+    /// Whether this node acts as a shrink-wrapping container (`zone` / `group`).
+    pub is_container: bool,
+    /// Minimum measured width (strictly positive).
+    pub min_w: f64,
+    /// Minimum measured height (strictly positive).
+    pub min_h: f64,
+    /// Vertical header reserve inside a container (`>= 0.0`).
+    pub header_reserve: f64,
+    /// Optional explicit fixed width (strictly positive when present).
+    pub fixed_w: Option<f64>,
+    /// Optional explicit fixed height (strictly positive when present).
+    pub fixed_h: Option<f64>,
+    /// Internal padding applied to lexical children (`>= 0.0`).
+    pub pad: f64,
+    /// Optional lexical parent container identifier.
+    pub parent_id: Option<String>,
+    /// Source provenance of the node declaration.
+    pub provenance: SourceProvenance,
+}
+
+/// Linear layout constraint kind relating a subject node to a target node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConstraintKind {
+    /// `node.left >= target.right + gap` (or `node.left == target.right` if `flush`).
+    EastOf {
+        target: String,
+        gap: f64,
+        flush: bool,
+    },
+    /// `target.left >= node.right + gap` (or `node.right == target.left` if `flush`).
+    WestOf {
+        target: String,
+        gap: f64,
+        flush: bool,
+    },
+    /// `target.top >= node.bottom + gap` (or `node.bottom == target.top` if `flush`).
+    NorthOf {
+        target: String,
+        gap: f64,
+        flush: bool,
+    },
+    /// `node.top >= target.bottom + gap` (or `node.top == target.bottom` if `flush`).
+    SouthOf {
+        target: String,
+        gap: f64,
+        flush: bool,
+    },
+    /// Horizontal center alignment: `node.left + node.right == target.left + target.right`.
+    AlignX { target: String },
+    /// Vertical center alignment: `node.top + node.bottom == target.top + target.bottom`.
+    AlignY { target: String },
+    /// Left edge alignment: `node.left == target.left`.
+    AlignLeft { target: String },
+    /// Right edge alignment: `node.right == target.right`.
+    AlignRight { target: String },
+    /// Top edge alignment: `node.top == target.top`.
+    AlignTop { target: String },
+    /// Bottom edge alignment: `node.bottom == target.bottom`.
+    AlignBottom { target: String },
+    /// Zero-gap flush contact along the specified side of `target`.
+    Flush { target: String, side: FlushSide },
+    /// Containment inside `target` respecting `target.header_reserve` and `pad`.
+    Inside { target: String, pad: f64 },
+}
+
+/// Tagged user layout constraint attached to a subject node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolverConstraint {
+    /// Subject node identifier.
+    pub node_id: String,
+    /// Constraint relation and parameters.
+    pub kind: ConstraintKind,
+    /// Human- and agent-readable description of this constraint.
+    pub description: String,
+    /// Source provenance for conflict attribution.
+    pub provenance: SourceProvenance,
+}
+
+/// Complete input problem passed to [`solve_layout`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolverInput {
+    /// Ordered node declarations.
+    pub nodes: Vec<SolverNodeSpec>,
+    /// Ordered explicit layout constraints.
+    pub constraints: Vec<SolverConstraint>,
+    /// Optional explicit output canvas width.
+    pub canvas_w: Option<f64>,
+    /// Optional explicit output canvas height.
+    pub canvas_h: Option<f64>,
+    /// Outer padding applied during origin normalization (`>= 0.0`).
+    pub canvas_pad: f64,
+    /// Default separation gap used for soft staggering (`>= 0.0`).
+    pub default_gap: f64,
+}
+
+/// Non-fatal overflow hint emitted when an explicit fixed size is smaller than measured minimum bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverflowHint {
+    /// Node identifier whose fixed extent is smaller than its measured minimum.
+    pub node_id: String,
+    /// Axis along which overflow occurs.
+    pub axis: OverflowAxis,
+    /// User-specified fixed dimension.
+    pub fixed: f64,
+    /// Measured minimum dimension required by content.
+    pub required_min: f64,
+    /// Source provenance of the node declaration.
+    pub provenance: SourceProvenance,
+}
+
+/// Solved deterministic 2D bounding-box layout and canvas dimensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolvedLayout {
+    /// Solved normalized axis-aligned bounding boxes keyed by node ID.
+    pub rects: BTreeMap<String, Rect2D>,
+    /// Output canvas width.
+    pub width: f64,
+    /// Output canvas height.
+    pub height: f64,
+    /// Overflow hints for nodes whose explicit fixed dimensions are smaller than `min_w`/`min_h`.
+    pub overflows: Vec<OverflowHint>,
+}
+
+/// Single irreducible conflicting statement from deletion-based MUS extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictStatement {
+    /// Node identifier associated with the conflicting statement.
+    pub target_id: String,
+    /// Human-readable description of the conflicting constraint.
+    pub description: String,
+    /// Source provenance identifying the conflicting line/span.
+    pub provenance: SourceProvenance,
+}
+
+/// Error returned by [`solve_layout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SolverError {
+    /// Malformed solver input (duplicate/empty/unknown IDs, self-reference, invalid numbers).
+    InvalidInput(String),
+    /// Hard constraints are unsatisfiable; `conflicts` contains an exact Minimal Unsatisfiable Subset.
+    Overconstrained {
+        /// Deterministically sorted irreducible conflict statements.
+        conflicts: Vec<ConflictStatement>,
+    },
+    /// Unexpected internal solver failure or MUS group limit exceeded.
+    Internal(String),
+}
+
+impl fmt::Display for SolverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid layout input: {msg}"),
+            Self::Overconstrained { conflicts } => {
+                write!(
+                    f,
+                    "overconstrained layout ({} irreducible conflicting statement(s)):",
+                    conflicts.len()
+                )?;
+                for conflict in conflicts {
+                    write!(
+                        f,
+                        " [line {} `{}`: {}]",
+                        conflict.provenance.span.line, conflict.target_id, conflict.description
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Internal(msg) => write!(f, "internal layout solver error: {msg}"),
+        }
+    }
+}
+
+impl Error for SolverError {}
+
+/// Axis variable selector for a single node's bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarAxis {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl VarAxis {
+    const fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Top => 2,
+            Self::Bottom => 3,
+        }
+    }
+}
+
+/// Variable reference inside a pure-data [`LinearRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarRef {
+    Node(usize, VarAxis),
+    Aux(usize),
+}
+
+/// Pure-data linear term `coeff * var`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LinearTerm {
+    var: VarRef,
+    coeff: f64,
+}
+
+/// Relational operator for a pure-data [`LinearRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleOp {
+    Eq,
+    Le,
+    Ge,
+}
+
+/// Pure-data linear rule representing `sum(coeff_k * var_k) op rhs` at `strength`.
+#[derive(Debug, Clone)]
+struct LinearRule {
+    terms: Vec<LinearTerm>,
+    op: RuleOp,
+    rhs: f64,
+    strength: Strength,
+}
+
+impl LinearRule {
+    fn new(terms: Vec<LinearTerm>, op: RuleOp, rhs: f64, strength: Strength) -> Self {
+        Self {
+            terms,
+            op,
+            rhs,
+            strength,
+        }
+    }
+
+    fn diff(a: VarRef, b: VarRef, op: RuleOp, rhs: f64, strength: Strength) -> Self {
+        Self::new(
+            vec![
+                LinearTerm { var: a, coeff: 1.0 },
+                LinearTerm {
+                    var: b,
+                    coeff: -1.0,
+                },
+            ],
+            op,
+            rhs,
+            strength,
+        )
+    }
+
+    fn single(var: VarRef, op: RuleOp, rhs: f64, strength: Strength) -> Self {
+        Self::new(vec![LinearTerm { var, coeff: 1.0 }], op, rhs, strength)
+    }
+
+    fn to_kasuari(&self, node_vars: &[[Variable; 4]], aux_vars: &[Variable]) -> Constraint {
+        let terms: Vec<Term> = self
+            .terms
+            .iter()
+            .map(|t| {
+                let variable = match t.var {
+                    VarRef::Node(idx, axis) => node_vars[idx][axis.index()],
+                    VarRef::Aux(idx) => aux_vars[idx],
+                };
+                Term::new(variable, t.coeff)
+            })
+            .collect();
+        let expr = Expression::new(terms, -self.rhs);
+        let op = match self.op {
+            RuleOp::Eq => RelationalOperator::Equal,
+            RuleOp::Le => RelationalOperator::LessOrEqual,
+            RuleOp::Ge => RelationalOperator::GreaterOrEqual,
+        };
+        Constraint::new(expr, op, self.strength)
+    }
+}
+
+/// Tagged bundle of `REQUIRED` rules treated as a single atomic unit during MUS extraction.
+#[derive(Debug, Clone)]
+struct TaggedGroup {
+    target_id: String,
+    description: String,
+    provenance: SourceProvenance,
+    rules: Vec<LinearRule>,
+}
+
+/// Result of a pure hard-constraint satisfiability trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardSat {
+    Sat,
+    Unsat,
+}
+
+/// Disjoint-set union structure for grouping siblings into constraint-connected components.
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = gp;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra;
+            } else {
+                self.parent[ra] = rb;
+            }
+        }
+    }
+}
+
+/// Solves a 2D linear layout problem and returns normalized rectangles or an exact MUS error.
+pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
+    let id_to_idx = validate_input(input)?;
+
+    if input.nodes.is_empty() {
+        return Ok(SolvedLayout {
+            rects: BTreeMap::new(),
+            width: input.canvas_w.unwrap_or(EMPTY_CANVAS_W),
+            height: input.canvas_h.unwrap_or(EMPTY_CANVAS_H),
+            overflows: Vec::new(),
+        });
+    }
+
+    let n_nodes = input.nodes.len();
+    let mut base_rules: Vec<LinearRule> = Vec::with_capacity(n_nodes * 2);
+    let mut overflows: Vec<OverflowHint> = Vec::new();
+    let mut groups: Vec<TaggedGroup> = Vec::new();
+
+    // 1. Base axioms (never dropped during MUS) + fixed dimension tagged groups.
+    for (idx, node) in input.nodes.iter().enumerate() {
+        if let Some(fw) = node.fixed_w {
+            base_rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Right),
+                VarRef::Node(idx, VarAxis::Left),
+                RuleOp::Ge,
+                MIN_FIXED_EXTENT,
+                Strength::REQUIRED,
+            ));
+            if fw < node.min_w {
+                overflows.push(OverflowHint {
+                    node_id: node.id.clone(),
+                    axis: OverflowAxis::Width,
+                    fixed: fw,
+                    required_min: node.min_w,
+                    provenance: node.provenance.clone(),
+                });
+            }
+            groups.push(TaggedGroup {
+                target_id: node.id.clone(),
+                description: format!("fixed width of `{}` = {fw}", node.id),
+                provenance: node.provenance.clone(),
+                rules: vec![LinearRule::diff(
+                    VarRef::Node(idx, VarAxis::Right),
+                    VarRef::Node(idx, VarAxis::Left),
+                    RuleOp::Eq,
+                    fw,
+                    Strength::REQUIRED,
+                )],
+            });
+        } else {
+            base_rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Right),
+                VarRef::Node(idx, VarAxis::Left),
+                RuleOp::Ge,
+                node.min_w,
+                Strength::REQUIRED,
+            ));
+        }
+
+        if let Some(fh) = node.fixed_h {
+            base_rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Bottom),
+                VarRef::Node(idx, VarAxis::Top),
+                RuleOp::Ge,
+                MIN_FIXED_EXTENT,
+                Strength::REQUIRED,
+            ));
+            if fh < node.min_h {
+                overflows.push(OverflowHint {
+                    node_id: node.id.clone(),
+                    axis: OverflowAxis::Height,
+                    fixed: fh,
+                    required_min: node.min_h,
+                    provenance: node.provenance.clone(),
+                });
+            }
+            groups.push(TaggedGroup {
+                target_id: node.id.clone(),
+                description: format!("fixed height of `{}` = {fh}", node.id),
+                provenance: node.provenance.clone(),
+                rules: vec![LinearRule::diff(
+                    VarRef::Node(idx, VarAxis::Bottom),
+                    VarRef::Node(idx, VarAxis::Top),
+                    RuleOp::Eq,
+                    fh,
+                    Strength::REQUIRED,
+                )],
+            });
+        } else {
+            base_rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Bottom),
+                VarRef::Node(idx, VarAxis::Top),
+                RuleOp::Ge,
+                node.min_h,
+                Strength::REQUIRED,
+            ));
+        }
+    }
+
+    // Track explicit `Inside` pairs so lexical `parent_id` containment does not duplicate them.
+    let mut explicit_inside_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut effective_parent: Vec<Option<usize>> = vec![None; n_nodes];
+    let mut effective_parent_pad: Vec<f64> = vec![0.0; n_nodes];
+
+    for constraint in &input.constraints {
+        if let ConstraintKind::Inside { target, pad } = &constraint.kind {
+            let child_idx = id_to_idx[&constraint.node_id];
+            let parent_idx = id_to_idx[target];
+            explicit_inside_pairs.insert((child_idx, parent_idx));
+            if effective_parent[child_idx].is_none() {
+                effective_parent[child_idx] = Some(parent_idx);
+                effective_parent_pad[child_idx] = *pad;
+            }
+        }
+    }
+
+    // 2. Lexical `parent_id` containment groups.
+    for (child_idx, node) in input.nodes.iter().enumerate() {
+        if let Some(parent_id) = &node.parent_id {
+            let parent_idx = id_to_idx[parent_id];
+            let parent_node = &input.nodes[parent_idx];
+            if effective_parent[child_idx].is_none() {
+                effective_parent[child_idx] = Some(parent_idx);
+                effective_parent_pad[child_idx] = parent_node.pad;
+            }
+            if explicit_inside_pairs.contains(&(child_idx, parent_idx)) {
+                continue;
+            }
+            groups.push(TaggedGroup {
+                target_id: node.id.clone(),
+                description: format!(
+                    "`{}` inside `{}` (pad={})",
+                    node.id, parent_id, parent_node.pad
+                ),
+                provenance: node.provenance.clone(),
+                rules: build_inside_rules(
+                    child_idx,
+                    parent_idx,
+                    parent_node.pad,
+                    parent_node.header_reserve,
+                ),
+            });
+        }
+    }
+
+    // 3. Explicit user constraint groups.
+    for constraint in &input.constraints {
+        let node_idx = id_to_idx[&constraint.node_id];
+        let description = if constraint.description.is_empty() {
+            fallback_constraint_description(&constraint.node_id, &constraint.kind)
+        } else {
+            constraint.description.clone()
+        };
+        let rules = build_user_hard_rules(input, &id_to_idx, node_idx, &constraint.kind);
+        groups.push(TaggedGroup {
+            target_id: constraint.node_id.clone(),
+            description,
+            provenance: constraint.provenance.clone(),
+            rules,
+        });
+    }
+
+    // 4. Hard satisfiability check; extract exact deletion-based MUS on UNSAT.
+    let all_indices: Vec<usize> = (0..groups.len()).collect();
+    if check_hard_sat(n_nodes, &base_rules, &groups, &all_indices)? == HardSat::Unsat {
+        let conflicts = extract_mus(n_nodes, &base_rules, &groups)?;
+        return Err(SolverError::Overconstrained { conflicts });
+    }
+
+    // 5. Build deterministic soft preferences now that the hard system is proven SAT.
+    let (soft_rules, aux_count) =
+        build_soft_rules(input, &id_to_idx, &effective_parent, &effective_parent_pad);
+
+    // 6. Final full solve in a fresh kasuari::Solver.
+    let (mut solver, node_vars, aux_vars) = init_solver(n_nodes, aux_count);
+
+    for rule in &base_rules {
+        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    }
+    for group in &groups {
+        for rule in &group.rules {
+            add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+        }
+    }
+    for rule in &soft_rules {
+        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    }
+
+    // 7. Extract solved coordinates, validate finiteness, and normalize origin.
+    let mut raw_rects: Vec<[f64; 4]> = Vec::with_capacity(n_nodes);
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for (idx, node) in input.nodes.iter().enumerate() {
+        let l = solver.get_value(node_vars[idx][VarAxis::Left.index()]);
+        let r = solver.get_value(node_vars[idx][VarAxis::Right.index()]);
+        let t = solver.get_value(node_vars[idx][VarAxis::Top.index()]);
+        let b = solver.get_value(node_vars[idx][VarAxis::Bottom.index()]);
+        if !l.is_finite() || !r.is_finite() || !t.is_finite() || !b.is_finite() {
+            return Err(SolverError::Internal(format!(
+                "solver produced non-finite coordinates for node `{}`",
+                node.id
+            )));
+        }
+        if r < l - 1e-6 || b < t - 1e-6 {
+            return Err(SolverError::Internal(format!(
+                "solver produced inverted bounds for node `{}`: [{l}, {t}, {r}, {b}]",
+                node.id
+            )));
+        }
+        min_x = min_x.min(l);
+        min_y = min_y.min(t);
+        max_x = max_x.max(r);
+        max_y = max_y.max(b);
+        raw_rects.push([l, t, r, b]);
+    }
+
+    let shift_x = input.canvas_pad - min_x;
+    let shift_y = input.canvas_pad - min_y;
+    let mut rects = BTreeMap::new();
+    for (idx, node) in input.nodes.iter().enumerate() {
+        let [l, t, r, b] = raw_rects[idx];
+        let x0 = clean_zero(l + shift_x);
+        let y0 = clean_zero(t + shift_y);
+        let x1 = clean_zero(r + shift_x);
+        let y1 = clean_zero(b + shift_y);
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Err(SolverError::Internal(format!(
+                "normalized coordinates overflowed for node `{}`",
+                node.id
+            )));
+        }
+        rects.insert(node.id.clone(), Rect2D::new(x0, y0, x1, y1));
+    }
+
+    let content_w = (max_x - min_x).max(0.0);
+    let content_h = (max_y - min_y).max(0.0);
+    let width = clean_zero(input.canvas_w.unwrap_or(content_w + 2.0 * input.canvas_pad));
+    let height = clean_zero(input.canvas_h.unwrap_or(content_h + 2.0 * input.canvas_pad));
+    if !width.is_finite() || !height.is_finite() {
+        return Err(SolverError::Internal(String::from(
+            "computed canvas dimensions are non-finite",
+        )));
+    }
+
+    Ok(SolvedLayout {
+        rects,
+        width,
+        height,
+        overflows,
+    })
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn validate_positive(val: f64, field: &str) -> Result<(), SolverError> {
+    if !val.is_finite() || val <= 0.0 {
+        return Err(SolverError::InvalidInput(format!(
+            "{field} must be finite and > 0 (got {val})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_non_negative(val: f64, field: &str) -> Result<(), SolverError> {
+    if !val.is_finite() || val < 0.0 {
+        return Err(SolverError::InvalidInput(format!(
+            "{field} must be finite and >= 0 (got {val})"
+        )));
+    }
+    Ok(())
+}
+
+fn constraint_target(kind: &ConstraintKind) -> &str {
+    match kind {
+        ConstraintKind::EastOf { target, .. }
+        | ConstraintKind::WestOf { target, .. }
+        | ConstraintKind::NorthOf { target, .. }
+        | ConstraintKind::SouthOf { target, .. }
+        | ConstraintKind::AlignX { target }
+        | ConstraintKind::AlignY { target }
+        | ConstraintKind::AlignLeft { target }
+        | ConstraintKind::AlignRight { target }
+        | ConstraintKind::AlignTop { target }
+        | ConstraintKind::AlignBottom { target }
+        | ConstraintKind::Flush { target, .. }
+        | ConstraintKind::Inside { target, .. } => target.as_str(),
+    }
+}
+
+fn validate_input(input: &SolverInput) -> Result<BTreeMap<String, usize>, SolverError> {
+    validate_non_negative(input.canvas_pad, "canvas_pad")?;
+    validate_non_negative(input.default_gap, "default_gap")?;
+    if let Some(cw) = input.canvas_w {
+        validate_positive(cw, "canvas_w")?;
+    }
+    if let Some(ch) = input.canvas_h {
+        validate_positive(ch, "canvas_h")?;
+    }
+
+    let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, node) in input.nodes.iter().enumerate() {
+        if node.id.is_empty() {
+            return Err(SolverError::InvalidInput(format!(
+                "node at index {idx} has an empty id"
+            )));
+        }
+        if id_to_idx.insert(node.id.clone(), idx).is_some() {
+            return Err(SolverError::InvalidInput(format!(
+                "duplicate node id `{}`",
+                node.id
+            )));
+        }
+        validate_positive(node.min_w, &format!("node `{}`.min_w", node.id))?;
+        validate_positive(node.min_h, &format!("node `{}`.min_h", node.id))?;
+        validate_non_negative(
+            node.header_reserve,
+            &format!("node `{}`.header_reserve", node.id),
+        )?;
+        validate_non_negative(node.pad, &format!("node `{}`.pad", node.id))?;
+        if let Some(fw) = node.fixed_w {
+            validate_positive(fw, &format!("node `{}`.fixed_w", node.id))?;
+        }
+        if let Some(fh) = node.fixed_h {
+            validate_positive(fh, &format!("node `{}`.fixed_h", node.id))?;
+        }
+    }
+
+    for node in &input.nodes {
+        if let Some(parent_id) = &node.parent_id {
+            if parent_id == &node.id {
+                return Err(SolverError::InvalidInput(format!(
+                    "node `{}` cannot be its own parent",
+                    node.id
+                )));
+            }
+            if !id_to_idx.contains_key(parent_id) {
+                return Err(SolverError::InvalidInput(format!(
+                    "node `{}` references unknown parent_id `{parent_id}`",
+                    node.id
+                )));
+            }
+        }
+    }
+
+    for (idx, constraint) in input.constraints.iter().enumerate() {
+        if !id_to_idx.contains_key(&constraint.node_id) {
+            return Err(SolverError::InvalidInput(format!(
+                "constraint {idx} references unknown node_id `{}`",
+                constraint.node_id
+            )));
+        }
+        let target = constraint_target(&constraint.kind);
+        if !id_to_idx.contains_key(target) {
+            return Err(SolverError::InvalidInput(format!(
+                "constraint {idx} on `{}` references unknown target `{target}`",
+                constraint.node_id
+            )));
+        }
+        if constraint.node_id == target {
+            return Err(SolverError::InvalidInput(format!(
+                "constraint {idx} on `{}` cannot target itself",
+                constraint.node_id
+            )));
+        }
+        match &constraint.kind {
+            ConstraintKind::EastOf { gap, .. }
+            | ConstraintKind::WestOf { gap, .. }
+            | ConstraintKind::NorthOf { gap, .. }
+            | ConstraintKind::SouthOf { gap, .. } => {
+                validate_non_negative(*gap, &format!("constraint {idx} gap"))?;
+            }
+            ConstraintKind::Inside { pad, .. } => {
+                validate_non_negative(*pad, &format!("constraint {idx} pad"))?;
+            }
+            ConstraintKind::AlignX { .. }
+            | ConstraintKind::AlignY { .. }
+            | ConstraintKind::AlignLeft { .. }
+            | ConstraintKind::AlignRight { .. }
+            | ConstraintKind::AlignTop { .. }
+            | ConstraintKind::AlignBottom { .. }
+            | ConstraintKind::Flush { .. } => {}
+        }
+    }
+
+    Ok(id_to_idx)
+}
+
+fn build_inside_rules(
+    child_idx: usize,
+    parent_idx: usize,
+    pad: f64,
+    header_reserve: f64,
+) -> Vec<LinearRule> {
+    vec![
+        // child.left >= parent.left + pad
+        LinearRule::diff(
+            VarRef::Node(child_idx, VarAxis::Left),
+            VarRef::Node(parent_idx, VarAxis::Left),
+            RuleOp::Ge,
+            pad,
+            Strength::REQUIRED,
+        ),
+        // child.right <= parent.right - pad
+        LinearRule::diff(
+            VarRef::Node(child_idx, VarAxis::Right),
+            VarRef::Node(parent_idx, VarAxis::Right),
+            RuleOp::Le,
+            -pad,
+            Strength::REQUIRED,
+        ),
+        // child.top >= parent.top + header_reserve + pad
+        LinearRule::diff(
+            VarRef::Node(child_idx, VarAxis::Top),
+            VarRef::Node(parent_idx, VarAxis::Top),
+            RuleOp::Ge,
+            header_reserve + pad,
+            Strength::REQUIRED,
+        ),
+        // child.bottom <= parent.bottom - pad
+        LinearRule::diff(
+            VarRef::Node(child_idx, VarAxis::Bottom),
+            VarRef::Node(parent_idx, VarAxis::Bottom),
+            RuleOp::Le,
+            -pad,
+            Strength::REQUIRED,
+        ),
+    ]
+}
+
+fn build_user_hard_rules(
+    input: &SolverInput,
+    id_to_idx: &BTreeMap<String, usize>,
+    node_idx: usize,
+    kind: &ConstraintKind,
+) -> Vec<LinearRule> {
+    let target_idx = id_to_idx[constraint_target(kind)];
+    match kind {
+        ConstraintKind::EastOf { gap, flush, .. } => {
+            if *flush {
+                vec![LinearRule::diff(
+                    VarRef::Node(node_idx, VarAxis::Left),
+                    VarRef::Node(target_idx, VarAxis::Right),
+                    RuleOp::Eq,
+                    0.0,
+                    Strength::REQUIRED,
+                )]
+            } else {
+                vec![LinearRule::diff(
+                    VarRef::Node(node_idx, VarAxis::Left),
+                    VarRef::Node(target_idx, VarAxis::Right),
+                    RuleOp::Ge,
+                    *gap,
+                    Strength::REQUIRED,
+                )]
+            }
+        }
+        ConstraintKind::WestOf { gap, flush, .. } => {
+            if *flush {
+                vec![LinearRule::diff(
+                    VarRef::Node(node_idx, VarAxis::Right),
+                    VarRef::Node(target_idx, VarAxis::Left),
+                    RuleOp::Eq,
+                    0.0,
+                    Strength::REQUIRED,
+                )]
+            } else {
+                vec![LinearRule::diff(
+                    VarRef::Node(target_idx, VarAxis::Left),
+                    VarRef::Node(node_idx, VarAxis::Right),
+                    RuleOp::Ge,
+                    *gap,
+                    Strength::REQUIRED,
+                )]
+            }
+        }
+        ConstraintKind::NorthOf { gap, flush, .. } => {
+            if *flush {
+                vec![LinearRule::diff(
+                    VarRef::Node(node_idx, VarAxis::Bottom),
+                    VarRef::Node(target_idx, VarAxis::Top),
+                    RuleOp::Eq,
+                    0.0,
+                    Strength::REQUIRED,
+                )]
+            } else {
+                vec![LinearRule::diff(
+                    VarRef::Node(target_idx, VarAxis::Top),
+                    VarRef::Node(node_idx, VarAxis::Bottom),
+                    RuleOp::Ge,
+                    *gap,
+                    Strength::REQUIRED,
+                )]
+            }
+        }
+        ConstraintKind::SouthOf { gap, flush, .. } => {
+            if *flush {
+                vec![LinearRule::diff(
+                    VarRef::Node(node_idx, VarAxis::Top),
+                    VarRef::Node(target_idx, VarAxis::Bottom),
+                    RuleOp::Eq,
+                    0.0,
+                    Strength::REQUIRED,
+                )]
+            } else {
+                vec![LinearRule::diff(
+                    VarRef::Node(node_idx, VarAxis::Top),
+                    VarRef::Node(target_idx, VarAxis::Bottom),
+                    RuleOp::Ge,
+                    *gap,
+                    Strength::REQUIRED,
+                )]
+            }
+        }
+        ConstraintKind::AlignX { .. } => vec![LinearRule::new(
+            vec![
+                LinearTerm {
+                    var: VarRef::Node(node_idx, VarAxis::Left),
+                    coeff: 1.0,
+                },
+                LinearTerm {
+                    var: VarRef::Node(node_idx, VarAxis::Right),
+                    coeff: 1.0,
+                },
+                LinearTerm {
+                    var: VarRef::Node(target_idx, VarAxis::Left),
+                    coeff: -1.0,
+                },
+                LinearTerm {
+                    var: VarRef::Node(target_idx, VarAxis::Right),
+                    coeff: -1.0,
+                },
+            ],
+            RuleOp::Eq,
+            0.0,
+            Strength::REQUIRED,
+        )],
+        ConstraintKind::AlignY { .. } => vec![LinearRule::new(
+            vec![
+                LinearTerm {
+                    var: VarRef::Node(node_idx, VarAxis::Top),
+                    coeff: 1.0,
+                },
+                LinearTerm {
+                    var: VarRef::Node(node_idx, VarAxis::Bottom),
+                    coeff: 1.0,
+                },
+                LinearTerm {
+                    var: VarRef::Node(target_idx, VarAxis::Top),
+                    coeff: -1.0,
+                },
+                LinearTerm {
+                    var: VarRef::Node(target_idx, VarAxis::Bottom),
+                    coeff: -1.0,
+                },
+            ],
+            RuleOp::Eq,
+            0.0,
+            Strength::REQUIRED,
+        )],
+        ConstraintKind::AlignLeft { .. } => vec![LinearRule::diff(
+            VarRef::Node(node_idx, VarAxis::Left),
+            VarRef::Node(target_idx, VarAxis::Left),
+            RuleOp::Eq,
+            0.0,
+            Strength::REQUIRED,
+        )],
+        ConstraintKind::AlignRight { .. } => vec![LinearRule::diff(
+            VarRef::Node(node_idx, VarAxis::Right),
+            VarRef::Node(target_idx, VarAxis::Right),
+            RuleOp::Eq,
+            0.0,
+            Strength::REQUIRED,
+        )],
+        ConstraintKind::AlignTop { .. } => vec![LinearRule::diff(
+            VarRef::Node(node_idx, VarAxis::Top),
+            VarRef::Node(target_idx, VarAxis::Top),
+            RuleOp::Eq,
+            0.0,
+            Strength::REQUIRED,
+        )],
+        ConstraintKind::AlignBottom { .. } => vec![LinearRule::diff(
+            VarRef::Node(node_idx, VarAxis::Bottom),
+            VarRef::Node(target_idx, VarAxis::Bottom),
+            RuleOp::Eq,
+            0.0,
+            Strength::REQUIRED,
+        )],
+        ConstraintKind::Flush { side, .. } => {
+            let (a, b) = match side {
+                FlushSide::East => (
+                    VarRef::Node(node_idx, VarAxis::Left),
+                    VarRef::Node(target_idx, VarAxis::Right),
+                ),
+                FlushSide::West => (
+                    VarRef::Node(node_idx, VarAxis::Right),
+                    VarRef::Node(target_idx, VarAxis::Left),
+                ),
+                FlushSide::North => (
+                    VarRef::Node(node_idx, VarAxis::Bottom),
+                    VarRef::Node(target_idx, VarAxis::Top),
+                ),
+                FlushSide::South => (
+                    VarRef::Node(node_idx, VarAxis::Top),
+                    VarRef::Node(target_idx, VarAxis::Bottom),
+                ),
+            };
+            vec![LinearRule::diff(a, b, RuleOp::Eq, 0.0, Strength::REQUIRED)]
+        }
+        ConstraintKind::Inside { pad, .. } => {
+            let header_reserve = input.nodes[target_idx].header_reserve;
+            build_inside_rules(node_idx, target_idx, *pad, header_reserve)
+        }
+    }
+}
+
+fn fallback_constraint_description(node_id: &str, kind: &ConstraintKind) -> String {
+    match kind {
+        ConstraintKind::EastOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` east_of `{target}` (flush)")
+            } else {
+                format!("`{node_id}` east_of `{target}` (gap={gap})")
+            }
+        }
+        ConstraintKind::WestOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` west_of `{target}` (flush)")
+            } else {
+                format!("`{node_id}` west_of `{target}` (gap={gap})")
+            }
+        }
+        ConstraintKind::NorthOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` north_of `{target}` (flush)")
+            } else {
+                format!("`{node_id}` north_of `{target}` (gap={gap})")
+            }
+        }
+        ConstraintKind::SouthOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` south_of `{target}` (flush)")
+            } else {
+                format!("`{node_id}` south_of `{target}` (gap={gap})")
+            }
+        }
+        ConstraintKind::AlignX { target } => format!("`{node_id}` align_x `{target}`"),
+        ConstraintKind::AlignY { target } => format!("`{node_id}` align_y `{target}`"),
+        ConstraintKind::AlignLeft { target } => format!("`{node_id}` align_left `{target}`"),
+        ConstraintKind::AlignRight { target } => format!("`{node_id}` align_right `{target}`"),
+        ConstraintKind::AlignTop { target } => format!("`{node_id}` align_top `{target}`"),
+        ConstraintKind::AlignBottom { target } => format!("`{node_id}` align_bottom `{target}`"),
+        ConstraintKind::Flush { target, side } => {
+            format!("`{node_id}` flush({side:?}) `{target}`")
+        }
+        ConstraintKind::Inside { target, pad } => {
+            format!("`{node_id}` inside `{target}` (pad={pad})")
+        }
+    }
+}
+
+fn init_solver(n_nodes: usize, aux_count: usize) -> (Solver, Vec<[Variable; 4]>, Vec<Variable>) {
+    let solver = Solver::new();
+    let node_vars: Vec<[Variable; 4]> = (0..n_nodes)
+        .map(|_| {
+            [
+                Variable::new(),
+                Variable::new(),
+                Variable::new(),
+                Variable::new(),
+            ]
+        })
+        .collect();
+    let aux_vars: Vec<Variable> = (0..aux_count).map(|_| Variable::new()).collect();
+    (solver, node_vars, aux_vars)
+}
+
+fn add_rule_ignoring_duplicate(
+    solver: &mut Solver,
+    rule: &LinearRule,
+    node_vars: &[[Variable; 4]],
+    aux_vars: &[Variable],
+) -> Result<(), SolverError> {
+    let constraint = rule.to_kasuari(node_vars, aux_vars);
+    match solver.add_constraint(constraint) {
+        Ok(()) | Err(AddConstraintError::DuplicateConstraint) => Ok(()),
+        Err(AddConstraintError::UnsatisfiableConstraint) => Err(SolverError::Internal(
+            String::from("unexpected unsatisfiable constraint after SAT pre-check"),
+        )),
+        Err(AddConstraintError::InternalSolverError(err)) => Err(SolverError::Internal(format!(
+            "kasuari internal error: {err}"
+        ))),
+    }
+}
+
+fn check_hard_sat(
+    n_nodes: usize,
+    base_rules: &[LinearRule],
+    groups: &[TaggedGroup],
+    selected_indices: &[usize],
+) -> Result<HardSat, SolverError> {
+    let (mut solver, node_vars, aux_vars) = init_solver(n_nodes, 0);
+
+    for rule in base_rules {
+        match solver.add_constraint(rule.to_kasuari(&node_vars, &aux_vars)) {
+            Ok(()) | Err(AddConstraintError::DuplicateConstraint) => {}
+            Err(AddConstraintError::UnsatisfiableConstraint) => return Ok(HardSat::Unsat),
+            Err(AddConstraintError::InternalSolverError(err)) => {
+                return Err(SolverError::Internal(format!(
+                    "kasuari internal error during base check: {err}"
+                )));
+            }
+        }
+    }
+
+    for &group_idx in selected_indices {
+        for rule in &groups[group_idx].rules {
+            match solver.add_constraint(rule.to_kasuari(&node_vars, &aux_vars)) {
+                Ok(()) | Err(AddConstraintError::DuplicateConstraint) => {}
+                Err(AddConstraintError::UnsatisfiableConstraint) => return Ok(HardSat::Unsat),
+                Err(AddConstraintError::InternalSolverError(err)) => {
+                    return Err(SolverError::Internal(format!(
+                        "kasuari internal error during MUS check: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(HardSat::Sat)
+}
+
+/// Extracts an exact Minimal Unsatisfiable Subset (MUS) via prefix-shrinking + deletion loop.
+fn extract_mus(
+    n_nodes: usize,
+    base_rules: &[LinearRule],
+    groups: &[TaggedGroup],
+) -> Result<Vec<ConflictStatement>, SolverError> {
+    if groups.len() > MAX_MUS_GROUPS {
+        return Err(SolverError::Internal(format!(
+            "overconstrained system has {} tagged constraint groups, exceeding MUS cap of {MAX_MUS_GROUPS}",
+            groups.len()
+        )));
+    }
+
+    if check_hard_sat(n_nodes, base_rules, groups, &[])? == HardSat::Unsat {
+        return Err(SolverError::Internal(String::from(
+            "base layout axioms alone are unsatisfiable",
+        )));
+    }
+
+    // Monotonic binary search for the shortest failing prefix `0..=k` (prefix_len = k + 1).
+    let mut lo: usize = 1;
+    let mut hi: usize = groups.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let prefix: Vec<usize> = (0..mid).collect();
+        if check_hard_sat(n_nodes, base_rules, groups, &prefix)? == HardSat::Unsat {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let last_required = lo - 1;
+
+    // Deletion loop over `0..last_required`. Index `last_required` is guaranteed essential
+    // because `0..last_required` is SAT and any subset of a SAT set remains SAT.
+    let mut active: Vec<usize> = (0..=last_required).collect();
+    for candidate in 0..last_required {
+        let trial: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&idx| idx != candidate)
+            .collect();
+        if check_hard_sat(n_nodes, base_rules, groups, &trial)? == HardSat::Unsat {
+            active = trial;
+        }
+    }
+
+    let mut conflicts: Vec<ConflictStatement> = active
+        .into_iter()
+        .map(|idx| {
+            let group = &groups[idx];
+            ConflictStatement {
+                target_id: group.target_id.clone(),
+                description: group.description.clone(),
+                provenance: group.provenance.clone(),
+            }
+        })
+        .collect();
+
+    conflicts.sort_by(|a, b| {
+        (
+            a.provenance.span.line,
+            a.provenance.span.col,
+            a.provenance.span.byte_start,
+            a.target_id.as_str(),
+            a.description.as_str(),
+        )
+            .cmp(&(
+                b.provenance.span.line,
+                b.provenance.span.col,
+                b.provenance.span.byte_start,
+                b.target_id.as_str(),
+                b.description.as_str(),
+            ))
+    });
+
+    Ok(conflicts)
+}
+
+/// Builds deterministic soft preferences (auto-fit, exact preferred gaps, perpendicular alignment,
+/// overlap-free sibling/component staggering, container shrink-wrap, and uniqueness anchors).
+fn build_soft_rules(
+    input: &SolverInput,
+    id_to_idx: &BTreeMap<String, usize>,
+    effective_parent: &[Option<usize>],
+    effective_parent_pad: &[f64],
+) -> (Vec<LinearRule>, usize) {
+    let n_nodes = input.nodes.len();
+    let mut rules: Vec<LinearRule> = Vec::new();
+    let mut aux_count: usize = 0;
+
+    let mut has_children = vec![false; n_nodes];
+    for parent in effective_parent.iter().flatten() {
+        has_children[*parent] = true;
+    }
+
+    // Tier 1: Auto-fit leaf node sizes and preferred exact directional gaps.
+    for (idx, node) in input.nodes.iter().enumerate() {
+        let is_container = node.is_container || has_children[idx];
+        let strength = if is_container {
+            STRENGTH_CONTAINER_SHRINK
+        } else {
+            STRENGTH_LEAF_AUTOFIT
+        };
+        if node.fixed_w.is_none() {
+            rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Right),
+                VarRef::Node(idx, VarAxis::Left),
+                RuleOp::Eq,
+                node.min_w,
+                strength,
+            ));
+        }
+        if node.fixed_h.is_none() {
+            rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Bottom),
+                VarRef::Node(idx, VarAxis::Top),
+                RuleOp::Eq,
+                node.min_h,
+                strength,
+            ));
+        }
+    }
+
+    // Track explicit axis positioning and hard connectivity.
+    let mut has_horiz_pos = vec![false; n_nodes];
+    let mut has_vert_pos = vec![false; n_nodes];
+    let mut x_edges: Vec<(usize, usize)> = Vec::new();
+    let mut y_edges: Vec<(usize, usize)> = Vec::new();
+
+    for constraint in &input.constraints {
+        let u = id_to_idx[&constraint.node_id];
+        let v = id_to_idx[constraint_target(&constraint.kind)];
+        match &constraint.kind {
+            ConstraintKind::EastOf { gap, flush, .. } => {
+                has_horiz_pos[u] = true;
+                x_edges.push((u, v));
+                if !*flush {
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(u, VarAxis::Left),
+                        VarRef::Node(v, VarAxis::Right),
+                        RuleOp::Eq,
+                        *gap,
+                        STRENGTH_PREFERRED_GAP,
+                    ));
+                }
+            }
+            ConstraintKind::WestOf { gap, flush, .. } => {
+                has_horiz_pos[u] = true;
+                x_edges.push((u, v));
+                if !*flush {
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(v, VarAxis::Left),
+                        VarRef::Node(u, VarAxis::Right),
+                        RuleOp::Eq,
+                        *gap,
+                        STRENGTH_PREFERRED_GAP,
+                    ));
+                }
+            }
+            ConstraintKind::SouthOf { gap, flush, .. } => {
+                has_vert_pos[u] = true;
+                y_edges.push((u, v));
+                if !*flush {
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(u, VarAxis::Top),
+                        VarRef::Node(v, VarAxis::Bottom),
+                        RuleOp::Eq,
+                        *gap,
+                        STRENGTH_PREFERRED_GAP,
+                    ));
+                }
+            }
+            ConstraintKind::NorthOf { gap, flush, .. } => {
+                has_vert_pos[u] = true;
+                y_edges.push((u, v));
+                if !*flush {
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(v, VarAxis::Top),
+                        VarRef::Node(u, VarAxis::Bottom),
+                        RuleOp::Eq,
+                        *gap,
+                        STRENGTH_PREFERRED_GAP,
+                    ));
+                }
+            }
+            ConstraintKind::AlignX { .. }
+            | ConstraintKind::AlignLeft { .. }
+            | ConstraintKind::AlignRight { .. } => {
+                has_horiz_pos[u] = true;
+                has_horiz_pos[v] = true;
+                x_edges.push((u, v));
+            }
+            ConstraintKind::AlignY { .. }
+            | ConstraintKind::AlignTop { .. }
+            | ConstraintKind::AlignBottom { .. } => {
+                has_vert_pos[u] = true;
+                has_vert_pos[v] = true;
+                y_edges.push((u, v));
+            }
+            ConstraintKind::Flush { side, .. } => match side {
+                FlushSide::East | FlushSide::West => {
+                    has_horiz_pos[u] = true;
+                    x_edges.push((u, v));
+                }
+                FlushSide::North | FlushSide::South => {
+                    has_vert_pos[u] = true;
+                    y_edges.push((u, v));
+                }
+            },
+            ConstraintKind::Inside { .. } => {}
+        }
+    }
+
+    // Tier 2: Perpendicular alignment and peer staggering for directional relative constraints.
+    let mut horiz_peers: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
+    let mut vert_peers: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
+    let mut assigned_perp_y: BTreeSet<usize> = BTreeSet::new();
+    let mut assigned_perp_x: BTreeSet<usize> = BTreeSet::new();
+
+    for constraint in &input.constraints {
+        let u = id_to_idx[&constraint.node_id];
+        let v = id_to_idx[constraint_target(&constraint.kind)];
+        match &constraint.kind {
+            ConstraintKind::EastOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::East,
+                ..
+            } => {
+                if !has_vert_pos[u] && assigned_perp_y.insert(u) {
+                    horiz_peers.entry((v, true)).or_default().push(u);
+                }
+            }
+            ConstraintKind::WestOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::West,
+                ..
+            } => {
+                if !has_vert_pos[u] && assigned_perp_y.insert(u) {
+                    horiz_peers.entry((v, false)).or_default().push(u);
+                }
+            }
+            ConstraintKind::SouthOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::South,
+                ..
+            } => {
+                if !has_horiz_pos[u] && assigned_perp_x.insert(u) {
+                    vert_peers.entry((v, true)).or_default().push(u);
+                }
+            }
+            ConstraintKind::NorthOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::North,
+                ..
+            } => {
+                if !has_horiz_pos[u] && assigned_perp_x.insert(u) {
+                    vert_peers.entry((v, false)).or_default().push(u);
+                }
+            }
+            ConstraintKind::AlignX { .. }
+            | ConstraintKind::AlignY { .. }
+            | ConstraintKind::AlignLeft { .. }
+            | ConstraintKind::AlignRight { .. }
+            | ConstraintKind::AlignTop { .. }
+            | ConstraintKind::AlignBottom { .. }
+            | ConstraintKind::Inside { .. } => {}
+        }
+    }
+
+    for ((target, _is_east), peers) in &horiz_peers {
+        if let Some(&first) = peers.first() {
+            rules.push(LinearRule::diff(
+                VarRef::Node(first, VarAxis::Top),
+                VarRef::Node(*target, VarAxis::Top),
+                RuleOp::Eq,
+                0.0,
+                STRENGTH_PERP_ALIGN,
+            ));
+            y_edges.push((first, *target));
+            for pair in peers.windows(2) {
+                let prev = pair[0];
+                let curr = pair[1];
+                rules.push(LinearRule::diff(
+                    VarRef::Node(curr, VarAxis::Top),
+                    VarRef::Node(prev, VarAxis::Bottom),
+                    RuleOp::Ge,
+                    input.default_gap,
+                    STRENGTH_STAGGER_MIN,
+                ));
+                rules.push(LinearRule::diff(
+                    VarRef::Node(curr, VarAxis::Top),
+                    VarRef::Node(prev, VarAxis::Bottom),
+                    RuleOp::Eq,
+                    input.default_gap,
+                    STRENGTH_STAGGER_EXACT,
+                ));
+                y_edges.push((curr, prev));
+            }
+        }
+    }
+
+    for ((target, _is_south), peers) in &vert_peers {
+        if let Some(&first) = peers.first() {
+            rules.push(LinearRule::diff(
+                VarRef::Node(first, VarAxis::Left),
+                VarRef::Node(*target, VarAxis::Left),
+                RuleOp::Eq,
+                0.0,
+                STRENGTH_PERP_ALIGN,
+            ));
+            x_edges.push((first, *target));
+            for pair in peers.windows(2) {
+                let prev = pair[0];
+                let curr = pair[1];
+                rules.push(LinearRule::diff(
+                    VarRef::Node(curr, VarAxis::Left),
+                    VarRef::Node(prev, VarAxis::Right),
+                    RuleOp::Ge,
+                    input.default_gap,
+                    STRENGTH_STAGGER_MIN,
+                ));
+                rules.push(LinearRule::diff(
+                    VarRef::Node(curr, VarAxis::Left),
+                    VarRef::Node(prev, VarAxis::Right),
+                    RuleOp::Eq,
+                    input.default_gap,
+                    STRENGTH_STAGGER_EXACT,
+                ));
+                x_edges.push((curr, prev));
+            }
+        }
+    }
+
+    // Tier 3: Overlap-free staggering across sibling groups (shared effective parent).
+    let mut sibling_groups: BTreeMap<Option<usize>, Vec<usize>> = BTreeMap::new();
+    for (idx, &parent) in effective_parent.iter().enumerate() {
+        sibling_groups.entry(parent).or_default().push(idx);
+    }
+
+    for (parent_opt, siblings) in &sibling_groups {
+        if siblings.len() < 2 {
+            continue;
+        }
+
+        let mut uf_x = UnionFind::new(n_nodes);
+        let mut uf_y = UnionFind::new(n_nodes);
+        let mut uf_any = UnionFind::new(n_nodes);
+
+        // Project edges onto the sibling level so cross-subtree constraints connect sibling ancestors.
+        for &(u, v) in &x_edges {
+            if let (Some(su), Some(sv)) = (
+                ancestor_under(u, *parent_opt, effective_parent),
+                ancestor_under(v, *parent_opt, effective_parent),
+            ) {
+                uf_x.union(su, sv);
+                uf_any.union(su, sv);
+            }
+        }
+        for &(u, v) in &y_edges {
+            if let (Some(su), Some(sv)) = (
+                ancestor_under(u, *parent_opt, effective_parent),
+                ancestor_under(v, *parent_opt, effective_parent),
+            ) {
+                uf_y.union(su, sv);
+                uf_any.union(su, sv);
+            }
+        }
+
+        // 3a. Siblings connected in Y but disconnected in X (e.g. `align_y`) -> stagger horizontally.
+        let mut by_y: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &s in siblings {
+            by_y.entry(uf_y.find(s)).or_default().push(s);
+        }
+        for y_members in by_y.values() {
+            let x_subgroups = partition_by_uf(y_members, &mut uf_x);
+            if x_subgroups.len() >= 2 {
+                stagger_horizontal_groups(
+                    &x_subgroups,
+                    input.default_gap,
+                    false,
+                    &mut rules,
+                    &mut aux_count,
+                );
+                let first_rep = x_subgroups[0][0];
+                for group in &x_subgroups[1..] {
+                    uf_x.union(first_rep, group[0]);
+                    uf_any.union(first_rep, group[0]);
+                }
+            }
+        }
+
+        // 3b. Siblings connected in X but disconnected in Y (e.g. `align_x`) -> stagger vertically.
+        let mut by_x: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &s in siblings {
+            by_x.entry(uf_x.find(s)).or_default().push(s);
+        }
+        for x_members in by_x.values() {
+            let y_subgroups = partition_by_uf(x_members, &mut uf_y);
+            if y_subgroups.len() >= 2 {
+                stagger_vertical_groups(
+                    &y_subgroups,
+                    input.default_gap,
+                    &mut rules,
+                    &mut aux_count,
+                );
+                let first_rep = y_subgroups[0][0];
+                for group in &y_subgroups[1..] {
+                    uf_y.union(first_rep, group[0]);
+                    uf_any.union(first_rep, group[0]);
+                }
+            }
+        }
+
+        // 3c. Completely disconnected components in this sibling group -> stagger horizontally + align tops.
+        let components = partition_by_uf(siblings, &mut uf_any);
+        if components.len() >= 2 {
+            stagger_horizontal_groups(
+                &components,
+                input.default_gap,
+                true,
+                &mut rules,
+                &mut aux_count,
+            );
+        }
+    }
+
+    // Tier 4: Deterministic top-left pinning inside parents and global origin anchor.
+    for (idx, &parent_opt) in effective_parent.iter().enumerate() {
+        if let Some(parent_idx) = parent_opt {
+            let pad = effective_parent_pad[idx];
+            let header = input.nodes[parent_idx].header_reserve;
+            rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Left),
+                VarRef::Node(parent_idx, VarAxis::Left),
+                RuleOp::Eq,
+                pad,
+                STRENGTH_PARENT_PIN,
+            ));
+            rules.push(LinearRule::diff(
+                VarRef::Node(idx, VarAxis::Top),
+                VarRef::Node(parent_idx, VarAxis::Top),
+                RuleOp::Eq,
+                header + pad,
+                STRENGTH_PARENT_PIN,
+            ));
+        }
+    }
+
+    rules.push(LinearRule::single(
+        VarRef::Node(0, VarAxis::Left),
+        RuleOp::Eq,
+        0.0,
+        STRENGTH_ORIGIN_ANCHOR,
+    ));
+    rules.push(LinearRule::single(
+        VarRef::Node(0, VarAxis::Top),
+        RuleOp::Eq,
+        0.0,
+        STRENGTH_ORIGIN_ANCHOR,
+    ));
+
+    for idx in 1..n_nodes {
+        rules.push(LinearRule::single(
+            VarRef::Node(idx, VarAxis::Left),
+            RuleOp::Eq,
+            0.0,
+            STRENGTH_FALLBACK_GRAVITY,
+        ));
+        rules.push(LinearRule::single(
+            VarRef::Node(idx, VarAxis::Top),
+            RuleOp::Eq,
+            0.0,
+            STRENGTH_FALLBACK_GRAVITY,
+        ));
+    }
+
+    (rules, aux_count)
+}
+
+/// Walks up `effective_parent` from `node` to find the immediate child of `target_parent`, if any.
+fn ancestor_under(
+    mut node: usize,
+    target_parent: Option<usize>,
+    effective_parent: &[Option<usize>],
+) -> Option<usize> {
+    let limit = effective_parent.len();
+    for _ in 0..=limit {
+        let p = effective_parent[node];
+        if p == target_parent {
+            return Some(node);
+        }
+        let parent_idx = p?;
+        node = parent_idx;
+    }
+    None
+}
+
+/// Partitions `members` by `uf` root while preserving declaration order of first appearance.
+fn partition_by_uf(members: &[usize], uf: &mut UnionFind) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = Vec::new();
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &m in members {
+        let root = uf.find(m);
+        if !groups.contains_key(&root) {
+            order.push(root);
+        }
+        groups.entry(root).or_default().push(m);
+    }
+    order
+        .into_iter()
+        .filter_map(|root| groups.remove(&root))
+        .collect()
+}
+
+/// Staggers disjoint horizontal groups left-to-right with `gap`, optionally aligning group tops.
+fn stagger_horizontal_groups(
+    groups: &[Vec<usize>],
+    gap: f64,
+    align_tops: bool,
+    rules: &mut Vec<LinearRule>,
+    aux_count: &mut usize,
+) {
+    let mut group_bounds: Vec<(VarRef, VarRef, Option<VarRef>)> = Vec::with_capacity(groups.len());
+
+    for members in groups {
+        if members.len() == 1 {
+            let u = members[0];
+            group_bounds.push((
+                VarRef::Node(u, VarAxis::Left),
+                VarRef::Node(u, VarAxis::Right),
+                align_tops.then_some(VarRef::Node(u, VarAxis::Top)),
+            ));
+        } else {
+            let l_var = VarRef::Aux(*aux_count);
+            *aux_count += 1;
+            let r_var = VarRef::Aux(*aux_count);
+            *aux_count += 1;
+            for &u in members {
+                rules.push(LinearRule::diff(
+                    l_var,
+                    VarRef::Node(u, VarAxis::Left),
+                    RuleOp::Le,
+                    0.0,
+                    STRENGTH_BBOX_BOUND,
+                ));
+                rules.push(LinearRule::diff(
+                    r_var,
+                    VarRef::Node(u, VarAxis::Right),
+                    RuleOp::Ge,
+                    0.0,
+                    STRENGTH_BBOX_BOUND,
+                ));
+            }
+            rules.push(LinearRule::diff(
+                r_var,
+                l_var,
+                RuleOp::Eq,
+                0.0,
+                STRENGTH_BBOX_TIGHT,
+            ));
+
+            let t_var_opt = if align_tops {
+                let t_var = VarRef::Aux(*aux_count);
+                *aux_count += 1;
+                let b_var = VarRef::Aux(*aux_count);
+                *aux_count += 1;
+                for &u in members {
+                    rules.push(LinearRule::diff(
+                        t_var,
+                        VarRef::Node(u, VarAxis::Top),
+                        RuleOp::Le,
+                        0.0,
+                        STRENGTH_BBOX_BOUND,
+                    ));
+                    rules.push(LinearRule::diff(
+                        b_var,
+                        VarRef::Node(u, VarAxis::Bottom),
+                        RuleOp::Ge,
+                        0.0,
+                        STRENGTH_BBOX_BOUND,
+                    ));
+                }
+                rules.push(LinearRule::diff(
+                    b_var,
+                    t_var,
+                    RuleOp::Eq,
+                    0.0,
+                    STRENGTH_BBOX_TIGHT,
+                ));
+                Some(t_var)
+            } else {
+                None
+            };
+
+            group_bounds.push((l_var, r_var, t_var_opt));
+        }
+    }
+
+    for pair in group_bounds.windows(2) {
+        let (_prev_l, prev_r, prev_t) = pair[0];
+        let (curr_l, _curr_r, curr_t) = pair[1];
+        rules.push(LinearRule::diff(
+            curr_l,
+            prev_r,
+            RuleOp::Ge,
+            gap,
+            STRENGTH_STAGGER_MIN,
+        ));
+        rules.push(LinearRule::diff(
+            curr_l,
+            prev_r,
+            RuleOp::Eq,
+            gap,
+            STRENGTH_STAGGER_EXACT,
+        ));
+        if let (Some(ct), Some(pt)) = (curr_t, prev_t) {
+            rules.push(LinearRule::diff(
+                ct,
+                pt,
+                RuleOp::Eq,
+                0.0,
+                STRENGTH_PERP_ALIGN,
+            ));
+        }
+    }
+}
+
+/// Staggers disjoint vertical groups top-to-bottom with `gap`.
+fn stagger_vertical_groups(
+    groups: &[Vec<usize>],
+    gap: f64,
+    rules: &mut Vec<LinearRule>,
+    aux_count: &mut usize,
+) {
+    let mut group_bounds: Vec<(VarRef, VarRef)> = Vec::with_capacity(groups.len());
+
+    for members in groups {
+        if members.len() == 1 {
+            let u = members[0];
+            group_bounds.push((
+                VarRef::Node(u, VarAxis::Top),
+                VarRef::Node(u, VarAxis::Bottom),
+            ));
+        } else {
+            let t_var = VarRef::Aux(*aux_count);
+            *aux_count += 1;
+            let b_var = VarRef::Aux(*aux_count);
+            *aux_count += 1;
+            for &u in members {
+                rules.push(LinearRule::diff(
+                    t_var,
+                    VarRef::Node(u, VarAxis::Top),
+                    RuleOp::Le,
+                    0.0,
+                    STRENGTH_BBOX_BOUND,
+                ));
+                rules.push(LinearRule::diff(
+                    b_var,
+                    VarRef::Node(u, VarAxis::Bottom),
+                    RuleOp::Ge,
+                    0.0,
+                    STRENGTH_BBOX_BOUND,
+                ));
+            }
+            rules.push(LinearRule::diff(
+                b_var,
+                t_var,
+                RuleOp::Eq,
+                0.0,
+                STRENGTH_BBOX_TIGHT,
+            ));
+            group_bounds.push((t_var, b_var));
+        }
+    }
+
+    for pair in group_bounds.windows(2) {
+        let (_prev_t, prev_b) = pair[0];
+        let (curr_t, _curr_b) = pair[1];
+        rules.push(LinearRule::diff(
+            curr_t,
+            prev_b,
+            RuleOp::Ge,
+            gap,
+            STRENGTH_STAGGER_MIN,
+        ));
+        rules.push(LinearRule::diff(
+            curr_t,
+            prev_b,
+            RuleOp::Eq,
+            gap,
+            STRENGTH_STAGGER_EXACT,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sculta_scene2d::SourceSpan;
+
+    use super::{
+        ConstraintKind, FlushSide, OverflowAxis, SolverConstraint, SolverError, SolverInput,
+        SolverNodeSpec, solve_layout,
+    };
+
+    const EPS: f64 = 1e-6;
+
+    fn prov(line: u32) -> sculta_scene2d::SourceProvenance {
+        sculta_scene2d::SourceProvenance {
+            span: SourceSpan {
+                line,
+                col: 1,
+                byte_start: (line as usize).saturating_sub(1) * 20,
+                byte_end: (line as usize) * 20,
+            },
+            instance_path: None,
+            statement: None,
+        }
+    }
+
+    fn node(id: &str, min_w: f64, min_h: f64, line: u32) -> SolverNodeSpec {
+        SolverNodeSpec {
+            id: id.to_owned(),
+            is_container: false,
+            min_w,
+            min_h,
+            header_reserve: 0.0,
+            fixed_w: None,
+            fixed_h: None,
+            pad: 0.0,
+            parent_id: None,
+            provenance: prov(line),
+        }
+    }
+
+    fn container(
+        id: &str,
+        min_w: f64,
+        min_h: f64,
+        header_reserve: f64,
+        pad: f64,
+        line: u32,
+    ) -> SolverNodeSpec {
+        SolverNodeSpec {
+            id: id.to_owned(),
+            is_container: true,
+            min_w,
+            min_h,
+            header_reserve,
+            fixed_w: None,
+            fixed_h: None,
+            pad,
+            parent_id: None,
+            provenance: prov(line),
+        }
+    }
+
+    fn constraint(node_id: &str, kind: ConstraintKind, desc: &str, line: u32) -> SolverConstraint {
+        SolverConstraint {
+            node_id: node_id.to_owned(),
+            kind,
+            description: desc.to_owned(),
+            provenance: prov(line),
+        }
+    }
+
+    fn approx_eq(a: f64, b: f64) -> bool {
+        (a - b).abs() <= EPS
+    }
+
+    fn rects_overlap(a: sculta_core::lint::Rect2D, b: sculta_core::lint::Rect2D) -> bool {
+        a.x0 < b.x1 - EPS && a.x1 > b.x0 + EPS && a.y0 < b.y1 - EPS && a.y1 > b.y0 + EPS
+    }
+
+    #[test]
+    fn empty_input_returns_default_or_explicit_canvas() {
+        let default_res = solve_layout(&SolverInput {
+            nodes: vec![],
+            constraints: vec![],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 24.0,
+            default_gap: 32.0,
+        })
+        .expect("empty layout should succeed");
+        assert!(default_res.rects.is_empty());
+        assert!(default_res.overflows.is_empty());
+        assert!(approx_eq(default_res.width, 320.0));
+        assert!(approx_eq(default_res.height, 180.0));
+
+        let explicit_res = solve_layout(&SolverInput {
+            nodes: vec![],
+            constraints: vec![],
+            canvas_w: Some(640.0),
+            canvas_h: Some(480.0),
+            canvas_pad: 16.0,
+            default_gap: 20.0,
+        })
+        .expect("empty layout with explicit canvas should succeed");
+        assert!(approx_eq(explicit_res.width, 640.0));
+        assert!(approx_eq(explicit_res.height, 480.0));
+    }
+
+    #[test]
+    fn horizontal_chain_and_vertical_stack() {
+        // Horizontal chain: a -> b -> c with east_of + align_y
+        let h_layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("a", 100.0, 40.0, 1),
+                node("b", 120.0, 60.0, 2),
+                node("c", 80.0, 40.0, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 30.0,
+                        flush: false,
+                    },
+                    "b east_of a",
+                    2,
+                ),
+                constraint(
+                    "b",
+                    ConstraintKind::AlignY {
+                        target: String::from("a"),
+                    },
+                    "b align_y a",
+                    2,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::EastOf {
+                        target: String::from("b"),
+                        gap: 40.0,
+                        flush: false,
+                    },
+                    "c east_of b",
+                    3,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::AlignY {
+                        target: String::from("b"),
+                    },
+                    "c align_y b",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 20.0,
+            default_gap: 24.0,
+        })
+        .expect("horizontal chain should solve");
+
+        let ra = h_layout.rects["a"];
+        let rb = h_layout.rects["b"];
+        let rc = h_layout.rects["c"];
+        assert!(approx_eq(ra.x0, 20.0));
+        assert!(approx_eq(ra.x1 - ra.x0, 100.0));
+        assert!(approx_eq(rb.x0 - ra.x1, 30.0));
+        assert!(approx_eq(rc.x0 - rb.x1, 40.0));
+        assert!(approx_eq((ra.y0 + ra.y1) * 0.5, (rb.y0 + rb.y1) * 0.5));
+        assert!(approx_eq((rb.y0 + rb.y1) * 0.5, (rc.y0 + rc.y1) * 0.5));
+        assert!(approx_eq(
+            h_layout.width,
+            100.0 + 30.0 + 120.0 + 40.0 + 80.0 + 40.0
+        ));
+        assert!(approx_eq(h_layout.height, 60.0 + 40.0));
+
+        // Vertical stack: a -> b -> c with south_of + align_x
+        let v_layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("a", 100.0, 40.0, 1),
+                node("b", 160.0, 50.0, 2),
+                node("c", 80.0, 30.0, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "b",
+                    ConstraintKind::SouthOf {
+                        target: String::from("a"),
+                        gap: 25.0,
+                        flush: false,
+                    },
+                    "b south_of a",
+                    2,
+                ),
+                constraint(
+                    "b",
+                    ConstraintKind::AlignX {
+                        target: String::from("a"),
+                    },
+                    "b align_x a",
+                    2,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::SouthOf {
+                        target: String::from("b"),
+                        gap: 35.0,
+                        flush: false,
+                    },
+                    "c south_of b",
+                    3,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::AlignX {
+                        target: String::from("b"),
+                    },
+                    "c align_x b",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 15.0,
+            default_gap: 20.0,
+        })
+        .expect("vertical stack should solve");
+
+        let va = v_layout.rects["a"];
+        let vb = v_layout.rects["b"];
+        let vc = v_layout.rects["c"];
+        assert!(approx_eq(vb.y0 - va.y1, 25.0));
+        assert!(approx_eq(vc.y0 - vb.y1, 35.0));
+        assert!(approx_eq((va.x0 + va.x1) * 0.5, (vb.x0 + vb.x1) * 0.5));
+        assert!(approx_eq((vb.x0 + vb.x1) * 0.5, (vc.x0 + vc.x1) * 0.5));
+        assert!(approx_eq(v_layout.width, 160.0 + 30.0));
+        assert!(approx_eq(
+            v_layout.height,
+            40.0 + 25.0 + 50.0 + 35.0 + 30.0 + 30.0
+        ));
+    }
+
+    #[test]
+    fn all_six_alignments_are_exact_and_non_overlapping() {
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("ref_h", 140.0, 50.0, 1),
+                node("cx", 80.0, 30.0, 2),
+                node("al", 60.0, 30.0, 3),
+                node("ar", 90.0, 30.0, 4),
+                node("ref_v", 70.0, 120.0, 5),
+                node("cy", 70.0, 40.0, 6),
+                node("at", 70.0, 30.0, 7),
+                node("ab", 70.0, 35.0, 8),
+            ],
+            constraints: vec![
+                constraint(
+                    "cx",
+                    ConstraintKind::AlignX {
+                        target: String::from("ref_h"),
+                    },
+                    "cx align_x ref_h",
+                    2,
+                ),
+                constraint(
+                    "al",
+                    ConstraintKind::AlignLeft {
+                        target: String::from("ref_h"),
+                    },
+                    "al align_left ref_h",
+                    3,
+                ),
+                constraint(
+                    "ar",
+                    ConstraintKind::AlignRight {
+                        target: String::from("ref_h"),
+                    },
+                    "ar align_right ref_h",
+                    4,
+                ),
+                constraint(
+                    "cy",
+                    ConstraintKind::AlignY {
+                        target: String::from("ref_v"),
+                    },
+                    "cy align_y ref_v",
+                    6,
+                ),
+                constraint(
+                    "at",
+                    ConstraintKind::AlignTop {
+                        target: String::from("ref_v"),
+                    },
+                    "at align_top ref_v",
+                    7,
+                ),
+                constraint(
+                    "ab",
+                    ConstraintKind::AlignBottom {
+                        target: String::from("ref_v"),
+                    },
+                    "ab align_bottom ref_v",
+                    8,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 10.0,
+            default_gap: 20.0,
+        })
+        .expect("all six alignments should solve");
+
+        let ref_h = layout.rects["ref_h"];
+        let cx = layout.rects["cx"];
+        let al = layout.rects["al"];
+        let ar = layout.rects["ar"];
+        assert!(approx_eq(cx.x0 + cx.x1, ref_h.x0 + ref_h.x1));
+        assert!(approx_eq(al.x0, ref_h.x0));
+        assert!(approx_eq(ar.x1, ref_h.x1));
+
+        let ref_v = layout.rects["ref_v"];
+        let cy = layout.rects["cy"];
+        let at = layout.rects["at"];
+        let ab = layout.rects["ab"];
+        assert!(approx_eq(cy.y0 + cy.y1, ref_v.y0 + ref_v.y1));
+        assert!(approx_eq(at.y0, ref_v.y0));
+        assert!(approx_eq(ab.y1, ref_v.y1));
+
+        let all_rects: Vec<_> = layout.rects.values().copied().collect();
+        for i in 0..all_rects.len() {
+            for j in (i + 1)..all_rects.len() {
+                assert!(
+                    !rects_overlap(all_rects[i], all_rects[j]),
+                    "aligned peers must not overlap: {:?} vs {:?}",
+                    all_rects[i],
+                    all_rects[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flush_on_all_four_sides_and_directional_flush_flag() {
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("center", 100.0, 60.0, 1),
+                node("e", 50.0, 40.0, 2),
+                node("w", 50.0, 40.0, 3),
+                node("n", 60.0, 30.0, 4),
+                node("s", 60.0, 30.0, 5),
+                node("e2", 40.0, 40.0, 6),
+                node("w2", 40.0, 40.0, 7),
+                node("n2", 50.0, 25.0, 8),
+                node("s2", 50.0, 25.0, 9),
+            ],
+            constraints: vec![
+                constraint(
+                    "e",
+                    ConstraintKind::Flush {
+                        target: String::from("center"),
+                        side: FlushSide::East,
+                    },
+                    "e flush east",
+                    2,
+                ),
+                constraint(
+                    "w",
+                    ConstraintKind::Flush {
+                        target: String::from("center"),
+                        side: FlushSide::West,
+                    },
+                    "w flush west",
+                    3,
+                ),
+                constraint(
+                    "n",
+                    ConstraintKind::Flush {
+                        target: String::from("center"),
+                        side: FlushSide::North,
+                    },
+                    "n flush north",
+                    4,
+                ),
+                constraint(
+                    "s",
+                    ConstraintKind::Flush {
+                        target: String::from("center"),
+                        side: FlushSide::South,
+                    },
+                    "s flush south",
+                    5,
+                ),
+                constraint(
+                    "e2",
+                    ConstraintKind::EastOf {
+                        target: String::from("e"),
+                        gap: 99.0,
+                        flush: true,
+                    },
+                    "e2 east_of flush",
+                    6,
+                ),
+                constraint(
+                    "w2",
+                    ConstraintKind::WestOf {
+                        target: String::from("w"),
+                        gap: 99.0,
+                        flush: true,
+                    },
+                    "w2 west_of flush",
+                    7,
+                ),
+                constraint(
+                    "n2",
+                    ConstraintKind::NorthOf {
+                        target: String::from("n"),
+                        gap: 99.0,
+                        flush: true,
+                    },
+                    "n2 north_of flush",
+                    8,
+                ),
+                constraint(
+                    "s2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("s"),
+                        gap: 99.0,
+                        flush: true,
+                    },
+                    "s2 south_of flush",
+                    9,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 10.0,
+            default_gap: 20.0,
+        })
+        .expect("four-side flush layout should solve");
+
+        let c = layout.rects["center"];
+        let e = layout.rects["e"];
+        let w = layout.rects["w"];
+        let n = layout.rects["n"];
+        let s = layout.rects["s"];
+        assert!(approx_eq(e.x0, c.x1));
+        assert!(approx_eq(w.x1, c.x0));
+        assert!(approx_eq(n.y1, c.y0));
+        assert!(approx_eq(s.y0, c.y1));
+
+        assert!(approx_eq(layout.rects["e2"].x0, e.x1));
+        assert!(approx_eq(layout.rects["w2"].x1, w.x0));
+        assert!(approx_eq(layout.rects["n2"].y1, n.y0));
+        assert!(approx_eq(layout.rects["s2"].y0, s.y1));
+    }
+
+    #[test]
+    fn container_shrink_wrap_with_header_reserve_and_nesting() {
+        let mut inner = container("inner", 60.0, 40.0, 24.0, 12.0, 2);
+        inner.parent_id = Some(String::from("outer"));
+
+        let mut a = node("a", 100.0, 50.0, 3);
+        a.parent_id = Some(String::from("inner"));
+
+        let mut b = node("b", 80.0, 40.0, 4);
+        b.parent_id = Some(String::from("inner"));
+
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![container("outer", 80.0, 60.0, 30.0, 16.0, 1), inner, a, b],
+            constraints: vec![constraint(
+                "b",
+                ConstraintKind::EastOf {
+                    target: String::from("a"),
+                    gap: 20.0,
+                    flush: false,
+                },
+                "b east_of a",
+                4,
+            )],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 10.0,
+            default_gap: 20.0,
+        })
+        .expect("nested containers should shrink-wrap cleanly");
+
+        let ro = layout.rects["outer"];
+        let ri = layout.rects["inner"];
+        let ra = layout.rects["a"];
+        let rb = layout.rects["b"];
+
+        // Children inside inner with exact gap & padding.
+        assert!(approx_eq(rb.x0 - ra.x1, 20.0));
+        assert!(approx_eq(ra.x0 - ri.x0, 12.0));
+        assert!(approx_eq(ri.x1 - rb.x1, 12.0));
+        assert!(approx_eq(ra.y0 - ri.y0, 24.0 + 12.0));
+        assert!(approx_eq(ri.y1 - ra.y1, 12.0));
+
+        // Inner exact shrink-wrapped size: w = 100 + 20 + 80 + 2*12 = 224, h = 50 + 24 + 2*12 = 98.
+        assert!(approx_eq(ri.x1 - ri.x0, 224.0));
+        assert!(approx_eq(ri.y1 - ri.y0, 98.0));
+
+        // Outer exact shrink-wrapped size around inner: w = 224 + 2*16 = 256, h = 98 + 30 + 2*16 = 160.
+        assert!(approx_eq(ri.x0 - ro.x0, 16.0));
+        assert!(approx_eq(ro.x1 - ri.x1, 16.0));
+        assert!(approx_eq(ri.y0 - ro.y0, 30.0 + 16.0));
+        assert!(approx_eq(ro.y1 - ri.y1, 16.0));
+        assert!(approx_eq(ro.x1 - ro.x0, 256.0));
+        assert!(approx_eq(ro.y1 - ro.y0, 160.0));
+    }
+
+    #[test]
+    fn unconstrained_siblings_stagger_with_zero_overlap() {
+        let mut c1 = node("c1", 90.0, 40.0, 2);
+        c1.parent_id = Some(String::from("zone"));
+        let mut c2 = node("c2", 110.0, 45.0, 3);
+        c2.parent_id = Some(String::from("zone"));
+        let mut c3 = node("c3", 80.0, 35.0, 4);
+        c3.parent_id = Some(String::from("zone"));
+
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![
+                container("zone", 80.0, 60.0, 24.0, 12.0, 1),
+                c1,
+                c2,
+                c3,
+                node("free1", 100.0, 40.0, 5),
+                node("free2", 100.0, 40.0, 6),
+            ],
+            constraints: vec![],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect("unconstrained siblings should stagger cleanly");
+
+        let rz = layout.rects["zone"];
+        let rc1 = layout.rects["c1"];
+        let rc2 = layout.rects["c2"];
+        let rc3 = layout.rects["c3"];
+        let rf1 = layout.rects["free1"];
+        let rf2 = layout.rects["free2"];
+
+        assert!(approx_eq(rc2.x0 - rc1.x1, 24.0));
+        assert!(approx_eq(rc3.x0 - rc2.x1, 24.0));
+        assert!(approx_eq(rc1.y0, rc2.y0));
+        assert!(approx_eq(rc2.y0, rc3.y0));
+        assert!(rc1.x0 >= rz.x0 + 12.0 - EPS);
+        assert!(rc3.x1 <= rz.x1 - 12.0 + EPS);
+        assert!(approx_eq(rf1.x0 - rz.x1, 24.0));
+        assert!(approx_eq(rf2.x0 - rf1.x1, 24.0));
+
+        for pair in [
+            (rc1, rc2),
+            (rc2, rc3),
+            (rc1, rc3),
+            (rz, rf1),
+            (rz, rf2),
+            (rf1, rf2),
+        ] {
+            assert!(!rects_overlap(pair.0, pair.1));
+        }
+    }
+
+    #[test]
+    fn mus_bidirectional_east_of_cycle_ignores_distractors() {
+        let err = solve_layout(&SolverInput {
+            nodes: vec![
+                node("d1", 100.0, 40.0, 1),
+                node("d2", 100.0, 40.0, 2),
+                node("a", 100.0, 40.0, 10),
+                node("b", 100.0, 40.0, 11),
+                node("d3", 100.0, 40.0, 20),
+                node("d4", 100.0, 40.0, 21),
+                node("d5", 100.0, 40.0, 22),
+            ],
+            constraints: vec![
+                constraint(
+                    "d2",
+                    ConstraintKind::EastOf {
+                        target: String::from("d1"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d2 east_of d1",
+                    3,
+                ),
+                constraint(
+                    "a",
+                    ConstraintKind::EastOf {
+                        target: String::from("b"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "a east_of b",
+                    12,
+                ),
+                constraint(
+                    "d4",
+                    ConstraintKind::SouthOf {
+                        target: String::from("d3"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d4 south_of d3",
+                    23,
+                ),
+                constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "b east_of a",
+                    13,
+                ),
+                constraint(
+                    "d5",
+                    ConstraintKind::AlignY {
+                        target: String::from("d4"),
+                    },
+                    "d5 align_y d4",
+                    24,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect_err("bidirectional cycle must be overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(
+                    conflicts.len(),
+                    2,
+                    "expected exact 2-line MUS, got {conflicts:?}"
+                );
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![12, 13]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mus_fixed_widths_plus_align_left_and_right_ignores_distractors() {
+        let mut a = node("a", 80.0, 40.0, 5);
+        a.fixed_w = Some(100.0);
+        let mut b = node("b", 80.0, 40.0, 6);
+        b.fixed_w = Some(200.0);
+        let mut d1 = node("d1", 80.0, 40.0, 1);
+        d1.fixed_w = Some(150.0);
+
+        let err = solve_layout(&SolverInput {
+            nodes: vec![
+                d1,
+                node("d2", 80.0, 40.0, 2),
+                a,
+                b,
+                node("d3", 90.0, 40.0, 30),
+            ],
+            constraints: vec![
+                constraint(
+                    "d2",
+                    ConstraintKind::EastOf {
+                        target: String::from("d1"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d2 east_of d1",
+                    3,
+                ),
+                constraint(
+                    "a",
+                    ConstraintKind::AlignLeft {
+                        target: String::from("b"),
+                    },
+                    "a align_left b",
+                    10,
+                ),
+                constraint(
+                    "a",
+                    ConstraintKind::AlignRight {
+                        target: String::from("b"),
+                    },
+                    "a align_right b",
+                    11,
+                ),
+                constraint(
+                    "d3",
+                    ConstraintKind::SouthOf {
+                        target: String::from("d1"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d3 south_of d1",
+                    31,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect_err("conflicting fixed widths with align_left/right must be overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(
+                    conflicts.len(),
+                    4,
+                    "expected exact 4-item MUS, got {conflicts:?}"
+                );
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![5, 6, 10, 11]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mus_container_fixed_width_smaller_than_child_fixed_width_ignores_distractors() {
+        let mut z = container("z", 60.0, 60.0, 20.0, 10.0, 4);
+        z.fixed_w = Some(80.0);
+
+        let mut a = node("a", 60.0, 40.0, 7);
+        a.fixed_w = Some(120.0);
+
+        let err = solve_layout(&SolverInput {
+            nodes: vec![
+                node("d1", 80.0, 40.0, 1),
+                z,
+                a,
+                node("d2", 90.0, 40.0, 20),
+                node("d3", 90.0, 40.0, 21),
+            ],
+            constraints: vec![
+                constraint(
+                    "d2",
+                    ConstraintKind::EastOf {
+                        target: String::from("d1"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d2 east_of d1",
+                    2,
+                ),
+                constraint(
+                    "a",
+                    ConstraintKind::Inside {
+                        target: String::from("z"),
+                        pad: 10.0,
+                    },
+                    "a inside z",
+                    9,
+                ),
+                constraint(
+                    "d3",
+                    ConstraintKind::SouthOf {
+                        target: String::from("d2"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d3 south_of d2",
+                    22,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect_err("container fixed width smaller than child fixed width must be overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(
+                    conflicts.len(),
+                    3,
+                    "expected exact 3-item MUS, got {conflicts:?}"
+                );
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![4, 7, 9]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mus_east_of_and_align_left_ignores_distractors() {
+        let err = solve_layout(&SolverInput {
+            nodes: vec![
+                node("d1", 100.0, 40.0, 1),
+                node("a", 100.0, 40.0, 8),
+                node("b", 100.0, 40.0, 9),
+                node("d2", 100.0, 40.0, 30),
+            ],
+            constraints: vec![
+                constraint(
+                    "d2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("d1"),
+                        gap: 30.0,
+                        flush: false,
+                    },
+                    "d2 south_of d1",
+                    2,
+                ),
+                constraint(
+                    "a",
+                    ConstraintKind::EastOf {
+                        target: String::from("b"),
+                        gap: 40.0,
+                        flush: false,
+                    },
+                    "a east_of b",
+                    14,
+                ),
+                constraint(
+                    "a",
+                    ConstraintKind::AlignLeft {
+                        target: String::from("b"),
+                    },
+                    "a align_left b",
+                    15,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect_err("east_of + align_left must be overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(
+                    conflicts.len(),
+                    2,
+                    "expected exact 2-item MUS, got {conflicts:?}"
+                );
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![14, 15]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overflow_hints_emitted_when_fixed_dims_smaller_than_min_bounds() {
+        let mut a = node("a", 120.0, 60.0, 3);
+        a.fixed_w = Some(80.0);
+        a.fixed_h = Some(30.0);
+
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![a],
+            constraints: vec![],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 10.0,
+            default_gap: 20.0,
+        })
+        .expect("under-sized fixed node should solve cleanly with overflow hints");
+
+        let ra = layout.rects["a"];
+        assert!(approx_eq(ra.x1 - ra.x0, 80.0));
+        assert!(approx_eq(ra.y1 - ra.y0, 30.0));
+        assert_eq!(layout.overflows.len(), 2);
+
+        assert_eq!(layout.overflows[0].node_id, "a");
+        assert_eq!(layout.overflows[0].axis, OverflowAxis::Width);
+        assert!(approx_eq(layout.overflows[0].fixed, 80.0));
+        assert!(approx_eq(layout.overflows[0].required_min, 120.0));
+        assert_eq!(layout.overflows[0].provenance.span.line, 3);
+
+        assert_eq!(layout.overflows[1].node_id, "a");
+        assert_eq!(layout.overflows[1].axis, OverflowAxis::Height);
+        assert!(approx_eq(layout.overflows[1].fixed, 30.0));
+        assert!(approx_eq(layout.overflows[1].required_min, 60.0));
+        assert_eq!(layout.overflows[1].provenance.span.line, 3);
+    }
+
+    #[test]
+    fn duplicate_identical_constraints_do_not_trigger_unsat() {
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![node("a", 100.0, 40.0, 1), node("b", 100.0, 40.0, 2)],
+            constraints: vec![
+                constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 30.0,
+                        flush: false,
+                    },
+                    "b east_of a (1)",
+                    3,
+                ),
+                constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 30.0,
+                        flush: false,
+                    },
+                    "b east_of a (2)",
+                    4,
+                ),
+                constraint(
+                    "b",
+                    ConstraintKind::AlignY {
+                        target: String::from("a"),
+                    },
+                    "b align_y a (1)",
+                    5,
+                ),
+                constraint(
+                    "b",
+                    ConstraintKind::AlignY {
+                        target: String::from("a"),
+                    },
+                    "b align_y a (2)",
+                    6,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 12.0,
+            default_gap: 20.0,
+        })
+        .expect("duplicate identical constraints must remain SAT");
+
+        let ra = layout.rects["a"];
+        let rb = layout.rects["b"];
+        assert!(approx_eq(rb.x0 - ra.x1, 30.0));
+        assert!(approx_eq(ra.y0 + ra.y1, rb.y0 + rb.y1));
+    }
+
+    #[test]
+    fn repeated_solves_are_bit_identical_and_invalid_inputs_rejected() {
+        let mut c1 = node("c1", 90.0, 40.0, 2);
+        c1.parent_id = Some(String::from("z"));
+        let mut c2 = node("c2", 110.0, 50.0, 3);
+        c2.parent_id = Some(String::from("z"));
+
+        let problem = SolverInput {
+            nodes: vec![
+                container("z", 80.0, 60.0, 24.0, 12.0, 1),
+                c1,
+                c2,
+                node("p", 100.0, 40.0, 4),
+                node("q", 120.0, 45.0, 5),
+            ],
+            constraints: vec![
+                constraint(
+                    "c2",
+                    ConstraintKind::EastOf {
+                        target: String::from("c1"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "c2 east_of c1",
+                    3,
+                ),
+                constraint(
+                    "q",
+                    ConstraintKind::SouthOf {
+                        target: String::from("p"),
+                        gap: 28.0,
+                        flush: false,
+                    },
+                    "q south_of p",
+                    5,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        };
+
+        let baseline = solve_layout(&problem).expect("baseline solve must succeed");
+        for _ in 0..16 {
+            let run = solve_layout(&problem).expect("repeated solve must succeed");
+            assert_eq!(run.width.to_bits(), baseline.width.to_bits());
+            assert_eq!(run.height.to_bits(), baseline.height.to_bits());
+            assert_eq!(run.rects.len(), baseline.rects.len());
+            for (id, rect) in &baseline.rects {
+                let r = run.rects[id];
+                assert_eq!(r.x0.to_bits(), rect.x0.to_bits());
+                assert_eq!(r.y0.to_bits(), rect.y0.to_bits());
+                assert_eq!(r.x1.to_bits(), rect.x1.to_bits());
+                assert_eq!(r.y1.to_bits(), rect.y1.to_bits());
+            }
+        }
+
+        // Invalid: NaN min_w
+        let mut nan_node = node("a", f64::NAN, 40.0, 1);
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![nan_node.clone()],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Invalid: negative gap
+        nan_node.min_w = 80.0;
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![nan_node.clone(), node("b", 80.0, 40.0, 2)],
+                constraints: vec![constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: -5.0,
+                        flush: false,
+                    },
+                    "negative gap",
+                    2,
+                )],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Invalid: unknown target ref
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![nan_node.clone()],
+                constraints: vec![constraint(
+                    "a",
+                    ConstraintKind::AlignX {
+                        target: String::from("missing"),
+                    },
+                    "unknown target",
+                    2,
+                )],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Invalid: self-target
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![nan_node],
+                constraints: vec![constraint(
+                    "a",
+                    ConstraintKind::AlignX {
+                        target: String::from("a"),
+                    },
+                    "self target",
+                    2,
+                )],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Invalid: duplicate node id
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![node("a", 80.0, 40.0, 1), node("a", 90.0, 40.0, 2)],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Invalid: empty node id, unknown parent_id, self parent_id, bad canvas/fixed/pad/node_id
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![node("", 80.0, 40.0, 1)],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        let mut bad_parent = node("a", 80.0, 40.0, 1);
+        bad_parent.parent_id = Some(String::from("nope"));
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![bad_parent],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        let mut self_parent = node("a", 80.0, 40.0, 1);
+        self_parent.parent_id = Some(String::from("a"));
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![self_parent],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![],
+                constraints: vec![],
+                canvas_w: Some(0.0),
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![node("a", 80.0, 40.0, 1)],
+                constraints: vec![constraint(
+                    "ghost",
+                    ConstraintKind::AlignX {
+                        target: String::from("a"),
+                    },
+                    "unknown node_id",
+                    2,
+                )],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 10.0,
+                default_gap: 20.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn shared_target_peers_and_disconnected_chains_stagger_cleanly() {
+        let layout = solve_layout(&SolverInput {
+            nodes: vec![
+                node("root_h", 100.0, 50.0, 1),
+                node("e1", 90.0, 40.0, 2),
+                node("e2", 90.0, 40.0, 3),
+                node("root_v", 100.0, 50.0, 4),
+                node("s1", 80.0, 35.0, 5),
+                node("s2", 80.0, 35.0, 6),
+                node("c", 100.0, 40.0, 7),
+                node("d", 70.0, 40.0, 8),
+            ],
+            constraints: vec![
+                constraint(
+                    "e1",
+                    ConstraintKind::EastOf {
+                        target: String::from("root_h"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "e1 east_of root_h",
+                    2,
+                ),
+                constraint(
+                    "e2",
+                    ConstraintKind::EastOf {
+                        target: String::from("root_h"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "e2 east_of root_h",
+                    3,
+                ),
+                constraint(
+                    "s1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("root_v"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "s1 south_of root_v",
+                    5,
+                ),
+                constraint(
+                    "s2",
+                    ConstraintKind::SouthOf {
+                        target: String::from("root_v"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "s2 south_of root_v",
+                    6,
+                ),
+                constraint(
+                    "d",
+                    ConstraintKind::WestOf {
+                        target: String::from("c"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "d west_of c",
+                    8,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 20.0,
+        })
+        .expect("peers and disconnected chains should solve without overlap");
+
+        let r_root_h = layout.rects["root_h"];
+        let r_e1 = layout.rects["e1"];
+        let r_e2 = layout.rects["e2"];
+        let r_root_v = layout.rects["root_v"];
+        let r_s1 = layout.rects["s1"];
+        let r_s2 = layout.rects["s2"];
+        let r_c = layout.rects["c"];
+        let r_d = layout.rects["d"];
+
+        assert!(approx_eq(r_e1.y0, r_root_h.y0));
+        assert!(approx_eq(r_e2.y0 - r_e1.y1, 20.0));
+        assert!(approx_eq(r_s1.x0, r_root_v.x0));
+        assert!(approx_eq(r_s2.x0 - r_s1.x1, 20.0));
+        assert!(approx_eq(r_c.x0 - r_d.x1, 20.0));
+
+        let all_rects: Vec<_> = layout.rects.values().copied().collect();
+        for i in 0..all_rects.len() {
+            for j in (i + 1)..all_rects.len() {
+                assert!(
+                    !rects_overlap(all_rects[i], all_rects[j]),
+                    "unexpected overlap: {:?} vs {:?}",
+                    all_rects[i],
+                    all_rects[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_inside_deduplicates_lexical_parent_in_mus_and_display() {
+        let mut z = container("z", 60.0, 60.0, 20.0, 10.0, 1);
+        z.fixed_w = Some(80.0);
+
+        let mut a = node("a", 60.0, 40.0, 2);
+        a.fixed_w = Some(120.0);
+        a.parent_id = Some(String::from("z"));
+
+        let err = solve_layout(&SolverInput {
+            nodes: vec![z, a],
+            constraints: vec![constraint(
+                "a",
+                ConstraintKind::Inside {
+                    target: String::from("z"),
+                    pad: 10.0,
+                },
+                "explicit a inside z",
+                3,
+            )],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 12.0,
+            default_gap: 20.0,
+        })
+        .expect_err("duplicate lexical + explicit containment should still produce 3-item MUS");
+
+        let rendered = err.to_string();
+        assert!(rendered.contains("overconstrained layout"));
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(conflicts.len(), 3);
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![1, 2, 3]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+}

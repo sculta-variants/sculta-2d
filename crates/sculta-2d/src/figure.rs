@@ -1,0 +1,949 @@
+//! `figure` pack compiler: glyph measurement, layout solving, port resolution,
+//! orthogonal routing, edge-label placement, and `Scene2D` assembly.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+
+use sculta_core::lint::Rect2D;
+use sculta_route::{
+    EdgeRouter, Obstacle, OrthogonalStubRouter, PortAnchor, PortSide, RouteConfig, RouteRequest,
+};
+use sculta_scene2d::{
+    FontError, FontRegistry, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance,
+    TextLayout, TextMeasurer, ThemeTokens, repel_points_rstar,
+};
+
+use crate::sema::{self, ConstraintOp, ResolvedDiagram, ResolvedNode};
+use crate::solver::{
+    self, ConflictStatement, ConstraintKind, OverflowHint, SolverConstraint, SolverError,
+    SolverInput, SolverNodeSpec, solve_layout,
+};
+
+/// Default separation gap (in user units) between constrained nodes when omitted.
+const DEFAULT_GAP: f64 = 48.0;
+
+/// Minimum width and height floors for solid nodes (`box`, `node`, `callout`).
+const MIN_SOLID_W: f64 = 48.0;
+const MIN_SOLID_H: f64 = 32.0;
+
+/// Minimum width and height floors for container nodes (`zone`, `group`).
+const MIN_CONTAINER_W: f64 = 80.0;
+const MIN_CONTAINER_H: f64 = 48.0;
+
+/// Horizontal total padding inside container headers (`12.0` left + `12.0` right).
+const CONTAINER_HEADER_PAD_X: f64 = 24.0;
+
+/// Minimum wrap width floor when a fixed width is set on a node.
+const MIN_WRAP_WIDTH: f64 = 20.0;
+
+/// Minimum margin kept around placed edge labels when avoiding obstacles and other labels.
+const LABEL_CLEARANCE_MARGIN: f64 = 2.0;
+
+/// Errors returned by [`compile_figure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FigureBuildError {
+    /// No usable fonts were available in the supplied [`FontRegistry`].
+    Font(FontError),
+    /// Hard layout constraints were unsatisfiable; carries the exact MUS.
+    Overconstrained(Vec<ConflictStatement>),
+    /// Malformed solver input or unexpected internal solver failure.
+    SolverInternal(String),
+}
+
+impl fmt::Display for FigureBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Font(err) => write!(f, "{err}"),
+            Self::Overconstrained(conflicts) => {
+                write!(
+                    f,
+                    "overconstrained layout ({} conflicting statement(s))",
+                    conflicts.len()
+                )
+            }
+            Self::SolverInternal(msg) => write!(f, "layout solver error: {msg}"),
+        }
+    }
+}
+
+impl Error for FigureBuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Font(err) => Some(err),
+            Self::Overconstrained(_) | Self::SolverInternal(_) => None,
+        }
+    }
+}
+
+/// Output of [`compile_figure`], bundling the assembled scene with solver/router telemetry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FigureBuild {
+    /// Assembled, positioned, routed, and canvas-fitted 2D semantic scene.
+    pub scene: Scene2D,
+    /// Fixed-size overflow hints reported by the linear layout solver.
+    pub overflows: Vec<OverflowHint>,
+    /// Per-edge `(edge_id, crossing_count, provenance)` reported by the router.
+    pub edge_crossings: Vec<(String, usize, SourceProvenance)>,
+}
+
+struct MeasuredNode {
+    rendered_label: String,
+    rendered_sublabel: Option<String>,
+    font_size: f64,
+    sub_size: f64,
+    label_lines_count: usize,
+    sub_lines_count: usize,
+    pad: f64,
+    min_w: f64,
+    min_h: f64,
+    header_reserve: f64,
+}
+
+struct MeasuredEdgeLabel {
+    text: String,
+    width: f64,
+    height: f64,
+}
+
+fn effective_sublabel_size(font_size: f64) -> f64 {
+    (font_size * 0.85).max(9.0)
+}
+
+fn map_flush_side(side: sema::FlushSide) -> solver::FlushSide {
+    match side {
+        sema::FlushSide::East => solver::FlushSide::East,
+        sema::FlushSide::West => solver::FlushSide::West,
+        sema::FlushSide::North => solver::FlushSide::North,
+        sema::FlushSide::South => solver::FlushSide::South,
+    }
+}
+
+fn format_constraint_op(node_id: &str, op: &ConstraintOp) -> String {
+    match op {
+        ConstraintOp::EastOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` east_of `{target}` (flush)")
+            } else {
+                format!(
+                    "`{node_id}` east_of `{target}` (gap={})",
+                    gap.unwrap_or(DEFAULT_GAP)
+                )
+            }
+        }
+        ConstraintOp::WestOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` west_of `{target}` (flush)")
+            } else {
+                format!(
+                    "`{node_id}` west_of `{target}` (gap={})",
+                    gap.unwrap_or(DEFAULT_GAP)
+                )
+            }
+        }
+        ConstraintOp::NorthOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` north_of `{target}` (flush)")
+            } else {
+                format!(
+                    "`{node_id}` north_of `{target}` (gap={})",
+                    gap.unwrap_or(DEFAULT_GAP)
+                )
+            }
+        }
+        ConstraintOp::SouthOf { target, gap, flush } => {
+            if *flush {
+                format!("`{node_id}` south_of `{target}` (flush)")
+            } else {
+                format!(
+                    "`{node_id}` south_of `{target}` (gap={})",
+                    gap.unwrap_or(DEFAULT_GAP)
+                )
+            }
+        }
+        ConstraintOp::AlignX { target } => format!("`{node_id}` align_x `{target}`"),
+        ConstraintOp::AlignY { target } => format!("`{node_id}` align_y `{target}`"),
+        ConstraintOp::AlignLeft { target } => format!("`{node_id}` align_left `{target}`"),
+        ConstraintOp::AlignRight { target } => format!("`{node_id}` align_right `{target}`"),
+        ConstraintOp::AlignTop { target } => format!("`{node_id}` align_top `{target}`"),
+        ConstraintOp::AlignBottom { target } => format!("`{node_id}` align_bottom `{target}`"),
+        ConstraintOp::Flush { target, side } => format!("`{node_id}` flush `{target}` ({side:?})"),
+        ConstraintOp::Inside { target, pad } => match pad {
+            Some(p) => format!("`{node_id}` inside `{target}` (pad={p})"),
+            None => format!("`{node_id}` inside `{target}`"),
+        },
+    }
+}
+
+fn measure_node(
+    node: &ResolvedNode,
+    tokens: ThemeTokens,
+    measurer: &mut TextMeasurer,
+) -> MeasuredNode {
+    let font_size = node.font_size.unwrap_or(if node.kind.is_container() {
+        tokens.zone_label_pt
+    } else {
+        tokens.label_pt
+    });
+    let sub_size = effective_sublabel_size(font_size);
+
+    let (pad_x, pad_y, container_pad, max_w) = if node.kind.is_container() {
+        let pad = node.pad.unwrap_or(tokens.zone_pad);
+        let wrap = node
+            .fixed_w
+            .map(|fw| (fw - CONTAINER_HEADER_PAD_X).max(MIN_WRAP_WIDTH) as f32);
+        (0.0, 0.0, pad, wrap)
+    } else {
+        let px = node.pad.unwrap_or(tokens.pad_x);
+        let py = node.pad.unwrap_or(tokens.pad_y);
+        let wrap = node
+            .fixed_w
+            .map(|fw| (fw - 2.0 * px).max(MIN_WRAP_WIDTH) as f32);
+        (px, py, px, wrap)
+    };
+
+    let label_layout: TextLayout = if node.label.is_empty() {
+        TextLayout::default()
+    } else {
+        measurer.layout_text(&node.label, font_size as f32, 600, false, max_w)
+    };
+    let rendered_label = label_layout.lines.join("\n");
+    let label_lines_count = label_layout.lines.len();
+
+    let sub_layout = node
+        .sublabel
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|sub| measurer.layout_text(sub, sub_size as f32, 400, true, max_w));
+
+    let (rendered_sublabel, sub_w, sub_h, sub_lines_count) = match sub_layout {
+        Some(layout) if !layout.lines.is_empty() => (
+            Some(layout.lines.join("\n")),
+            layout.width,
+            layout.height,
+            layout.lines.len(),
+        ),
+        _ => (None, 0.0, 0.0, 0),
+    };
+
+    let (min_w, min_h, header_reserve) = if node.kind.is_container() {
+        let reserve = if label_lines_count == 0 && sub_lines_count == 0 {
+            0.0
+        } else {
+            let mut bottom = 7.0 + (label_lines_count as f64) * (font_size * 1.3);
+            if sub_lines_count > 0 {
+                let gap = if label_lines_count > 0 { 2.0 } else { 0.0 };
+                bottom += gap + (sub_lines_count as f64) * (sub_size * 1.3);
+            }
+            (bottom + 6.0).max(tokens.zone_header_h)
+        };
+        let empty = label_lines_count == 0 && sub_lines_count == 0;
+        let mw = if node.fixed_w.is_some() {
+            if empty {
+                1.0
+            } else {
+                (label_layout.width.max(sub_w) + CONTAINER_HEADER_PAD_X).max(1.0)
+            }
+        } else {
+            (label_layout.width.max(sub_w) + CONTAINER_HEADER_PAD_X).max(MIN_CONTAINER_W)
+        };
+        let mh = if node.fixed_h.is_some() {
+            if empty { 1.0 } else { reserve.max(1.0) }
+        } else {
+            (reserve + container_pad).max(MIN_CONTAINER_H)
+        };
+        (mw, mh, reserve)
+    } else {
+        let sub_block = if sub_lines_count > 0 {
+            sub_h + 4.0
+        } else {
+            0.0
+        };
+        let empty = label_lines_count == 0 && sub_lines_count == 0;
+        let mw = if node.fixed_w.is_some() {
+            if empty {
+                1.0
+            } else {
+                (label_layout.width.max(sub_w) + 2.0 * pad_x).max(1.0)
+            }
+        } else {
+            (label_layout.width.max(sub_w) + 2.0 * pad_x).max(MIN_SOLID_W)
+        };
+        let mh = if node.fixed_h.is_some() {
+            if empty {
+                1.0
+            } else {
+                (label_layout.height + sub_block + 2.0 * pad_y).max(1.0)
+            }
+        } else {
+            (label_layout.height + sub_block + 2.0 * pad_y).max(MIN_SOLID_H)
+        };
+        (mw, mh, 0.0)
+    };
+
+    MeasuredNode {
+        rendered_label,
+        rendered_sublabel,
+        font_size,
+        sub_size,
+        label_lines_count,
+        sub_lines_count,
+        pad: container_pad,
+        min_w,
+        min_h,
+        header_reserve,
+    }
+}
+
+fn standard_ports(rect: Rect2D) -> BTreeMap<String, [f64; 2]> {
+    let cx = (rect.x0 + rect.x1) * 0.5;
+    let cy = (rect.y0 + rect.y1) * 0.5;
+    BTreeMap::from([
+        (String::from("north"), [cx, rect.y0]),
+        (String::from("south"), [cx, rect.y1]),
+        (String::from("east"), [rect.x1, cy]),
+        (String::from("west"), [rect.x0, cy]),
+        (String::from("center"), [cx, cy]),
+    ])
+}
+
+fn port_coord(rect: Rect2D, side: PortSide) -> [f64; 2] {
+    let cx = (rect.x0 + rect.x1) * 0.5;
+    let cy = (rect.y0 + rect.y1) * 0.5;
+    match side {
+        PortSide::North => [cx, rect.y0],
+        PortSide::South => [cx, rect.y1],
+        PortSide::East => [rect.x1, cy],
+        PortSide::West => [rect.x0, cy],
+        PortSide::Center => [cx, cy],
+    }
+}
+
+fn pick_allowed_port(allowed: &BTreeSet<String>, preferred: PortSide) -> PortSide {
+    if allowed.contains(preferred.as_str()) {
+        return preferred;
+    }
+    if let Some(first) = allowed.iter().next()
+        && let Some(side) = PortSide::parse_name(first)
+    {
+        return side;
+    }
+    preferred
+}
+
+fn container_header_obstacle(
+    rect: Rect2D,
+    font_size: f64,
+    sub_size: f64,
+    label_lines_count: usize,
+    sub_lines_count: usize,
+) -> Option<Rect2D> {
+    if label_lines_count == 0 && sub_lines_count == 0 {
+        return None;
+    }
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    if label_lines_count > 0 {
+        let label_y0 = rect.y0 + font_size + 7.0;
+        let label_lh = font_size * 1.3;
+        min_y = min_y.min(label_y0 - font_size);
+        max_y = max_y.max(label_y0 + ((label_lines_count - 1) as f64) * label_lh + font_size * 0.3);
+    }
+    if sub_lines_count > 0 {
+        let sub_lh = sub_size * 1.3;
+        let sub_y0 = if label_lines_count > 0 {
+            let label_y0 = rect.y0 + font_size + 7.0;
+            label_y0 + ((label_lines_count - 1) as f64) * (font_size * 1.3) + sub_lh + 2.0
+        } else {
+            rect.y0 + sub_size + 7.0
+        };
+        min_y = min_y.min(sub_y0 - sub_size);
+        max_y = max_y.max(sub_y0 + ((sub_lines_count - 1) as f64) * sub_lh + sub_size * 0.3);
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let y0 = min_y.max(rect.y0).min(rect.y1);
+    let y1 = max_y.min(rect.y1).max(y0);
+    if rect.x1 <= rect.x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rect2D::new(rect.x0, y0, rect.x1, y1))
+}
+
+fn expand_rect(rect: Rect2D, margin: f64) -> Rect2D {
+    Rect2D::new(
+        rect.x0 - margin,
+        rect.y0 - margin,
+        rect.x1 + margin,
+        rect.y1 + margin,
+    )
+}
+
+fn rect_overlaps_with_margin(a: Rect2D, b: Rect2D, margin: f64) -> bool {
+    let eb = expand_rect(b, margin);
+    a.x0 < eb.x1 && a.x1 > eb.x0 && a.y0 < eb.y1 && a.y1 > eb.y0
+}
+
+fn compute_depths(nodes: &[ResolvedNode]) -> BTreeMap<String, usize> {
+    let parent_map: BTreeMap<&str, &str> = nodes
+        .iter()
+        .filter_map(|n| n.parent_id.as_deref().map(|p| (n.id.as_str(), p)))
+        .collect();
+    let mut depths = BTreeMap::new();
+    for node in nodes {
+        let mut depth = 0usize;
+        let mut visited = BTreeSet::new();
+        visited.insert(node.id.as_str());
+        let mut cursor = node.id.as_str();
+        while let Some(&parent) = parent_map.get(cursor) {
+            if !visited.insert(parent) {
+                break;
+            }
+            depth += 1;
+            cursor = parent;
+        }
+        depths.insert(node.id.clone(), depth);
+    }
+    depths
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn shift_rect(rect: Rect2D, dx: f64, dy: f64) -> Rect2D {
+    Rect2D::new(
+        clean_zero(rect.x0 + dx),
+        clean_zero(rect.y0 + dy),
+        clean_zero(rect.x1 + dx),
+        clean_zero(rect.y1 + dy),
+    )
+}
+
+/// Compiles a semantically validated [`ResolvedDiagram`] into a positioned, routed,
+/// canvas-fitted [`Scene2D`] using injected `fonts` for deterministic glyph measurement.
+pub fn compile_figure(
+    diagram: &ResolvedDiagram,
+    fonts: &FontRegistry,
+) -> Result<FigureBuild, FigureBuildError> {
+    let mut measurer = TextMeasurer::new(fonts).map_err(FigureBuildError::Font)?;
+    let tokens = ThemeTokens::for_theme(diagram.theme);
+    let canvas_pad = diagram.canvas_pad.unwrap_or(tokens.canvas_pad);
+
+    // 1. Measure all node labels and sublabels (D-007 wrapped text parity).
+    let mut measured: Vec<MeasuredNode> = Vec::with_capacity(diagram.nodes.len());
+    let mut container_pads: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut node_map: BTreeMap<&str, &ResolvedNode> = BTreeMap::new();
+
+    for node in &diagram.nodes {
+        let m = measure_node(node, tokens, &mut measurer);
+        if node.kind.is_container() {
+            container_pads.insert(node.id.as_str(), m.pad);
+        }
+        node_map.insert(node.id.as_str(), node);
+        measured.push(m);
+    }
+
+    // 2. Build SolverInput and solve linear layout constraints.
+    let solver_nodes: Vec<SolverNodeSpec> = diagram
+        .nodes
+        .iter()
+        .zip(&measured)
+        .map(|(node, m)| SolverNodeSpec {
+            id: node.id.clone(),
+            is_container: node.kind.is_container(),
+            min_w: m.min_w,
+            min_h: m.min_h,
+            header_reserve: m.header_reserve,
+            fixed_w: node.fixed_w,
+            fixed_h: node.fixed_h,
+            pad: m.pad,
+            parent_id: node.parent_id.clone(),
+            provenance: node.provenance.clone(),
+        })
+        .collect();
+
+    let solver_constraints: Vec<SolverConstraint> = diagram
+        .constraints
+        .iter()
+        .map(|c| {
+            let kind = match &c.op {
+                ConstraintOp::EastOf { target, gap, flush } => ConstraintKind::EastOf {
+                    target: target.clone(),
+                    gap: if *flush {
+                        0.0
+                    } else {
+                        gap.unwrap_or(DEFAULT_GAP)
+                    },
+                    flush: *flush,
+                },
+                ConstraintOp::WestOf { target, gap, flush } => ConstraintKind::WestOf {
+                    target: target.clone(),
+                    gap: if *flush {
+                        0.0
+                    } else {
+                        gap.unwrap_or(DEFAULT_GAP)
+                    },
+                    flush: *flush,
+                },
+                ConstraintOp::NorthOf { target, gap, flush } => ConstraintKind::NorthOf {
+                    target: target.clone(),
+                    gap: if *flush {
+                        0.0
+                    } else {
+                        gap.unwrap_or(DEFAULT_GAP)
+                    },
+                    flush: *flush,
+                },
+                ConstraintOp::SouthOf { target, gap, flush } => ConstraintKind::SouthOf {
+                    target: target.clone(),
+                    gap: if *flush {
+                        0.0
+                    } else {
+                        gap.unwrap_or(DEFAULT_GAP)
+                    },
+                    flush: *flush,
+                },
+                ConstraintOp::AlignX { target } => ConstraintKind::AlignX {
+                    target: target.clone(),
+                },
+                ConstraintOp::AlignY { target } => ConstraintKind::AlignY {
+                    target: target.clone(),
+                },
+                ConstraintOp::AlignLeft { target } => ConstraintKind::AlignLeft {
+                    target: target.clone(),
+                },
+                ConstraintOp::AlignRight { target } => ConstraintKind::AlignRight {
+                    target: target.clone(),
+                },
+                ConstraintOp::AlignTop { target } => ConstraintKind::AlignTop {
+                    target: target.clone(),
+                },
+                ConstraintOp::AlignBottom { target } => ConstraintKind::AlignBottom {
+                    target: target.clone(),
+                },
+                ConstraintOp::Flush { target, side } => ConstraintKind::Flush {
+                    target: target.clone(),
+                    side: map_flush_side(*side),
+                },
+                ConstraintOp::Inside { target, pad } => ConstraintKind::Inside {
+                    target: target.clone(),
+                    pad: pad.unwrap_or_else(|| {
+                        container_pads
+                            .get(target.as_str())
+                            .copied()
+                            .unwrap_or(tokens.zone_pad)
+                    }),
+                },
+            };
+            let description = c
+                .provenance
+                .statement
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format_constraint_op(&c.node_id, &c.op));
+            SolverConstraint {
+                node_id: c.node_id.clone(),
+                kind,
+                description,
+                provenance: c.provenance.clone(),
+            }
+        })
+        .collect();
+
+    let solver_input = SolverInput {
+        nodes: solver_nodes,
+        constraints: solver_constraints,
+        canvas_w: diagram.canvas_w,
+        canvas_h: diagram.canvas_h,
+        canvas_pad,
+        default_gap: DEFAULT_GAP,
+    };
+
+    let solved = solve_layout(&solver_input).map_err(|err| match err {
+        SolverError::Overconstrained { conflicts } => FigureBuildError::Overconstrained(conflicts),
+        SolverError::InvalidInput(msg) | SolverError::Internal(msg) => {
+            FigureBuildError::SolverInternal(msg)
+        }
+    })?;
+
+    // 3. Build SceneNodes with nesting-aware z_order and allowed ports.
+    let depths = compute_depths(&diagram.nodes);
+    let mut scene_nodes: Vec<SceneNode> = Vec::with_capacity(diagram.nodes.len());
+    let mut obstacles: Vec<Obstacle> = Vec::new();
+    let mut label_obstacles: Vec<Rect2D> = Vec::new();
+
+    for (node, m) in diagram.nodes.iter().zip(&measured) {
+        let Some(&rect) = solved.rects.get(&node.id) else {
+            return Err(FigureBuildError::SolverInternal(format!(
+                "solver did not return rectangle for node `{}`",
+                node.id
+            )));
+        };
+
+        let all_ports = standard_ports(rect);
+        let filtered_ports: BTreeMap<String, [f64; 2]> = all_ports
+            .into_iter()
+            .filter(|(name, _)| node.allowed_ports.contains(name))
+            .collect();
+
+        let depth = depths.get(&node.id).copied().unwrap_or(0) as i32;
+        let z_order = if node.kind.is_container() {
+            depth
+        } else {
+            100 + depth
+        };
+
+        let (fill, stroke, radius) = match node.kind {
+            NodeKind::Group | NodeKind::Zone => {
+                (tokens.zone_fill, tokens.zone_stroke, tokens.zone_radius)
+            }
+            NodeKind::Callout => (
+                tokens.callout_fill,
+                tokens.callout_stroke,
+                tokens.node_radius,
+            ),
+            NodeKind::Box | NodeKind::Node => (tokens.surface, tokens.border, tokens.node_radius),
+        };
+
+        if node.kind.is_container() {
+            if let Some(header_rect) = container_header_obstacle(
+                rect,
+                m.font_size,
+                m.sub_size,
+                m.label_lines_count,
+                m.sub_lines_count,
+            ) {
+                label_obstacles.push(header_rect);
+            }
+        } else {
+            obstacles.push(Obstacle {
+                id: node.id.clone(),
+                rect,
+                margin: 10.0,
+            });
+            label_obstacles.push(rect);
+        }
+
+        scene_nodes.push(SceneNode {
+            id: node.id.clone(),
+            kind: node.kind,
+            label: m.rendered_label.clone(),
+            sublabel: m.rendered_sublabel.clone(),
+            rect,
+            parent_id: node.parent_id.clone(),
+            z_order,
+            fill,
+            stroke,
+            text_color: tokens.primary_ink,
+            font_size: m.font_size,
+            radius,
+            dashed: node.dashed,
+            ports: filtered_ports,
+            provenance: node.provenance.clone(),
+        });
+    }
+
+    // 4. Resolve facing ports and route all valid edges via OrthogonalStubRouter.
+    let mut resolved_ports: Vec<(PortSide, PortSide)> = Vec::with_capacity(diagram.edges.len());
+    let mut requests: Vec<RouteRequest> = Vec::with_capacity(diagram.edges.len());
+
+    for edge in &diagram.edges {
+        let Some(&src_rect) = solved.rects.get(&edge.source_id) else {
+            return Err(FigureBuildError::SolverInternal(format!(
+                "missing solved rectangle for edge `{}` source `{}`",
+                edge.id, edge.source_id
+            )));
+        };
+        let Some(&dst_rect) = solved.rects.get(&edge.target_id) else {
+            return Err(FigureBuildError::SolverInternal(format!(
+                "missing solved rectangle for edge `{}` target `{}`",
+                edge.id, edge.target_id
+            )));
+        };
+        let src_cx = (src_rect.x0 + src_rect.x1) * 0.5;
+        let src_cy = (src_rect.y0 + src_rect.y1) * 0.5;
+        let dst_cx = (dst_rect.x0 + dst_rect.x1) * 0.5;
+        let dst_cy = (dst_rect.y0 + dst_rect.y1) * 0.5;
+        let dx = dst_cx - src_cx;
+        let dy = dst_cy - src_cy;
+
+        let (ideal_src, ideal_dst) = if dx.abs() >= dy.abs() {
+            if dx >= 0.0 {
+                (PortSide::East, PortSide::West)
+            } else {
+                (PortSide::West, PortSide::East)
+            }
+        } else if dy >= 0.0 {
+            (PortSide::South, PortSide::North)
+        } else {
+            (PortSide::North, PortSide::South)
+        };
+
+        let src_side = match edge.source_port.as_deref() {
+            Some(name) => PortSide::parse_name(name).unwrap_or(ideal_src),
+            None => match node_map.get(edge.source_id.as_str()) {
+                Some(node) => pick_allowed_port(&node.allowed_ports, ideal_src),
+                None => ideal_src,
+            },
+        };
+        let dst_side = match edge.target_port.as_deref() {
+            Some(name) => PortSide::parse_name(name).unwrap_or(ideal_dst),
+            None => match node_map.get(edge.target_id.as_str()) {
+                Some(node) => pick_allowed_port(&node.allowed_ports, ideal_dst),
+                None => ideal_dst,
+            },
+        };
+
+        resolved_ports.push((src_side, dst_side));
+        requests.push(RouteRequest {
+            id: edge.id.clone(),
+            source: PortAnchor {
+                node_id: edge.source_id.clone(),
+                port_name: src_side.as_str().to_owned(),
+                point: port_coord(src_rect, src_side),
+                normal: src_side.outward_normal(),
+            },
+            target: PortAnchor {
+                node_id: edge.target_id.clone(),
+                port_name: dst_side.as_str().to_owned(),
+                point: port_coord(dst_rect, dst_side),
+                normal: dst_side.outward_normal(),
+            },
+            label: edge.label.clone(),
+            prefer_orthogonal: true,
+        });
+    }
+
+    let router = OrthogonalStubRouter;
+    let route_cfg = RouteConfig::default();
+    let routed = router.route_all(&obstacles, &requests, &route_cfg);
+
+    let mut edge_crossings: Vec<(String, usize, SourceProvenance)> =
+        Vec::with_capacity(routed.len());
+    let mut scene_edges: Vec<SceneEdge> = Vec::with_capacity(diagram.edges.len());
+
+    // 5. Measure non-empty edge labels and collect anchors for rstar repulsion.
+    let mut labeled_indices: Vec<usize> = Vec::new();
+    let mut measured_edge_labels: Vec<MeasuredEdgeLabel> = Vec::new();
+    let mut label_anchors: Vec<[f64; 2]> = Vec::new();
+    let mut max_pill_h: f64 = 18.0;
+
+    for (idx, ((edge, route), &(src_side, dst_side))) in diagram
+        .edges
+        .iter()
+        .zip(&routed)
+        .zip(&resolved_ports)
+        .enumerate()
+    {
+        edge_crossings.push((edge.id.clone(), route.crossings, edge.provenance.clone()));
+
+        if let Some(raw_lbl) = edge.label.as_deref().filter(|s| !s.trim().is_empty()) {
+            let layout =
+                measurer.layout_text(raw_lbl, tokens.edge_label_pt as f32, 400, false, None);
+            let pw = (layout.width + 12.0).max(20.0);
+            let ph = (layout.height + 6.0).max(14.0);
+            max_pill_h = max_pill_h.max(ph);
+            labeled_indices.push(idx);
+            measured_edge_labels.push(MeasuredEdgeLabel {
+                text: layout.lines.join("\n"),
+                width: pw,
+                height: ph,
+            });
+            label_anchors.push(route.label_anchor);
+        }
+
+        scene_edges.push(SceneEdge {
+            id: edge.id.clone(),
+            source_id: edge.source_id.clone(),
+            source_port: src_side.as_str().to_owned(),
+            target_id: edge.target_id.clone(),
+            target_port: dst_side.as_str().to_owned(),
+            points: route.points.clone(),
+            label: edge.label.clone(),
+            label_rect: None,
+            role: edge.role,
+            style: edge.style,
+            bidirectional: edge.bidirectional,
+            stroke: tokens.edge_stroke,
+            provenance: edge.provenance.clone(),
+        });
+    }
+
+    // 6. Repel coincident edge-label anchors and place pills clear of obstacles.
+    let repelled_anchors = repel_points_rstar(&label_anchors, max_pill_h.max(18.0), 64);
+    let mut placed_labels: Vec<Rect2D> = Vec::with_capacity(labeled_indices.len());
+    let mut scene_labels: Vec<SceneLabel> = Vec::with_capacity(labeled_indices.len());
+
+    for (pos, &edge_idx) in labeled_indices.iter().enumerate() {
+        let lbl = &measured_edge_labels[pos];
+        let anchor = repelled_anchors[pos];
+        let pw = lbl.width;
+        let ph = lbl.height;
+
+        let candidates = [
+            (0.0, 0.0),
+            (0.0, -(ph * 0.5 + 8.0)),
+            (0.0, ph * 0.5 + 8.0),
+            (pw * 0.5 + 8.0, 0.0),
+            (-(pw * 0.5 + 8.0), 0.0),
+            (0.0, -(ph + 14.0)),
+            (0.0, ph + 14.0),
+        ];
+
+        let mut chosen_rect = Rect2D::new(
+            anchor[0] - pw * 0.5,
+            anchor[1] - ph * 0.5,
+            anchor[0] + pw * 0.5,
+            anchor[1] + ph * 0.5,
+        );
+        let mut best_penalty = f64::INFINITY;
+
+        for (ox, oy) in candidates {
+            let cx = anchor[0] + ox;
+            let cy = anchor[1] + oy;
+            let cand = Rect2D::new(cx - pw * 0.5, cy - ph * 0.5, cx + pw * 0.5, cy + ph * 0.5);
+
+            let clear_of_nodes = !label_obstacles
+                .iter()
+                .any(|obs| rect_overlaps_with_margin(cand, *obs, LABEL_CLEARANCE_MARGIN));
+            let clear_of_labels = !placed_labels
+                .iter()
+                .any(|obs| rect_overlaps_with_margin(cand, *obs, LABEL_CLEARANCE_MARGIN));
+
+            if clear_of_nodes && clear_of_labels {
+                chosen_rect = cand;
+                break;
+            }
+
+            let penalty: f64 = label_obstacles
+                .iter()
+                .chain(placed_labels.iter())
+                .map(|obs| cand.intersection_area(&expand_rect(*obs, LABEL_CLEARANCE_MARGIN)))
+                .sum();
+            if penalty < best_penalty {
+                best_penalty = penalty;
+                chosen_rect = cand;
+            }
+        }
+
+        placed_labels.push(chosen_rect);
+        let edge = &mut scene_edges[edge_idx];
+        edge.label_rect = Some(chosen_rect);
+        scene_labels.push(SceneLabel {
+            id: format!("lbl_{}", edge.id),
+            owner_id: edge.id.clone(),
+            text: lbl.text.clone(),
+            rect: chosen_rect,
+            color: tokens.primary_ink,
+            bg_color: tokens.surface,
+            font_size: tokens.edge_label_pt,
+            provenance: edge.provenance.clone(),
+        });
+    }
+
+    // 7. Lockstep auto-canvas fit across all nodes, routed edges, and labels.
+    let mut union_min_x = f64::INFINITY;
+    let mut union_min_y = f64::INFINITY;
+    let mut union_max_x = f64::NEG_INFINITY;
+    let mut union_max_y = f64::NEG_INFINITY;
+
+    for node in &scene_nodes {
+        union_min_x = union_min_x.min(node.rect.x0);
+        union_min_y = union_min_y.min(node.rect.y0);
+        union_max_x = union_max_x.max(node.rect.x1);
+        union_max_y = union_max_y.max(node.rect.y1);
+    }
+    for edge in &scene_edges {
+        for &pt in &edge.points {
+            union_min_x = union_min_x.min(pt[0]);
+            union_min_y = union_min_y.min(pt[1]);
+            union_max_x = union_max_x.max(pt[0]);
+            union_max_y = union_max_y.max(pt[1]);
+        }
+    }
+    for label in &scene_labels {
+        union_min_x = union_min_x.min(label.rect.x0);
+        union_min_y = union_min_y.min(label.rect.y0);
+        union_max_x = union_max_x.max(label.rect.x1);
+        union_max_y = union_max_y.max(label.rect.y1);
+    }
+
+    let (canvas_w, canvas_h, shift_x, shift_y) = if union_min_x.is_finite()
+        && union_min_y.is_finite()
+        && union_max_x.is_finite()
+        && union_max_y.is_finite()
+    {
+        let union_w = (union_max_x - union_min_x).max(0.0);
+        let union_h = (union_max_y - union_min_y).max(0.0);
+
+        let (cw, dx) = match diagram.canvas_w {
+            None => (
+                clean_zero((union_w + 2.0 * canvas_pad).max(1.0)),
+                canvas_pad - union_min_x,
+            ),
+            Some(explicit_w) => {
+                let fits = union_w + 2.0 * canvas_pad <= explicit_w + 1e-6;
+                let dx = if fits { canvas_pad - union_min_x } else { 0.0 };
+                (explicit_w, dx)
+            }
+        };
+
+        let (ch, dy) = match diagram.canvas_h {
+            None => (
+                clean_zero((union_h + 2.0 * canvas_pad).max(1.0)),
+                canvas_pad - union_min_y,
+            ),
+            Some(explicit_h) => {
+                let fits = union_h + 2.0 * canvas_pad <= explicit_h + 1e-6;
+                let dy = if fits { canvas_pad - union_min_y } else { 0.0 };
+                (explicit_h, dy)
+            }
+        };
+
+        (cw, ch, dx, dy)
+    } else {
+        (solved.width.max(1.0), solved.height.max(1.0), 0.0, 0.0)
+    };
+
+    if shift_x.abs() > 1e-12 || shift_y.abs() > 1e-12 {
+        for node in &mut scene_nodes {
+            node.rect = shift_rect(node.rect, shift_x, shift_y);
+            for coord in node.ports.values_mut() {
+                coord[0] = clean_zero(coord[0] + shift_x);
+                coord[1] = clean_zero(coord[1] + shift_y);
+            }
+        }
+        for edge in &mut scene_edges {
+            for pt in &mut edge.points {
+                pt[0] = clean_zero(pt[0] + shift_x);
+                pt[1] = clean_zero(pt[1] + shift_y);
+            }
+            if let Some(lr) = edge.label_rect {
+                edge.label_rect = Some(shift_rect(lr, shift_x, shift_y));
+            }
+        }
+        for label in &mut scene_labels {
+            label.rect = shift_rect(label.rect, shift_x, shift_y);
+        }
+    }
+
+    let scene = Scene2D {
+        units: diagram.units.clone(),
+        width: canvas_w,
+        height: canvas_h,
+        canvas_pad,
+        theme: diagram.theme,
+        title: None,
+        nodes: scene_nodes,
+        edges: scene_edges,
+        labels: scene_labels,
+    };
+
+    Ok(FigureBuild {
+        scene,
+        overflows: solved.overflows,
+        edge_crossings,
+    })
+}

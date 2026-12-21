@@ -1,0 +1,375 @@
+//! Pack-level lints for `Sculta-2D`: MUS conflict formatting, fixed-size overflow,
+//! dangling endpoints, crossings, inventory parity, arrow semantics, and `LintReport` assembly.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
+use sculta_scene2d::{EdgeRole, Scene2D, SourceProvenance, lint_scene};
+
+use crate::sema::{DanglingEndpoint, ResolvedDiagram};
+use crate::solver::{ConflictStatement, OverflowAxis, OverflowHint};
+
+fn line_opt(prov: &SourceProvenance) -> Option<u32> {
+    (prov.span.line > 0).then_some(prov.span.line)
+}
+
+/// Converts an irreducible MUS conflict list into `OVERCONSTRAINED` error diagnostics.
+#[must_use]
+pub fn diagnostics_for_overconstrained(conflicts: &[ConflictStatement]) -> Vec<Diagnostic> {
+    if conflicts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut conflict_lines: Vec<u32> = conflicts
+        .iter()
+        .map(|c| c.provenance.span.line)
+        .filter(|&line| line > 0)
+        .collect();
+    conflict_lines.sort_unstable();
+    conflict_lines.dedup();
+
+    let lines_summary = if conflict_lines.is_empty() {
+        String::from("unspecified")
+    } else {
+        conflict_lines
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    conflicts
+        .iter()
+        .map(|c| {
+            let line = line_opt(&c.provenance);
+            let statement_label = c
+                .provenance
+                .statement
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(c.description.as_str());
+            Diagnostic {
+                code: DiagnosticCode::Overconstrained,
+                severity: Severity::Error,
+                target: Some(c.target_id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox: None,
+                }),
+                message: format!(
+                    "Overconstrained layout on `{}`: statement `{statement_label}` conflicts within irreducible set [lines {lines_summary}].",
+                    c.target_id
+                ),
+                measured: Some(conflicts.len() as f64),
+                limit: Some(0.0),
+                hint: Some(format!(
+                    "Relax or remove at least one constraint in conflicting lines [{lines_summary}]."
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Converts solver fixed-dimension under-sizing hints into `OVERFLOW` error diagnostics.
+#[must_use]
+pub fn diagnostics_for_overflows(overflows: &[OverflowHint]) -> Vec<Diagnostic> {
+    overflows
+        .iter()
+        .map(|h| {
+            let axis_name = match h.axis {
+                OverflowAxis::Width => "width",
+                OverflowAxis::Height => "height",
+            };
+            Diagnostic {
+                code: DiagnosticCode::Overflow,
+                severity: Severity::Error,
+                target: Some(h.node_id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line: line_opt(&h.provenance),
+                    bbox: None,
+                }),
+                message: format!(
+                    "Node `{}` fixed {axis_name} {:.1} is smaller than required content minimum {:.1}.",
+                    h.node_id, h.fixed, h.required_min
+                ),
+                measured: Some(h.required_min),
+                limit: Some(h.fixed),
+                hint: Some(format!(
+                    "Increase {axis_name} to at least {:.1}, shorten the label, or omit the fixed size.",
+                    h.required_min.ceil()
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Converts deferred dangling/disallowed edge endpoints into `UNCONNECTED` error diagnostics.
+#[must_use]
+pub fn diagnostics_for_dangling_endpoints(dangling: &[DanglingEndpoint]) -> Vec<Diagnostic> {
+    dangling
+        .iter()
+        .map(|d| Diagnostic {
+            code: DiagnosticCode::Unconnected,
+            severity: Severity::Error,
+            target: Some(d.target_desc.clone()),
+            location: Some(Location {
+                page: None,
+                line: line_opt(&d.provenance),
+                bbox: None,
+            }),
+            message: d.message.clone(),
+            measured: None,
+            limit: None,
+            hint: Some(format!(
+                "Declare endpoint `{}` or adjust edge `{}` to reference an allowed port on an existing node.",
+                d.target_desc, d.edge_id
+            )),
+        })
+        .collect()
+}
+
+/// Converts routed edge crossing counts into `CROSSING` warning diagnostics.
+#[must_use]
+pub fn diagnostics_for_crossings(
+    edge_crossings: &[(String, usize, SourceProvenance)],
+) -> Vec<Diagnostic> {
+    edge_crossings
+        .iter()
+        .filter(|(_, count, _)| *count > 0)
+        .map(|(edge_id, count, prov)| Diagnostic {
+            code: DiagnosticCode::Crossing,
+            severity: Severity::Warning,
+            target: Some(edge_id.clone()),
+            location: Some(Location {
+                page: None,
+                line: line_opt(prov),
+                bbox: None,
+            }),
+            message: format!("Edge `{edge_id}` crosses {count} other edge segment(s)."),
+            measured: Some(*count as f64),
+            limit: Some(0.0),
+            hint: Some(String::from(
+                "Reorder nodes or choose explicit facing ports to eliminate edge crossings.",
+            )),
+        })
+        .collect()
+}
+
+/// Verifies exact node-ID set and directed edge multiset parity between declaration and scene.
+#[must_use]
+pub fn check_inventory_parity(
+    declared_nodes: &BTreeSet<String>,
+    declared_edges: &[(String, String)],
+    scene: &Scene2D,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+
+    let scene_nodes: BTreeSet<&str> = scene.nodes.iter().map(|n| n.id.as_str()).collect();
+    for id in declared_nodes {
+        if !scene_nodes.contains(id.as_str()) {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Error,
+                target: Some(id.clone()),
+                location: None,
+                message: format!("Declared node `{id}` is missing from the compiled scene."),
+                measured: Some(0.0),
+                limit: Some(1.0),
+                hint: Some(String::from(
+                    "Ensure every declared node is lowered into Scene2D.",
+                )),
+            });
+        }
+    }
+    for id in &scene_nodes {
+        if !declared_nodes.contains(*id) {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Error,
+                target: Some((*id).to_owned()),
+                location: None,
+                message: format!(
+                    "Unexpected node `{id}` appears in the compiled scene without a declaration."
+                ),
+                measured: Some(1.0),
+                limit: Some(0.0),
+                hint: Some(String::from(
+                    "Remove undeclared synthetic nodes or include them in declared_nodes.",
+                )),
+            });
+        }
+    }
+
+    let mut declared_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (src, dst) in declared_edges {
+        *declared_counts
+            .entry((src.as_str(), dst.as_str()))
+            .or_insert(0) += 1;
+    }
+
+    let mut scene_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for edge in &scene.edges {
+        *scene_counts
+            .entry((edge.source_id.as_str(), edge.target_id.as_str()))
+            .or_insert(0) += 1;
+    }
+
+    let all_pairs: BTreeSet<(&str, &str)> = declared_counts
+        .keys()
+        .chain(scene_counts.keys())
+        .copied()
+        .collect();
+
+    for (src, dst) in all_pairs {
+        let decl_n = declared_counts.get(&(src, dst)).copied().unwrap_or(0);
+        let scene_n = scene_counts.get(&(src, dst)).copied().unwrap_or(0);
+        if scene_n < decl_n {
+            let rev_surplus = scene_counts.get(&(dst, src)).copied().unwrap_or(0)
+                > declared_counts.get(&(dst, src)).copied().unwrap_or(0);
+            let hint = if rev_surplus {
+                format!("Check edge direction: found extra reversed edge `{dst} -> {src}`.")
+            } else {
+                format!("Ensure edge `{src} -> {dst}` is lowered into Scene2D.")
+            };
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Error,
+                target: Some(format!("{src} -> {dst}")),
+                location: None,
+                message: format!(
+                    "Directed edge `{src} -> {dst}` count mismatch: scene has {scene_n}, declared {decl_n}."
+                ),
+                measured: Some(scene_n as f64),
+                limit: Some(decl_n as f64),
+                hint: Some(hint),
+            });
+        } else if scene_n > decl_n {
+            let rev_missing = scene_counts.get(&(dst, src)).copied().unwrap_or(0)
+                < declared_counts.get(&(dst, src)).copied().unwrap_or(0);
+            let hint = if rev_missing {
+                format!(
+                    "Edge direction may be reversed: declared edge `{dst} -> {src}` is missing."
+                )
+            } else {
+                format!("Remove extra edge `{src} -> {dst}` or declare it explicitly.")
+            };
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Error,
+                target: Some(format!("{src} -> {dst}")),
+                location: None,
+                message: format!(
+                    "Unexpected extra directed edge `{src} -> {dst}`: scene has {scene_n}, declared {decl_n}."
+                ),
+                measured: Some(scene_n as f64),
+                limit: Some(decl_n as f64),
+                hint: Some(hint),
+            });
+        }
+    }
+
+    diagnostics
+}
+
+/// Checks semantic clarity warnings on `flow` and `causal` edges.
+#[must_use]
+pub fn check_arrow_semantics(scene: &Scene2D) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut edges_sorted: Vec<_> = scene.edges.iter().collect();
+    edges_sorted.sort_by(|a, b| a.id.cmp(&b.id));
+
+    for edge in edges_sorted {
+        if !matches!(edge.role, EdgeRole::Flow | EdgeRole::Causal) {
+            continue;
+        }
+        let line = line_opt(&edge.provenance);
+        let role_name = edge.role.as_str();
+
+        if edge
+            .label
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Warning,
+                target: Some(edge.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox: None,
+                }),
+                message: format!(
+                    "Edge `{}` with role=\"{role_name}\" is missing a label describing the relation.",
+                    edge.id
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Add an action-verb label (e.g., label=\"queries\" or label=\"triggers\").",
+                )),
+            });
+        }
+
+        if edge.bidirectional {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Warning,
+                target: Some(edge.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox: None,
+                }),
+                message: format!(
+                    "Edge `{}` with role=\"{role_name}\" is bidirectional, obscuring directionality.",
+                    edge.id
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Replace with two explicit directed edges or set role=\"assoc\".",
+                )),
+            });
+        }
+    }
+
+    diagnostics
+}
+
+/// Runs the complete `figure` pack lint suite over a compiled [`Scene2D`].
+#[must_use]
+pub fn lint_figure_scene(
+    diagram: &ResolvedDiagram,
+    scene: &Scene2D,
+    overflows: &[OverflowHint],
+    edge_crossings: &[(String, usize, SourceProvenance)],
+) -> Vec<Diagnostic> {
+    let mut diagnostics = lint_scene(scene);
+    diagnostics.extend(diagnostics_for_overflows(overflows));
+    diagnostics.extend(diagnostics_for_dangling_endpoints(
+        &diagram.dangling_endpoints,
+    ));
+    diagnostics.extend(diagnostics_for_crossings(edge_crossings));
+    diagnostics.extend(check_inventory_parity(
+        &diagram.declared_node_ids,
+        &diagram.valid_declared_edges,
+        scene,
+    ));
+    diagnostics.extend(check_arrow_semantics(scene));
+    diagnostics
+}
+
+/// Assembles a canonical silent-when-clean [`LintReport`] for `sculta-2d`.
+#[must_use]
+pub fn build_lint_report(
+    diagnostics: Vec<Diagnostic>,
+    strict: bool,
+    elapsed_ms: Option<u64>,
+) -> LintReport {
+    LintReport::from_diagnostics("sculta-2d", strict, elapsed_ms, diagnostics)
+}

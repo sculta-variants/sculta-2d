@@ -1,0 +1,625 @@
+//! LL(1) recursive-descent parser for Sculta-Pipe 2D v0.1.
+
+use std::error::Error;
+use std::fmt;
+
+use sculta_scene2d::SourceSpan;
+
+use crate::ast::{
+    Arg, CalloutStmt, Decl, Directive, EdgeStmt, Endpoint, PipeCall, Program, Stmt, Value,
+};
+use crate::lexer::{LexError, Token, TokenKind, tokenize};
+
+/// Maximum permitted nesting depth for `zone`/`group` `{ ... }` blocks.
+const MAX_BLOCK_DEPTH: usize = 32;
+/// Maximum permitted nesting depth for `[ ... ]` list literals.
+const MAX_LIST_DEPTH: usize = 8;
+
+/// Syntax error returned by [`parse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    /// Human-readable description of the syntax error.
+    pub message: String,
+    /// Location of the offending token or construct.
+    pub span: SourceSpan,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "parse error at {}:{}: {}",
+            self.span.line, self.span.col, self.message
+        )
+    }
+}
+
+impl Error for ParseError {}
+
+impl From<LexError> for ParseError {
+    fn from(err: LexError) -> Self {
+        Self {
+            message: err.message,
+            span: err.span,
+        }
+    }
+}
+
+fn span_union(start: SourceSpan, end: SourceSpan) -> SourceSpan {
+    SourceSpan {
+        line: start.line,
+        col: start.col,
+        byte_start: start.byte_start,
+        byte_end: end.byte_end,
+    }
+}
+
+fn reserved_keyword_error(kw: &str, span: SourceSpan) -> ParseError {
+    ParseError {
+        message: format!(
+            "Sub-Turing violation: reserved keyword '{kw}' is not allowed in Sculta-Pipe 2D v0.1"
+        ),
+        span,
+    }
+}
+
+fn describe_token(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Ident(s) => format!("identifier '{s}'"),
+        TokenKind::StringLit(_) => String::from("string literal"),
+        TokenKind::Number(n) => format!("number '{n}'"),
+        TokenKind::Bool(b) => format!("boolean '{b}'"),
+        TokenKind::Equals => String::from("'='"),
+        TokenKind::Pipe => String::from("'|'"),
+        TokenKind::Arrow => String::from("'->'"),
+        TokenKind::LParen => String::from("'('"),
+        TokenKind::RParen => String::from("')'"),
+        TokenKind::LBrace => String::from("'{'"),
+        TokenKind::RBrace => String::from("'}'"),
+        TokenKind::LBracket => String::from("'['"),
+        TokenKind::RBracket => String::from("']'"),
+        TokenKind::Comma => String::from("','"),
+        TokenKind::Dot => String::from("'.'"),
+        TokenKind::ReservedKeyword(kw) => format!("reserved keyword '{kw}'"),
+        TokenKind::Eof => String::from("end of input"),
+    }
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, tokens: Vec<Token>) -> Self {
+        Self {
+            source,
+            tokens,
+            pos: 0,
+        }
+    }
+
+    fn current(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .or_else(|| self.tokens.last())
+            .unwrap_or_else(|| unreachable!("tokenize always appends Eof"))
+    }
+
+    fn peek_next(&self) -> &Token {
+        self.tokens
+            .get(self.pos + 1)
+            .or_else(|| self.tokens.last())
+            .unwrap_or_else(|| unreachable!("tokenize always appends Eof"))
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.current().clone();
+        if !matches!(tok.kind, TokenKind::Eof) {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn snippet(&self, start: SourceSpan, end: SourceSpan) -> String {
+        self.source
+            .get(start.byte_start..end.byte_end)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    }
+
+    fn ensure_not_reserved(&self, tok: &Token) -> Result<(), ParseError> {
+        if let TokenKind::ReservedKeyword(kw) = &tok.kind {
+            Err(reserved_keyword_error(kw, tok.span))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn expect_ident(&mut self, expected: &str) -> Result<(String, SourceSpan), ParseError> {
+        let tok = self.current().clone();
+        self.ensure_not_reserved(&tok)?;
+        if let TokenKind::Ident(name) = tok.kind {
+            self.advance();
+            Ok((name, tok.span))
+        } else {
+            Err(ParseError {
+                message: format!("expected {expected}, found {}", describe_token(&tok.kind)),
+                span: tok.span,
+            })
+        }
+    }
+
+    fn expect_kind(&mut self, want: &TokenKind, label: &str) -> Result<SourceSpan, ParseError> {
+        let tok = self.current().clone();
+        self.ensure_not_reserved(&tok)?;
+        if &tok.kind == want {
+            self.advance();
+            Ok(tok.span)
+        } else {
+            Err(ParseError {
+                message: format!("expected {label}, found {}", describe_token(&tok.kind)),
+                span: tok.span,
+            })
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Program, ParseError> {
+        let mut stmts = Vec::new();
+        while !matches!(self.current().kind, TokenKind::Eof) {
+            stmts.push(self.parse_stmt(0)?);
+        }
+        Ok(Program { stmts })
+    }
+
+    fn parse_stmt(&mut self, block_depth: usize) -> Result<Stmt, ParseError> {
+        let cur = self.current().clone();
+        self.ensure_not_reserved(&cur)?;
+
+        let TokenKind::Ident(head) = cur.kind else {
+            return Err(ParseError {
+                message: format!(
+                    "expected statement starting with identifier, found {}",
+                    describe_token(&cur.kind)
+                ),
+                span: cur.span,
+            });
+        };
+
+        let next = self.peek_next().clone();
+        self.ensure_not_reserved(&next)?;
+
+        match next.kind {
+            TokenKind::Equals => Ok(Stmt::Decl(self.parse_decl(block_depth)?)),
+            TokenKind::LParen => match head.as_str() {
+                "pack" | "units" | "theme" | "canvas" => {
+                    Ok(Stmt::Directive(self.parse_directive()?))
+                }
+                "route" | "arrow" => Ok(Stmt::Edge(self.parse_edge_stmt()?)),
+                "callout" => Ok(Stmt::Callout(self.parse_callout_stmt()?)),
+                _ => Err(ParseError {
+                    message: format!(
+                        "unknown statement '{head}'; expected directive (pack, units, theme, canvas), edge (route, arrow), callout, or declaration 'id = ...'"
+                    ),
+                    span: cur.span,
+                }),
+            },
+            _ => Err(ParseError {
+                message: format!(
+                    "expected '=' or '(' after identifier '{head}', found {}",
+                    describe_token(&next.kind)
+                ),
+                span: next.span,
+            }),
+        }
+    }
+
+    fn parse_directive(&mut self) -> Result<Directive, ParseError> {
+        let (name, start_span) = self.expect_ident("directive name")?;
+        let (args, end_span) = self.parse_paren_arg_list()?;
+        Ok(Directive {
+            name,
+            args,
+            span: span_union(start_span, end_span),
+            statement: self.snippet(start_span, end_span),
+        })
+    }
+
+    fn parse_decl(&mut self, block_depth: usize) -> Result<Decl, ParseError> {
+        let (id, start_span) = self.expect_ident("declaration identifier")?;
+        self.expect_kind(&TokenKind::Equals, "'='")?;
+        let (callee, _) = self.expect_ident("entity constructor name")?;
+        let (args, mut end_span) = self.parse_paren_arg_list()?;
+        let pipes = self.parse_pipe_chain()?;
+        if let Some(last) = pipes.last() {
+            end_span = last.span;
+        }
+
+        let mut children = Vec::new();
+        if matches!(self.current().kind, TokenKind::LBrace) {
+            if !matches!(callee.as_str(), "zone" | "group") {
+                return Err(ParseError {
+                    message: format!(
+                        "only 'zone' and 'group' containers accept a '{{ ... }}' child block, not '{callee}'"
+                    ),
+                    span: self.current().span,
+                });
+            }
+            if block_depth >= MAX_BLOCK_DEPTH {
+                return Err(ParseError {
+                    message: format!("maximum block nesting depth of {MAX_BLOCK_DEPTH} exceeded"),
+                    span: self.current().span,
+                });
+            }
+            self.advance(); // '{'
+            loop {
+                let tok = self.current().clone();
+                self.ensure_not_reserved(&tok)?;
+                match tok.kind {
+                    TokenKind::RBrace => {
+                        end_span = self.advance().span;
+                        break;
+                    }
+                    TokenKind::Eof => {
+                        return Err(ParseError {
+                            message: String::from("unterminated '{' block; expected '}'"),
+                            span: tok.span,
+                        });
+                    }
+                    _ => children.push(self.parse_stmt(block_depth + 1)?),
+                }
+            }
+        }
+
+        Ok(Decl {
+            id,
+            callee,
+            args,
+            pipes,
+            children,
+            span: span_union(start_span, end_span),
+            statement: self.snippet(start_span, end_span),
+        })
+    }
+
+    fn parse_callout_stmt(&mut self) -> Result<CalloutStmt, ParseError> {
+        let (_, start_span) = self.expect_ident("'callout'")?;
+        let (args, mut end_span) = self.parse_paren_arg_list()?;
+        let pipes = self.parse_pipe_chain()?;
+        if let Some(last) = pipes.last() {
+            end_span = last.span;
+        }
+        Ok(CalloutStmt {
+            args,
+            pipes,
+            span: span_union(start_span, end_span),
+            statement: self.snippet(start_span, end_span),
+        })
+    }
+
+    fn parse_pipe_chain(&mut self) -> Result<Vec<PipeCall>, ParseError> {
+        let mut pipes = Vec::new();
+        while matches!(self.current().kind, TokenKind::Pipe) {
+            let pipe_span = self.advance().span;
+            let (name, _) = self.expect_ident("pipe constraint name")?;
+            let (args, end_span) = self.parse_paren_arg_list()?;
+            pipes.push(PipeCall {
+                name,
+                args,
+                span: span_union(pipe_span, end_span),
+                statement: self.snippet(pipe_span, end_span),
+            });
+        }
+        Ok(pipes)
+    }
+
+    fn parse_edge_stmt(&mut self) -> Result<EdgeStmt, ParseError> {
+        let (callee, start_span) = self.expect_ident("edge statement")?;
+        self.expect_kind(&TokenKind::LParen, "'('")?;
+        let source = self.parse_endpoint()?;
+        self.expect_kind(&TokenKind::Arrow, "'->'")?;
+        let target = self.parse_endpoint()?;
+
+        let mut named_args = Vec::new();
+        while matches!(self.current().kind, TokenKind::Comma) {
+            self.advance();
+            if matches!(self.current().kind, TokenKind::RParen) {
+                break;
+            }
+            let (arg_name, arg_start) = self.expect_ident("named edge argument")?;
+            self.expect_kind(&TokenKind::Equals, "'='")?;
+            let (value, arg_end) = self.parse_value(0)?;
+            named_args.push(Arg {
+                name: Some(arg_name),
+                value,
+                span: span_union(arg_start, arg_end),
+            });
+        }
+
+        let end_span = self.expect_kind(&TokenKind::RParen, "')'")?;
+        Ok(EdgeStmt {
+            callee,
+            source,
+            target,
+            named_args,
+            span: span_union(start_span, end_span),
+            statement: self.snippet(start_span, end_span),
+        })
+    }
+
+    fn parse_endpoint(&mut self) -> Result<Endpoint, ParseError> {
+        let (node_id, start_span) = self.expect_ident("endpoint node identifier")?;
+        if matches!(self.current().kind, TokenKind::Dot) {
+            self.advance();
+            let (port, port_span) = self.expect_ident("port name")?;
+            Ok(Endpoint {
+                node_id,
+                port: Some(port),
+                span: span_union(start_span, port_span),
+            })
+        } else {
+            Ok(Endpoint {
+                node_id,
+                port: None,
+                span: start_span,
+            })
+        }
+    }
+
+    fn parse_paren_arg_list(&mut self) -> Result<(Vec<Arg>, SourceSpan), ParseError> {
+        self.expect_kind(&TokenKind::LParen, "'('")?;
+        let mut args = Vec::new();
+
+        if matches!(self.current().kind, TokenKind::RParen) {
+            let end_span = self.advance().span;
+            return Ok((args, end_span));
+        }
+
+        loop {
+            let cur = self.current().clone();
+            self.ensure_not_reserved(&cur)?;
+
+            let arg = if matches!(cur.kind, TokenKind::Ident(_))
+                && matches!(self.peek_next().kind, TokenKind::Equals)
+            {
+                let (name, arg_start) = self.expect_ident("argument name")?;
+                self.expect_kind(&TokenKind::Equals, "'='")?;
+                let (value, arg_end) = self.parse_value(0)?;
+                Arg {
+                    name: Some(name),
+                    value,
+                    span: span_union(arg_start, arg_end),
+                }
+            } else {
+                let (value, span) = self.parse_value(0)?;
+                Arg {
+                    name: None,
+                    value,
+                    span,
+                }
+            };
+            args.push(arg);
+
+            if matches!(self.current().kind, TokenKind::Comma) {
+                self.advance();
+                if matches!(self.current().kind, TokenKind::RParen) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let end_span = self.expect_kind(&TokenKind::RParen, "')'")?;
+        Ok((args, end_span))
+    }
+
+    fn parse_value(&mut self, list_depth: usize) -> Result<(Value, SourceSpan), ParseError> {
+        let tok = self.current().clone();
+        self.ensure_not_reserved(&tok)?;
+
+        match tok.kind {
+            TokenKind::StringLit(s) => {
+                self.advance();
+                Ok((Value::Str(s), tok.span))
+            }
+            TokenKind::Number(n) => {
+                self.advance();
+                Ok((Value::Number(n), tok.span))
+            }
+            TokenKind::Bool(b) => {
+                self.advance();
+                Ok((Value::Bool(b), tok.span))
+            }
+            TokenKind::Ident(id) => {
+                self.advance();
+                Ok((Value::Ident(id), tok.span))
+            }
+            TokenKind::LBracket => {
+                if list_depth >= MAX_LIST_DEPTH {
+                    return Err(ParseError {
+                        message: format!("maximum list nesting depth of {MAX_LIST_DEPTH} exceeded"),
+                        span: tok.span,
+                    });
+                }
+                let start_span = self.advance().span;
+                let mut items = Vec::new();
+                if matches!(self.current().kind, TokenKind::RBracket) {
+                    let end_span = self.advance().span;
+                    return Ok((Value::List(items), span_union(start_span, end_span)));
+                }
+                loop {
+                    let (item, _) = self.parse_value(list_depth + 1)?;
+                    items.push(item);
+                    if matches!(self.current().kind, TokenKind::Comma) {
+                        self.advance();
+                        if matches!(self.current().kind, TokenKind::RBracket) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let end_span = self.expect_kind(&TokenKind::RBracket, "']'")?;
+                Ok((Value::List(items), span_union(start_span, end_span)))
+            }
+            other => Err(ParseError {
+                message: format!("expected value, found {}", describe_token(&other)),
+                span: tok.span,
+            }),
+        }
+    }
+}
+
+/// Lexes and parses a Sculta-Pipe 2D v0.1 source document into a [`Program`].
+pub fn parse(source: &str) -> Result<Program, ParseError> {
+    let tokens = tokenize(source)?;
+    Parser::new(source, tokens).parse_program()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BLOCK_DEPTH, MAX_LIST_DEPTH, ParseError, parse};
+    use crate::ast::{Stmt, Value};
+    use crate::lexer::RESERVED_KEYWORDS;
+
+    fn must_fail(src: &str) -> ParseError {
+        parse(src).expect_err("expected parse error")
+    }
+
+    #[test]
+    fn parses_complete_program_with_trailing_commas_and_snippets() {
+        let src = r#"
+pack("figure")
+units("px")
+theme("clean-light")
+canvas(w=800, h=400, pad=24,)
+
+core = zone("Core", pad=16,) {
+    api = box("API", ports=[east, west,],) | align_y(worker)
+    worker = node("Worker",) | east_of(api, gap=40,)
+}
+
+callout("Watch latency",) | north_of(core, gap=12,)
+route(api.east -> worker.west, role="flow", label="jobs",)
+"#;
+        let prog = parse(src).expect("expected valid program");
+        assert_eq!(prog.stmts.len(), 7);
+
+        let Stmt::Decl(core) = &prog.stmts[4] else {
+            panic!("expected core zone declaration");
+        };
+        assert_eq!(core.id, "core");
+        assert_eq!(core.callee, "zone");
+        assert_eq!(core.children.len(), 2);
+        assert!(core.statement.starts_with("core = zone("));
+        assert!(core.statement.ends_with('}'));
+
+        let Stmt::Decl(api) = &core.children[0] else {
+            panic!("expected api decl");
+        };
+        assert_eq!(api.pipes.len(), 1);
+        assert_eq!(api.pipes[0].statement, "| align_y(worker)");
+
+        let Stmt::Callout(co) = &prog.stmts[5] else {
+            panic!("expected callout stmt");
+        };
+        assert_eq!(co.pipes.len(), 1);
+        assert_eq!(
+            co.statement,
+            r#"callout("Watch latency",) | north_of(core, gap=12,)"#
+        );
+
+        let Stmt::Edge(edge) = &prog.stmts[6] else {
+            panic!("expected edge stmt");
+        };
+        assert_eq!(edge.callee, "route");
+        assert_eq!(edge.source.node_id, "api");
+        assert_eq!(edge.source.port.as_deref(), Some("east"));
+        assert_eq!(edge.target.node_id, "worker");
+        assert_eq!(edge.target.port.as_deref(), Some("west"));
+        assert_eq!(edge.named_args.len(), 2);
+    }
+
+    #[test]
+    fn rejects_all_reserved_keywords_with_sub_turing_message() {
+        for kw in RESERVED_KEYWORDS {
+            let err_stmt = must_fail(&format!("{kw}(x)"));
+            assert!(
+                err_stmt.message.contains("Sub-Turing") && err_stmt.message.contains(kw),
+                "unexpected error for stmt '{kw}': {}",
+                err_stmt.message
+            );
+
+            let err_arg = must_fail(&format!("a = box({kw})"));
+            assert!(
+                err_arg.message.contains("Sub-Turing") && err_arg.message.contains(kw),
+                "unexpected error for arg '{kw}': {}",
+                err_arg.message
+            );
+
+            let err_pipe = must_fail(&format!("a = box(\"x\") | {kw}(b)"));
+            assert!(
+                err_pipe.message.contains("Sub-Turing") && err_pipe.message.contains(kw),
+                "unexpected error for pipe '{kw}': {}",
+                err_pipe.message
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_container_blocks_and_unknown_statement_heads() {
+        let err = must_fail("a = box(\"A\") { b = box(\"B\") }");
+        assert!(err.message.contains("only 'zone' and 'group'"));
+
+        let err = must_fail("unknown(\"x\")");
+        assert!(err.message.contains("unknown statement 'unknown'"));
+    }
+
+    #[test]
+    fn enforces_max_block_nesting_depth() {
+        let mut ok_src = String::new();
+        for i in 0..MAX_BLOCK_DEPTH {
+            ok_src.push_str(&format!("z{i} = zone(\"Z{i}\") {{ "));
+        }
+        ok_src.push_str("leaf = box(\"L\")");
+        for _ in 0..MAX_BLOCK_DEPTH {
+            ok_src.push_str(" }");
+        }
+        assert!(parse(&ok_src).is_ok());
+
+        let mut too_deep = String::new();
+        for i in 0..=MAX_BLOCK_DEPTH {
+            too_deep.push_str(&format!("z{i} = zone(\"Z{i}\") {{ "));
+        }
+        for _ in 0..=MAX_BLOCK_DEPTH {
+            too_deep.push_str(" }");
+        }
+        let err = must_fail(&too_deep);
+        assert!(err.message.contains("nesting depth"));
+    }
+
+    #[test]
+    fn enforces_max_list_nesting_depth() {
+        let ok_list = format!(
+            "a = box(\"A\", ports={}east{})",
+            "[".repeat(MAX_LIST_DEPTH),
+            "]".repeat(MAX_LIST_DEPTH)
+        );
+        let prog = parse(&ok_list).expect("depth at cap should parse");
+        let Stmt::Decl(d) = &prog.stmts[0] else {
+            panic!("expected decl");
+        };
+        assert!(matches!(d.args[1].value, Value::List(_)));
+
+        let too_deep = format!(
+            "a = box(\"A\", ports={}east{})",
+            "[".repeat(MAX_LIST_DEPTH + 1),
+            "]".repeat(MAX_LIST_DEPTH + 1)
+        );
+        let err = must_fail(&too_deep);
+        assert!(err.message.contains("list nesting depth"));
+    }
+}
