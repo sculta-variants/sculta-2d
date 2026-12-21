@@ -18,7 +18,7 @@ const MIN_QUALIFYING_SEGMENT_LEN: f64 = 12.0;
 const MAX_SAMPLED_SEGMENTS: usize = 3;
 
 /// Parametric stations sampled along each qualifying straight segment.
-const SEGMENT_STATIONS: [f64; 5] = [0.5, 0.35, 0.65, 0.25, 0.75];
+const SEGMENT_STATIONS: [f64; 5] = [0.5, 0.35, 0.65, 0.2, 0.8];
 
 /// Floating-point tolerance for boundary contact vs strict overlap/overflow.
 const GEOM_EPS: f64 = 1e-9;
@@ -30,6 +30,15 @@ const OBSTACLE_OVERLAP_AREA_WEIGHT: f64 = 100.0;
 /// Strong penalty for touching or crossing an unrelated edge's routed segment.
 const FOREIGN_EDGE_BASE: f64 = 500.0;
 const FOREIGN_EDGE_LEN_WEIGHT: f64 = 10.0;
+
+/// Milder penalty for sitting inside the `clearance` halo of an unrelated edge segment.
+const FOREIGN_EDGE_NEAR_BASE: f64 = 60.0;
+const FOREIGN_EDGE_NEAR_LEN_WEIGHT: f64 = 2.0;
+
+/// Tie-break penalty per progressive stacked offset row beyond `d_near`/`d_far` so
+/// shifting along the edge at `d_near`/`d_far` is preferred before stacking far away,
+/// while stacking still decisively beats crossing a foreign edge or obstacle.
+const STACK_TIER_PENALTY_STEP: f64 = 20.0;
 
 /// Heavy penalty for extending outside explicit `canvas_bounds`.
 const CANVAS_CLIP_BASE: f64 = 20_000.0;
@@ -374,7 +383,7 @@ fn generate_candidates(
     height: f64,
     clearance: f64,
 ) -> Vec<CandidateSlot> {
-    let mut slots = Vec::with_capacity(segments.len() * SEGMENT_STATIONS.len() * 7 + 17);
+    let mut slots = Vec::with_capacity(segments.len() * SEGMENT_STATIONS.len() * 11 + 29);
     let hw = width * 0.5;
     let hh = height * 0.5;
 
@@ -386,7 +395,24 @@ fn generate_candidates(
         let half_perp = hw * n_neg[0].abs() + hh * n_neg[1].abs();
         let d_near = half_perp + clearance + 2.0;
         let d_far = half_perp + clearance + 10.0;
-        let d_wide = 3.0 * half_perp + 2.0 * clearance + 6.0;
+        let row_pitch = 2.0 * half_perp + clearance + 2.0;
+        let lane_step = 8.0;
+        let tiers = [
+            (d_near, 0.0),
+            (d_far, 0.0),
+            (
+                d_near + 1.0 * (row_pitch + lane_step),
+                1.0 * STACK_TIER_PENALTY_STEP,
+            ),
+            (
+                d_near + 2.0 * (row_pitch + lane_step),
+                2.0 * STACK_TIER_PENALTY_STEP,
+            ),
+            (
+                d_near + 3.0 * (row_pitch + lane_step),
+                3.0 * STACK_TIER_PENALTY_STEP,
+            ),
+        ];
 
         for &t in &SEGMENT_STATIONS {
             let sx = seg.p0[0] + t * dx;
@@ -396,14 +422,14 @@ fn generate_candidates(
             push_slot(&mut slots, sx, sy, width, height, OWN_EDGE_CENTER_PENALTY);
 
             // Perpendicular offsets: primary side (above / left) then secondary side (below / right).
-            for d in [d_near, d_far, d_wide] {
+            for (d, tier_pen) in tiers {
                 push_slot(
                     &mut slots,
                     sx + n_neg[0] * d,
                     sy + n_neg[1] * d,
                     width,
                     height,
-                    0.0,
+                    tier_pen,
                 );
                 push_slot(
                     &mut slots,
@@ -411,7 +437,7 @@ fn generate_candidates(
                     sy + n_pos[1] * d,
                     width,
                     height,
-                    SECONDARY_SIDE_NUDGE,
+                    tier_pen + SECONDARY_SIDE_NUDGE,
                 );
             }
         }
@@ -474,16 +500,32 @@ fn generate_candidates(
         );
     }
 
-    let wide_y = 3.0 * hh + 2.0 * clearance + 6.0;
-    let wide_x = 3.0 * hw + 2.0 * clearance + 6.0;
-    for (sx, sy) in [(0.0, -wide_y), (0.0, wide_y), (-wide_x, 0.0), (wide_x, 0.0)] {
+    let oy_near = hh + clearance + 2.0;
+    let ox_near = hw + clearance + 2.0;
+    let pitch_y = 2.0 * hh + clearance + 10.0;
+    let pitch_x = 2.0 * hw + clearance + 10.0;
+    for k in 1..=3 {
+        let kf = f64::from(k);
+        let pen = base_fallback + kf * STACK_TIER_PENALTY_STEP;
+        let sy = oy_near + kf * pitch_y;
+        let sx = ox_near + kf * pitch_x;
+        push_slot(&mut slots, ax, ay - sy, width, height, pen);
         push_slot(
             &mut slots,
-            ax + sx,
+            ax,
             ay + sy,
             width,
             height,
-            base_fallback + SECONDARY_SIDE_NUDGE,
+            pen + SECONDARY_SIDE_NUDGE,
+        );
+        push_slot(&mut slots, ax - sx, ay, width, height, pen);
+        push_slot(
+            &mut slots,
+            ax + sx,
+            ay,
+            width,
+            height,
+            pen + SECONDARY_SIDE_NUDGE,
         );
     }
 
@@ -532,8 +574,17 @@ fn score_candidate(
         }
     }
 
-    // 3. Crossing/overlapping unrelated edges' routed segments.
-    let seg_env = AABB::from_corners([cand.x0, cand.y0], [cand.x1, cand.y1]);
+    // 3. Crossing/overlapping unrelated edges' routed segments (plus clearance halo).
+    let seg_query = expand_rect(cand, ctx.clearance);
+    let query_rect = if rect_is_finite(seg_query) {
+        seg_query
+    } else {
+        cand
+    };
+    let seg_env = AABB::from_corners(
+        [query_rect.x0, query_rect.y0],
+        [query_rect.x1, query_rect.y1],
+    );
     for hit in ctx.edge_seg_tree.locate_in_envelope_intersecting(&seg_env) {
         let (seg_edge_id, p0, p1) = ctx.sanitized_segments[hit.seg_idx];
         if seg_edge_id == edge_id {
@@ -541,6 +592,11 @@ fn score_candidate(
         }
         if let Some(overlap_len) = segment_rect_overlap_len(p0, p1, cand) {
             score += FOREIGN_EDGE_BASE + FOREIGN_EDGE_LEN_WEIGHT * overlap_len;
+        } else if ctx.clearance > GEOM_EPS
+            && rect_is_finite(seg_query)
+            && let Some(near_len) = segment_rect_overlap_len(p0, p1, seg_query)
+        {
+            score += FOREIGN_EDGE_NEAR_BASE + FOREIGN_EDGE_NEAR_LEN_WEIGHT * near_len;
         }
     }
 
@@ -566,6 +622,20 @@ struct PreparedRequest<'a> {
     area: f64,
 }
 
+fn compare_points(a: &[[f64; 2]], b: &[[f64; 2]]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        for (pa, pb) in a.iter().zip(b.iter()) {
+            let ord = sanitize_coord(pa[0])
+                .total_cmp(&sanitize_coord(pb[0]))
+                .then_with(|| sanitize_coord(pa[1]).total_cmp(&sanitize_coord(pb[1])));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    })
+}
+
 fn compare_prepared(a: &PreparedRequest<'_>, b: &PreparedRequest<'_>) -> Ordering {
     a.constraint_score
         .total_cmp(&b.constraint_score)
@@ -576,9 +646,13 @@ fn compare_prepared(a: &PreparedRequest<'_>, b: &PreparedRequest<'_>) -> Orderin
         .then_with(|| a.anchor[1].total_cmp(&b.anchor[1]))
         .then_with(|| a.width.total_cmp(&b.width))
         .then_with(|| a.height.total_cmp(&b.height))
+        .then_with(|| compare_points(&a.req.points, &b.req.points))
 }
 
 /// Places edge labels deterministically using `rstar` spatial indices and multi-slot scoring.
+///
+/// Each request should carry a unique `request.id`; if duplicates are passed, tie-breaking
+/// includes `points` so output remains deterministic and order-independent.
 ///
 /// Requests are processed most-constrained first (shorter unobstructed span, higher nearby
 /// obstacle/label density, larger label area, tie-broken strictly by `request.id`).
@@ -1201,5 +1275,285 @@ mod tests {
         requests.rotate_left(2);
         let rotated = place_edge_labels(&requests, &obstacles, &segs, &cfg);
         assert_eq!(to_bits(&baseline), to_bits(&rotated));
+    }
+
+    #[test]
+    fn three_lane_parallel_bus_sweep_zero_foreign_edge_overlap() {
+        let cfg = LabelerConfig {
+            clearance: 4.0,
+            canvas_bounds: None,
+        };
+        let label_h = 19.0;
+        let lane_spacing = 8.0;
+
+        for horizontal in [true, false] {
+            for gap in [72.0_f64, 100.0, 140.0, 200.0, 300.0] {
+                for label_w in [30.0_f64, 47.5, 80.0] {
+                    let (obstacles, requests, segs) = if horizontal {
+                        let obs = vec![
+                            LabelObstacle {
+                                id: String::from("src"),
+                                rect: Rect2D::new(0.0, 29.0, 110.0, 85.0),
+                            },
+                            LabelObstacle {
+                                id: String::from("dst"),
+                                rect: Rect2D::new(110.0 + gap, 29.0, 220.0 + gap, 85.0),
+                            },
+                        ];
+                        let ys = [49.0, 49.0 + lane_spacing, 49.0 + 2.0 * lane_spacing];
+                        let reqs: Vec<LabelCandidateRequest> = ys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &y)| LabelCandidateRequest {
+                                id: format!("l{i}"),
+                                edge_id: format!("e{i}"),
+                                points: vec![[110.0, y], [110.0 + gap, y]],
+                                anchor: [110.0 + gap * 0.5, y],
+                                width: label_w,
+                                height: label_h,
+                            })
+                            .collect();
+                        let segs: Vec<EdgeSegmentObstacle> = ys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &y)| EdgeSegmentObstacle {
+                                edge_id: format!("e{i}"),
+                                p0: [110.0, y],
+                                p1: [110.0 + gap, y],
+                            })
+                            .collect();
+                        (obs, reqs, segs)
+                    } else {
+                        let obs = vec![
+                            LabelObstacle {
+                                id: String::from("src"),
+                                rect: Rect2D::new(29.0, 0.0, 85.0, 110.0),
+                            },
+                            LabelObstacle {
+                                id: String::from("dst"),
+                                rect: Rect2D::new(29.0, 110.0 + gap, 85.0, 220.0 + gap),
+                            },
+                        ];
+                        let xs = [49.0, 49.0 + lane_spacing, 49.0 + 2.0 * lane_spacing];
+                        let reqs: Vec<LabelCandidateRequest> = xs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| LabelCandidateRequest {
+                                id: format!("l{i}"),
+                                edge_id: format!("e{i}"),
+                                points: vec![[x, 110.0], [x, 110.0 + gap]],
+                                anchor: [x, 110.0 + gap * 0.5],
+                                width: label_w,
+                                height: label_h,
+                            })
+                            .collect();
+                        let segs: Vec<EdgeSegmentObstacle> = xs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| EdgeSegmentObstacle {
+                                edge_id: format!("e{i}"),
+                                p0: [x, 110.0],
+                                p1: [x, 110.0 + gap],
+                            })
+                            .collect();
+                        (obs, reqs, segs)
+                    };
+
+                    let placed = place_edge_labels(&requests, &obstacles, &segs, &cfg);
+                    let orient = if horizontal { "H" } else { "V" };
+                    for req in &requests {
+                        let rect = placed[&req.id];
+                        for obs in &obstacles {
+                            assert!(
+                                rects_clear_with_margin(rect, obs.rect, cfg.clearance),
+                                "{orient} gap={gap} w={label_w}: `{}` {:?} violates clearance vs `{}` {:?}",
+                                req.id,
+                                rect,
+                                obs.id,
+                                obs.rect
+                            );
+                        }
+                        for other in &requests {
+                            if other.id > req.id {
+                                assert!(
+                                    rects_clear_with_margin(rect, placed[&other.id], cfg.clearance),
+                                    "{orient} gap={gap} w={label_w}: `{}` {:?} overlaps `{}` {:?} (gap={:.2})",
+                                    req.id,
+                                    rect,
+                                    other.id,
+                                    placed[&other.id],
+                                    rect_gap(rect, placed[&other.id])
+                                );
+                            }
+                        }
+                        for seg in &segs {
+                            if seg.edge_id == req.edge_id {
+                                continue;
+                            }
+                            let hit = segment_rect_overlap_len(seg.p0, seg.p1, rect);
+                            assert!(
+                                hit.is_none(),
+                                "{orient} gap={gap} w={label_w}: `{}` {:?} overlaps foreign edge `{}` {:?}->{:?} (len={hit:?})",
+                                req.id,
+                                rect,
+                                seg.edge_id,
+                                seg.p0,
+                                seg.p1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn six_lane_parallel_bus_avoids_nodes_siblings_and_foreign_edges() {
+        let cfg = LabelerConfig {
+            clearance: 4.0,
+            canvas_bounds: None,
+        };
+        let label_w = 48.0;
+        let label_h = 19.0;
+        let lane_spacing = 8.0;
+
+        for horizontal in [true, false] {
+            for gap in [40.0_f64, 60.0, 140.0] {
+                let (obstacles, requests, segs) = if horizontal {
+                    let obs = vec![
+                        LabelObstacle {
+                            id: String::from("src"),
+                            rect: Rect2D::new(0.0, 10.0, 110.0, 100.0),
+                        },
+                        LabelObstacle {
+                            id: String::from("dst"),
+                            rect: Rect2D::new(110.0 + gap, 10.0, 220.0 + gap, 100.0),
+                        },
+                    ];
+                    let ys: Vec<f64> = (0..6).map(|i| 35.0 + (i as f64) * lane_spacing).collect();
+                    let reqs: Vec<LabelCandidateRequest> = ys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &y)| LabelCandidateRequest {
+                            id: format!("l{i}"),
+                            edge_id: format!("e{i}"),
+                            points: vec![[110.0, y], [110.0 + gap, y]],
+                            anchor: [110.0 + gap * 0.5, y],
+                            width: label_w,
+                            height: label_h,
+                        })
+                        .collect();
+                    let segs: Vec<EdgeSegmentObstacle> = ys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &y)| EdgeSegmentObstacle {
+                            edge_id: format!("e{i}"),
+                            p0: [110.0, y],
+                            p1: [110.0 + gap, y],
+                        })
+                        .collect();
+                    (obs, reqs, segs)
+                } else {
+                    let obs = vec![
+                        LabelObstacle {
+                            id: String::from("src"),
+                            rect: Rect2D::new(10.0, 0.0, 100.0, 110.0),
+                        },
+                        LabelObstacle {
+                            id: String::from("dst"),
+                            rect: Rect2D::new(10.0, 110.0 + gap, 100.0, 220.0 + gap),
+                        },
+                    ];
+                    let xs: Vec<f64> = (0..6).map(|i| 35.0 + (i as f64) * lane_spacing).collect();
+                    let reqs: Vec<LabelCandidateRequest> = xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| LabelCandidateRequest {
+                            id: format!("l{i}"),
+                            edge_id: format!("e{i}"),
+                            points: vec![[x, 110.0], [x, 110.0 + gap]],
+                            anchor: [x, 110.0 + gap * 0.5],
+                            width: label_w,
+                            height: label_h,
+                        })
+                        .collect();
+                    let segs: Vec<EdgeSegmentObstacle> = xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| EdgeSegmentObstacle {
+                            edge_id: format!("e{i}"),
+                            p0: [x, 110.0],
+                            p1: [x, 110.0 + gap],
+                        })
+                        .collect();
+                    (obs, reqs, segs)
+                };
+
+                let placed = place_edge_labels(&requests, &obstacles, &segs, &cfg);
+                let orient = if horizontal { "H" } else { "V" };
+                for req in &requests {
+                    let rect = placed[&req.id];
+                    for obs in &obstacles {
+                        assert!(
+                            rects_clear_with_margin(rect, obs.rect, cfg.clearance),
+                            "6-lane {orient} gap={gap}: `{}` {:?} violates node `{}` {:?}",
+                            req.id,
+                            rect,
+                            obs.id,
+                            obs.rect
+                        );
+                    }
+                    for other in &requests {
+                        if other.id > req.id {
+                            assert!(
+                                rects_clear_with_margin(rect, placed[&other.id], cfg.clearance),
+                                "6-lane {orient} gap={gap}: `{}` {:?} overlaps `{}` {:?}",
+                                req.id,
+                                rect,
+                                other.id,
+                                placed[&other.id]
+                            );
+                        }
+                    }
+                    for seg in &segs {
+                        if seg.edge_id == req.edge_id {
+                            continue;
+                        }
+                        let hit = segment_rect_overlap_len(seg.p0, seg.p1, rect);
+                        assert!(
+                            hit.is_none(),
+                            "6-lane {orient} gap={gap}: `{}` {:?} overlaps foreign edge `{}` (len={hit:?})",
+                            req.id,
+                            rect,
+                            seg.edge_id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_request_ids_are_order_independent() {
+        let cfg = LabelerConfig::default();
+        let req_a = LabelCandidateRequest {
+            id: String::from("dup"),
+            edge_id: String::from("e1"),
+            points: vec![[0.0, 0.0], [100.0, 0.0]],
+            anchor: [50.0, 0.0],
+            width: 30.0,
+            height: 16.0,
+        };
+        let req_b = LabelCandidateRequest {
+            id: String::from("dup"),
+            edge_id: String::from("e1"),
+            points: vec![[0.0, 20.0], [100.0, 20.0]],
+            anchor: [50.0, 0.0],
+            width: 30.0,
+            height: 16.0,
+        };
+        let p1 = place_edge_labels(&[req_a.clone(), req_b.clone()], &[], &[], &cfg);
+        let p2 = place_edge_labels(&[req_b, req_a], &[], &[], &cfg);
+        assert_eq!(p1, p2);
     }
 }

@@ -114,6 +114,69 @@ fn assert_no_node_piercing_segments(scene: &Scene2D, label: &str) {
     }
 }
 
+/// Returns `true` if the closed segment `[p0, p1]` intersects the closed rectangle `rect`.
+fn segment_intersects_rect(p0: [f64; 2], p1: [f64; 2], rect: Rect2D) -> bool {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let mut t_enter = 0.0_f64;
+    let mut t_exit = 1.0_f64;
+
+    if dx.abs() <= 1e-12 {
+        if p0[0] < rect.x0 || p0[0] > rect.x1 {
+            return false;
+        }
+    } else {
+        let inv = 1.0 / dx;
+        let t1 = (rect.x0 - p0[0]) * inv;
+        let t2 = (rect.x1 - p0[0]) * inv;
+        let (tmin, tmax) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        t_enter = t_enter.max(tmin);
+        t_exit = t_exit.min(tmax);
+        if t_enter > t_exit {
+            return false;
+        }
+    }
+
+    if dy.abs() <= 1e-12 {
+        if p0[1] < rect.y0 || p0[1] > rect.y1 {
+            return false;
+        }
+    } else {
+        let inv = 1.0 / dy;
+        let t1 = (rect.y0 - p0[1]) * inv;
+        let t2 = (rect.y1 - p0[1]) * inv;
+        let (tmin, tmax) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        t_enter = t_enter.max(tmin);
+        t_exit = t_exit.min(tmax);
+        if t_enter > t_exit {
+            return false;
+        }
+    }
+
+    t_exit >= t_enter
+}
+
+fn assert_no_label_foreign_edge_overlap(scene: &Scene2D, label: &str) {
+    for lbl in &scene.labels {
+        for edge in &scene.edges {
+            if lbl.owner_id == edge.id {
+                continue;
+            }
+            for win in edge.points.windows(2) {
+                assert!(
+                    !segment_intersects_rect(win[0], win[1], lbl.rect),
+                    "{label}: label `{}` {:?} overlaps foreign edge `{}` segment {:?}->{:?}",
+                    lbl.id,
+                    lbl.rect,
+                    edge.id,
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+    }
+}
+
 fn assert_no_label_collisions(scene: &Scene2D, label: &str) {
     for i in 0..scene.labels.len() {
         for j in (i + 1)..scene.labels.len() {
@@ -270,6 +333,34 @@ arrow(a.east -> b.west, id="e3", role="flow", label="metrics")
 
     assert_no_node_piercing_segments(&scene, "parallel_bus");
     assert_no_label_collisions(&scene, "parallel_bus");
+    assert_no_label_foreign_edge_overlap(&scene, "parallel_bus");
+
+    // Also verify tight 3-lane bus at gap=72 (default layered rank_gap).
+    let tight_src = r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+
+client = box("Client")
+api = box("API")
+arrow(client -> api, id="e1", role="flow", label="control")
+arrow(client -> api, id="e2", role="flow", label="telemetry")
+arrow(client -> api, id="e3", role="flow", label="metrics")
+"#;
+    let tight = compile_source(tight_src, &test_fonts(), CompileConfig::default())
+        .expect("tight 3-lane layered bus compiles");
+    assert_eq!(tight.exit_code(), ExitCode::Success);
+    assert!(
+        tight.report.is_clean(),
+        "tight 3-lane layered bus expected clean report, got errors={:?} warnings={:?}",
+        tight.report.errors,
+        tight.report.warnings
+    );
+    let tight_scene = tight.scene.expect("tight bus scene present");
+    assert_no_node_piercing_segments(&tight_scene, "parallel_bus_gap72");
+    assert_no_label_collisions(&tight_scene, "parallel_bus_gap72");
+    assert_no_label_foreign_edge_overlap(&tight_scene, "parallel_bus_gap72");
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +627,190 @@ arrow(a -> c, role="flow", label="forward")
     let tc = node_rect(&trio_scene, "c");
     assert!(tb.x1 <= ta.x0 + GEOM_EPS, "b must stay west of a");
     assert!(tc.x0 >= ta.x1 + GEOM_EPS, "c must stay east of a");
+}
+
+#[test]
+fn layered_layout_respects_hard_alignment_overrides_with_zero_collisions() {
+    let fonts = test_fonts();
+    let cases: &[(&str, &str)] = &[
+        (
+            "lr_align_x",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | align_x(a)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "lr_align_left",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | align_left(a)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "lr_align_right",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | align_right(a)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "lr_within_rank_align_y",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B")
+c = box("C") | align_y(b)
+arrow(a -> b)
+arrow(a -> c)
+"#,
+        ),
+        (
+            "tb_align_y",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A")
+b = box("B") | align_y(a)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "tb_align_top",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A")
+b = box("B") | align_top(a)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "tb_within_rank_align_x",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A")
+b = box("B")
+c = box("C") | align_x(b)
+arrow(a -> b)
+arrow(a -> c)
+"#,
+        ),
+        (
+            "lr_no_edge_align_y",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | align_y(a)
+"#,
+        ),
+        (
+            "lr_chain_align_x",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B")
+c = box("C") | align_x(a)
+arrow(a -> b)
+arrow(b -> c)
+"#,
+        ),
+        (
+            "zoned_lr_align_x",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+z = zone("Zone") {
+  a = box("A")
+  b = box("B") | align_x(a)
+  arrow(a -> b)
+}
+"#,
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let out = compile_source(src, &fonts, CompileConfig::default())
+            .unwrap_or_else(|e| panic!("{name} failed to compile: {e}"));
+        assert_eq!(
+            out.exit_code(),
+            ExitCode::Success,
+            "{name}: expected exit 0, got errors={:?} warnings={:?}",
+            out.report.errors,
+            out.report.warnings
+        );
+        assert!(
+            out.report.errors.is_empty(),
+            "{name}: expected 0 errors, got {:?}",
+            out.report.errors
+        );
+        let scene = out.scene.expect("scene present");
+        let ra = node_rect(&scene, "a");
+        let rb = node_rect(&scene, "b");
+        if name.ends_with("align_x") && !name.contains("chain") && !name.contains("within") {
+            let diff = ((ra.x0 + ra.x1) - (rb.x0 + rb.x1)).abs();
+            assert!(diff <= 1e-2, "{name}: align_x violated ({diff})");
+        } else if name.ends_with("align_left") {
+            assert!((ra.x0 - rb.x0).abs() <= 1e-2, "{name}: align_left violated");
+        } else if name.ends_with("align_right") {
+            assert!(
+                (ra.x1 - rb.x1).abs() <= 1e-2,
+                "{name}: align_right violated"
+            );
+        } else if name.ends_with("align_top") {
+            assert!((ra.y0 - rb.y0).abs() <= 1e-2, "{name}: align_top violated");
+        } else if name.ends_with("tb_align_y") || name.ends_with("no_edge_align_y") {
+            let diff = ((ra.y0 + ra.y1) - (rb.y0 + rb.y1)).abs();
+            assert!(diff <= 1e-2, "{name}: align_y violated ({diff})");
+        } else if name == "lr_within_rank_align_y" {
+            let rc = node_rect(&scene, "c");
+            let diff = ((rb.y0 + rb.y1) - (rc.y0 + rc.y1)).abs();
+            assert!(diff <= 1e-2, "{name}: align_y(b) violated ({diff})");
+        } else if name == "tb_within_rank_align_x" {
+            let rc = node_rect(&scene, "c");
+            let diff = ((rb.x0 + rb.x1) - (rc.x0 + rc.x1)).abs();
+            assert!(diff <= 1e-2, "{name}: align_x(b) violated ({diff})");
+        } else if name == "lr_chain_align_x" {
+            let rc = node_rect(&scene, "c");
+            let diff = ((ra.x0 + ra.x1) - (rc.x0 + rc.x1)).abs();
+            assert!(diff <= 1e-2, "{name}: chain align_x(a) violated ({diff})");
+        }
+        assert_no_node_piercing_segments(&scene, name);
+        assert_no_label_collisions(&scene, name);
+    }
 }
 
 // ---------------------------------------------------------------------------

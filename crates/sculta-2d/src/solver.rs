@@ -202,7 +202,7 @@ pub struct SolvedLayout {
     pub overflows: Vec<OverflowHint>,
 }
 
-/// Single irreducible conflicting statement from deletion-based MUS extraction.
+/// Single irreducible conflicting statement from QuickXplain MUS extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictStatement {
     /// Node identifier associated with the conflicting statement.
@@ -2002,6 +2002,8 @@ fn build_soft_rules(
             layout_seed,
             n_nodes,
             id_to_idx,
+            &input.constraints,
+            effective_parent,
             &has_horiz_pos,
             &has_vert_pos,
             &direct_dir_pairs,
@@ -2183,9 +2185,66 @@ fn compute_transitive_lt(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<BTreeSet<usi
     reach
 }
 
+/// Deterministically orders `row` by `class_primary_lt` on `scope_primary_align` roots,
+/// breaking ties by original position in `row`. Any remaining cycle members are appended
+/// in original order so ordering is total and deterministic.
+fn topo_order_row_by_class(
+    row: &mut Vec<usize>,
+    scope_primary_align: &mut UnionFind,
+    class_primary_lt: &[BTreeSet<usize>],
+) {
+    let len = row.len();
+    if len < 2 {
+        return;
+    }
+    let roots: Vec<usize> = row.iter().map(|&u| scope_primary_align.find(u)).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); len];
+    let mut indegree: Vec<usize> = vec![0; len];
+    for i in 0..len {
+        for j in 0..len {
+            if i == j || roots[i] == roots[j] {
+                continue;
+            }
+            if class_primary_lt[roots[i]].contains(&roots[j])
+                && !class_primary_lt[roots[j]].contains(&roots[i])
+            {
+                adj[i].push(j);
+                indegree[j] += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    let mut emitted = vec![false; len];
+    let mut ordered: Vec<usize> = Vec::with_capacity(len);
+    while let Some(pos) = ready.pop_first() {
+        emitted[pos] = true;
+        ordered.push(row[pos]);
+        for &next in &adj[pos] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    if ordered.len() < len {
+        for (idx, &node) in row.iter().enumerate() {
+            if !emitted[idx] {
+                ordered.push(node);
+            }
+        }
+    }
+    *row = ordered;
+}
+
 /// Emits soft layered rank and within-rank ordering hints strictly below `Strength::REQUIRED`
-/// and `STRENGTH_PREFERRED_GAP`, omitting any node whose hard primary constraints contradict
-/// the seeded rank ordering and registering seeded connectivity so Tier 3 does not double-stagger.
+/// and `STRENGTH_PREFERRED_GAP`, merging hard primary-aligned equivalence classes into their
+/// minimum rank, partitioning within-rank perpendicular-aligned rows, omitting any class
+/// whose hard primary constraints contradict the seeded rank ordering, and registering
+/// connectivity only for pairs where separation rules were actually emitted.
 #[expect(
     clippy::too_many_arguments,
     reason = "soft seed builder integrates directly with build_soft_rules axis state without extra wrapper structs"
@@ -2194,6 +2253,8 @@ fn apply_soft_layout_seed(
     seed: &SoftLayoutSeed,
     n_nodes: usize,
     id_to_idx: &BTreeMap<String, usize>,
+    constraints: &[SolverConstraint],
+    effective_parent: &[Option<usize>],
     has_horiz_pos: &[bool],
     has_vert_pos: &[bool],
     direct_dir_pairs: &BTreeSet<(usize, usize)>,
@@ -2216,13 +2277,35 @@ fn apply_soft_layout_seed(
     let x_lt = compute_transitive_lt(n_nodes, &x_lt_adj);
     let y_lt = compute_transitive_lt(n_nodes, &y_lt_adj);
 
+    let mut global_x_align = UnionFind::new(n_nodes);
+    let mut global_y_align = UnionFind::new(n_nodes);
+    for c in constraints {
+        let u = id_to_idx[&c.node_id];
+        let v = id_to_idx[constraint_target(&c.kind)];
+        match &c.kind {
+            ConstraintKind::AlignX { .. }
+            | ConstraintKind::AlignLeft { .. }
+            | ConstraintKind::AlignRight { .. } => {
+                global_x_align.union(u, v);
+            }
+            ConstraintKind::AlignY { .. }
+            | ConstraintKind::AlignTop { .. }
+            | ConstraintKind::AlignBottom { .. } => {
+                global_y_align.union(u, v);
+            }
+            _ => {}
+        }
+    }
+
     let (
         primary_lo,
         primary_hi,
         perp_lo,
         perp_hi,
-        primary_lt,
-        perp_lt,
+        global_primary_align,
+        global_perp_align,
+        global_primary_lt,
+        global_perp_lt,
         has_primary_pos,
         has_perp_pos,
     ) = match seed.dir {
@@ -2231,6 +2314,8 @@ fn apply_soft_layout_seed(
             VarAxis::Right,
             VarAxis::Top,
             VarAxis::Bottom,
+            &mut global_x_align,
+            &mut global_y_align,
             &x_lt,
             &y_lt,
             has_horiz_pos,
@@ -2241,6 +2326,8 @@ fn apply_soft_layout_seed(
             VarAxis::Bottom,
             VarAxis::Left,
             VarAxis::Right,
+            &mut global_y_align,
+            &mut global_x_align,
             &y_lt,
             &x_lt,
             has_vert_pos,
@@ -2248,7 +2335,15 @@ fn apply_soft_layout_seed(
         ),
     };
 
-    for (_scope_parent, layers) in &seed.scopes {
+    for (scope_parent, layers) in &seed.scopes {
+        let scope_parent_idx = match scope_parent {
+            None => None,
+            Some(pid) => match id_to_idx.get(pid) {
+                Some(&idx) => Some(idx),
+                None => continue,
+            },
+        };
+
         let mut resolved: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(layers.len());
         for (node_id, &(rank, order)) in layers {
             if let Some(&idx) = id_to_idx.get(node_id) {
@@ -2259,29 +2354,120 @@ fn apply_soft_layout_seed(
             continue;
         }
 
-        // Identify nodes whose explicit hard primary-axis constraints contradict the seeded
-        // rank direction so they are omitted from conflicting rank bounds with zero pushback.
-        let mut omitted: BTreeSet<usize> = BTreeSet::new();
-        for &(u, rank_u, _, _) in &resolved {
-            for &(v, rank_v, _, _) in &resolved {
-                if rank_u < rank_v && primary_lt[v].contains(&u) {
-                    if has_primary_pos[v] && !has_primary_pos[u] {
-                        omitted.insert(v);
-                    } else if has_primary_pos[u] && !has_primary_pos[v] {
-                        omitted.insert(u);
-                    } else {
-                        omitted.insert(v);
+        // Project global alignment equivalence classes onto direct children of this scope.
+        let mut scope_primary_align = UnionFind::new(n_nodes);
+        let mut scope_perp_align = UnionFind::new(n_nodes);
+        let mut primary_rep_by_global: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut perp_rep_by_global: BTreeMap<usize, usize> = BTreeMap::new();
+        for k in 0..n_nodes {
+            if let Some(child) = ancestor_under(k, scope_parent_idx, effective_parent) {
+                let pr = global_primary_align.find(k);
+                match primary_rep_by_global.get(&pr) {
+                    Some(&first) => scope_primary_align.union(first, child),
+                    None => {
+                        primary_rep_by_global.insert(pr, child);
+                    }
+                }
+                let qr = global_perp_align.find(k);
+                match perp_rep_by_global.get(&qr) {
+                    Some(&first) => scope_perp_align.union(first, child),
+                    None => {
+                        perp_rep_by_global.insert(qr, child);
                     }
                 }
             }
         }
 
-        let mut by_rank: BTreeMap<usize, Vec<(usize, usize, &str)>> = BTreeMap::new();
-        for (idx, rank, order, node_id) in resolved {
-            if omitted.contains(&idx) {
+        // Project global directional reachability onto direct children of this scope.
+        let mut scope_primary_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        let mut scope_perp_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for u in 0..n_nodes {
+            let Some(su) = ancestor_under(u, scope_parent_idx, effective_parent) else {
+                continue;
+            };
+            for &v in &global_primary_lt[u] {
+                if let Some(sv) = ancestor_under(v, scope_parent_idx, effective_parent)
+                    && su != sv
+                {
+                    scope_primary_lt_adj[su].push(sv);
+                }
+            }
+            for &v in &global_perp_lt[u] {
+                if let Some(sv) = ancestor_under(v, scope_parent_idx, effective_parent)
+                    && su != sv
+                {
+                    scope_perp_lt_adj[su].push(sv);
+                }
+            }
+        }
+        let scope_primary_lt = compute_transitive_lt(n_nodes, &scope_primary_lt_adj);
+        let scope_perp_lt = compute_transitive_lt(n_nodes, &scope_perp_lt_adj);
+
+        // Lift `scope_primary_lt` onto `scope_primary_align` equivalence-class roots.
+        let mut class_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for &(u, _, _, _) in &resolved {
+            let ru = scope_primary_align.find(u);
+            for &v in &scope_primary_lt[u] {
+                let rv = scope_primary_align.find(v);
+                if ru != rv {
+                    class_adj[ru].push(rv);
+                }
+            }
+        }
+        let class_primary_lt = compute_transitive_lt(n_nodes, &class_adj);
+
+        // Step 1: Merge each hard primary-alignment class into its minimum seeded rank.
+        let mut class_min_rank: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(idx, orig_rank, _, _) in &resolved {
+            let root = scope_primary_align.find(idx);
+            class_min_rank
+                .entry(root)
+                .and_modify(|r| {
+                    if orig_rank < *r {
+                        *r = orig_rank;
+                    }
+                })
+                .or_insert(orig_rank);
+        }
+        let merged: Vec<(usize, usize, usize, usize, &str)> = resolved
+            .iter()
+            .map(|&(idx, orig_rank, orig_order, node_id)| {
+                let root = scope_primary_align.find(idx);
+                (idx, class_min_rank[&root], orig_rank, orig_order, node_id)
+            })
+            .collect();
+
+        // Step 2: Identify alignment classes whose hard primary-axis constraints contradict
+        // the merged rank direction, propagating omission to the whole equivalence class.
+        let mut omitted_roots: BTreeSet<usize> = BTreeSet::new();
+        for &(u, rank_u, _, _, _) in &merged {
+            for &(v, rank_v, _, _, _) in &merged {
+                if rank_u < rank_v {
+                    let ru = scope_primary_align.find(u);
+                    let rv = scope_primary_align.find(v);
+                    if ru != rv && class_primary_lt[rv].contains(&ru) {
+                        let omit_root = if has_primary_pos[v] && !has_primary_pos[u] {
+                            rv
+                        } else if has_primary_pos[u] && !has_primary_pos[v] {
+                            ru
+                        } else {
+                            rv
+                        };
+                        omitted_roots.insert(omit_root);
+                    }
+                }
+            }
+        }
+
+        let mut by_rank: BTreeMap<usize, Vec<(usize, usize, usize, &str)>> = BTreeMap::new();
+        for (idx, merged_rank, orig_rank, orig_order, node_id) in merged {
+            if omitted_roots.contains(&scope_primary_align.find(idx)) {
                 continue;
             }
-            by_rank.entry(rank).or_default().push((order, idx, node_id));
+            by_rank
+                .entry(merged_rank)
+                .or_default()
+                .push((orig_rank, orig_order, idx, node_id));
         }
 
         let mut rank_entries: Vec<(VarRef, VarRef, usize)> = Vec::with_capacity(by_rank.len());
@@ -2290,8 +2476,24 @@ fn apply_soft_layout_seed(
             if members.is_empty() {
                 continue;
             }
-            members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
-            let node_indices: Vec<usize> = members.iter().map(|&(_, idx, _)| idx).collect();
+            members.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.3.cmp(b.3))
+            });
+            let node_indices: Vec<usize> = members.iter().map(|&(_, _, idx, _)| idx).collect();
+
+            let mut primary_class_counts: BTreeMap<usize, usize> = BTreeMap::new();
+            for &idx in &node_indices {
+                *primary_class_counts
+                    .entry(scope_primary_align.find(idx))
+                    .or_insert(0) += 1;
+            }
+
+            let mut perp_rows = partition_by_uf(&node_indices, &mut scope_perp_align);
+            for row in &mut perp_rows {
+                topo_order_row_by_class(row, &mut scope_primary_align, &class_primary_lt);
+            }
 
             // Allocate per-rank primary bounding variables (or reuse single node bounds).
             let (rank_min, rank_max) = if node_indices.len() == 1 {
@@ -2303,33 +2505,37 @@ fn apply_soft_layout_seed(
                 let hi_var = VarRef::Aux(*aux_count);
                 *aux_count += 1;
 
-                for &u in &node_indices {
-                    rules.push(LinearRule::diff(
-                        lo_var,
-                        VarRef::Node(u, primary_lo),
-                        RuleOp::Le,
-                        0.0,
-                        STRENGTH_SEED_SEP,
-                    ));
-                    rules.push(LinearRule::diff(
-                        hi_var,
-                        VarRef::Node(u, primary_hi),
-                        RuleOp::Ge,
-                        0.0,
-                        STRENGTH_SEED_SEP,
-                    ));
-                    let has_same_rank_primary_order = node_indices.iter().any(|&other| {
-                        other != u
-                            && (primary_lt[u].contains(&other) || primary_lt[other].contains(&u))
-                    });
-                    if !has_same_rank_primary_order {
+                for row in &perp_rows {
+                    for (pos_in_row, &u) in row.iter().enumerate() {
                         rules.push(LinearRule::diff(
-                            VarRef::Node(u, primary_lo),
                             lo_var,
-                            RuleOp::Eq,
+                            VarRef::Node(u, primary_lo),
+                            RuleOp::Le,
                             0.0,
-                            STRENGTH_SEED_ALIGN,
+                            STRENGTH_SEED_SEP,
                         ));
+                        rules.push(LinearRule::diff(
+                            hi_var,
+                            VarRef::Node(u, primary_hi),
+                            RuleOp::Ge,
+                            0.0,
+                            STRENGTH_SEED_SEP,
+                        ));
+                        let has_same_rank_primary_order = node_indices.iter().any(|&other| {
+                            other != u
+                                && (scope_primary_lt[u].contains(&other)
+                                    || scope_primary_lt[other].contains(&u))
+                        });
+                        let class_size = primary_class_counts[&scope_primary_align.find(u)];
+                        if pos_in_row == 0 && class_size == 1 && !has_same_rank_primary_order {
+                            rules.push(LinearRule::diff(
+                                VarRef::Node(u, primary_lo),
+                                lo_var,
+                                RuleOp::Eq,
+                                0.0,
+                                STRENGTH_SEED_ALIGN,
+                            ));
+                        }
                     }
                 }
                 rules.push(LinearRule::diff(
@@ -2342,57 +2548,110 @@ fn apply_soft_layout_seed(
                 (lo_var, hi_var)
             };
 
-            // Within-rank separation along the perpendicular axis.
-            let mut active_preds: Vec<usize> = Vec::new();
-            for &curr in &node_indices {
-                if let Some(&prev) = active_preds.last() {
-                    let skip_pair = direct_dir_pairs.contains(&ordered_pair(prev, curr))
-                        || perp_lt[curr].contains(&prev);
-                    if skip_pair {
-                        active_preds.push(curr);
-                    } else {
-                        rules.push(LinearRule::diff(
-                            VarRef::Node(curr, perp_lo),
-                            VarRef::Node(prev, perp_hi),
-                            RuleOp::Ge,
-                            seed.node_gap,
-                            STRENGTH_SEED_SEP,
-                        ));
-                        rules.push(LinearRule::diff(
-                            VarRef::Node(curr, perp_lo),
-                            VarRef::Node(prev, perp_hi),
-                            RuleOp::Eq,
-                            seed.node_gap,
-                            STRENGTH_SEED_EXACT,
-                        ));
-                        for &earlier in &active_preds[..active_preds.len() - 1] {
-                            if !direct_dir_pairs.contains(&ordered_pair(earlier, curr))
-                                && !perp_lt[curr].contains(&earlier)
-                            {
-                                rules.push(LinearRule::diff(
-                                    VarRef::Node(curr, perp_lo),
-                                    VarRef::Node(earlier, perp_hi),
-                                    RuleOp::Ge,
-                                    seed.node_gap,
-                                    STRENGTH_SEED_SEP,
-                                ));
+            // Within each perpendicular-aligned row, separate members along the primary axis.
+            for row in &perp_rows {
+                if row.len() < 2 {
+                    continue;
+                }
+                let mut active_row_preds: Vec<usize> = Vec::new();
+                for &curr in row {
+                    if let Some(&prev) = active_row_preds.last() {
+                        let skip_pair = direct_dir_pairs.contains(&ordered_pair(prev, curr))
+                            || scope_primary_lt[curr].contains(&prev)
+                            || scope_primary_align.find(prev) == scope_primary_align.find(curr);
+                        if skip_pair {
+                            active_row_preds.push(curr);
+                        } else {
+                            rules.push(LinearRule::diff(
+                                VarRef::Node(curr, primary_lo),
+                                VarRef::Node(prev, primary_hi),
+                                RuleOp::Ge,
+                                seed.node_gap,
+                                STRENGTH_SEED_SEP,
+                            ));
+                            rules.push(LinearRule::diff(
+                                VarRef::Node(curr, primary_lo),
+                                VarRef::Node(prev, primary_hi),
+                                RuleOp::Eq,
+                                seed.node_gap,
+                                STRENGTH_SEED_EXACT,
+                            ));
+                            x_edges.push((curr, prev));
+                            y_edges.push((curr, prev));
+                            for &earlier in &active_row_preds[..active_row_preds.len() - 1] {
+                                if !direct_dir_pairs.contains(&ordered_pair(earlier, curr))
+                                    && !scope_primary_lt[curr].contains(&earlier)
+                                    && scope_primary_align.find(earlier)
+                                        != scope_primary_align.find(curr)
+                                {
+                                    rules.push(LinearRule::diff(
+                                        VarRef::Node(curr, primary_lo),
+                                        VarRef::Node(earlier, primary_hi),
+                                        RuleOp::Ge,
+                                        seed.node_gap,
+                                        STRENGTH_SEED_SEP,
+                                    ));
+                                    x_edges.push((curr, earlier));
+                                    y_edges.push((curr, earlier));
+                                }
                             }
+                            active_row_preds.clear();
+                            active_row_preds.push(curr);
                         }
-                        active_preds.clear();
-                        active_preds.push(curr);
+                    } else {
+                        active_row_preds.push(curr);
                     }
-                } else {
-                    active_preds.push(curr);
                 }
             }
 
-            // Record seeded within-rank connectivity so Tier 3 does not double-stagger.
-            for win in node_indices.windows(2) {
-                x_edges.push((win[1], win[0]));
-                y_edges.push((win[1], win[0]));
+            // Across consecutive perpendicular rows, separate along the perpendicular axis.
+            let mut active_preds: Vec<usize> = Vec::new();
+            for row in &perp_rows {
+                if active_preds.is_empty() {
+                    active_preds = row.clone();
+                    continue;
+                }
+                let mut emitted_exact = false;
+                let mut retained_preds: Vec<usize> = Vec::new();
+                for &prev in active_preds.iter().rev() {
+                    let mut skipped_any = false;
+                    for &curr in row {
+                        let skip_pair = direct_dir_pairs.contains(&ordered_pair(prev, curr))
+                            || scope_perp_lt[curr].contains(&prev);
+                        if skip_pair {
+                            skipped_any = true;
+                        } else {
+                            rules.push(LinearRule::diff(
+                                VarRef::Node(curr, perp_lo),
+                                VarRef::Node(prev, perp_hi),
+                                RuleOp::Ge,
+                                seed.node_gap,
+                                STRENGTH_SEED_SEP,
+                            ));
+                            if !emitted_exact && curr == row[0] {
+                                rules.push(LinearRule::diff(
+                                    VarRef::Node(curr, perp_lo),
+                                    VarRef::Node(prev, perp_hi),
+                                    RuleOp::Eq,
+                                    seed.node_gap,
+                                    STRENGTH_SEED_EXACT,
+                                ));
+                                emitted_exact = true;
+                            }
+                            x_edges.push((curr, prev));
+                            y_edges.push((curr, prev));
+                        }
+                    }
+                    if skipped_any {
+                        retained_preds.push(prev);
+                    }
+                }
+                retained_preds.reverse();
+                retained_preds.extend(row.iter().copied());
+                active_preds = retained_preds;
             }
 
-            rank_entries.push((rank_min, rank_max, node_indices[0]));
+            rank_entries.push((rank_min, rank_max, perp_rows[0][0]));
         }
 
         // Consecutive rank separation along the primary axis + soft perpendicular alignment.
@@ -5364,5 +5623,353 @@ mod tests {
             solve_layout_with_seed(&base_input, Some(&bad_seed)),
             Err(SolverError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn soft_layout_seed_handles_hard_alignment_overrides_without_collisions() {
+        use std::collections::BTreeMap;
+
+        use super::{SoftLayoutSeed, SoftSeedDir, SolvedLayout, solve_layout_with_seed};
+
+        let assert_no_sibling_overlaps =
+            |label: &str, input: &SolverInput, layout: &SolvedLayout| {
+                for i in 0..input.nodes.len() {
+                    for j in (i + 1)..input.nodes.len() {
+                        let ni = &input.nodes[i];
+                        let nj = &input.nodes[j];
+                        if ni.parent_id == nj.parent_id && !ni.is_container && !nj.is_container {
+                            let ri = layout.rects[&ni.id];
+                            let rj = layout.rects[&nj.id];
+                            assert!(
+                                !rects_overlap(ri, rj),
+                                "{label}: `{}` {:?} overlaps `{}` {:?}",
+                                ni.id,
+                                ri,
+                                nj.id,
+                                rj
+                            );
+                        }
+                    }
+                }
+            };
+
+        let make_seed = |dir: SoftSeedDir, pairs: &[(&str, usize, usize)]| SoftLayoutSeed {
+            dir,
+            rank_gap: 72.0,
+            node_gap: 28.0,
+            scopes: vec![(
+                None,
+                pairs
+                    .iter()
+                    .map(|&(id, r, o)| (String::from(id), (r, o)))
+                    .collect::<BTreeMap<_, _>>(),
+            )],
+        };
+
+        // 1. Cross-rank primary alignments in LR & TB (align_x/left/right in LR, align_y/top/bottom in TB).
+        let primary_cases: Vec<(&str, SoftSeedDir, ConstraintKind)> = vec![
+            (
+                "lr_align_x",
+                SoftSeedDir::Lr,
+                ConstraintKind::AlignX {
+                    target: String::from("a"),
+                },
+            ),
+            (
+                "lr_align_left",
+                SoftSeedDir::Lr,
+                ConstraintKind::AlignLeft {
+                    target: String::from("a"),
+                },
+            ),
+            (
+                "lr_align_right",
+                SoftSeedDir::Lr,
+                ConstraintKind::AlignRight {
+                    target: String::from("a"),
+                },
+            ),
+            (
+                "tb_align_y",
+                SoftSeedDir::Tb,
+                ConstraintKind::AlignY {
+                    target: String::from("a"),
+                },
+            ),
+            (
+                "tb_align_top",
+                SoftSeedDir::Tb,
+                ConstraintKind::AlignTop {
+                    target: String::from("a"),
+                },
+            ),
+            (
+                "tb_align_bottom",
+                SoftSeedDir::Tb,
+                ConstraintKind::AlignBottom {
+                    target: String::from("a"),
+                },
+            ),
+        ];
+        for (label, dir, kind) in primary_cases {
+            let input = SolverInput {
+                nodes: vec![node("a", 80.0, 40.0, 1), node("b", 100.0, 40.0, 2)],
+                constraints: vec![constraint("b", kind, label, 2)],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 28.0,
+            };
+            let seed = make_seed(dir, &[("a", 0, 0), ("b", 1, 0)]);
+            let layout = solve_layout_with_seed(&input, Some(&seed))
+                .unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert_no_sibling_overlaps(label, &input, &layout);
+        }
+
+        // 2. Within-rank perpendicular alignments (no edge between pair, or siblings sharing rank).
+        for (label, dir, kind) in [
+            (
+                "lr_within_rank_align_y",
+                SoftSeedDir::Lr,
+                ConstraintKind::AlignY {
+                    target: String::from("a"),
+                },
+            ),
+            (
+                "tb_within_rank_align_x",
+                SoftSeedDir::Tb,
+                ConstraintKind::AlignX {
+                    target: String::from("a"),
+                },
+            ),
+        ] {
+            let input = SolverInput {
+                nodes: vec![node("a", 80.0, 40.0, 1), node("b", 90.0, 40.0, 2)],
+                constraints: vec![constraint("b", kind, label, 2)],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 28.0,
+            };
+            let seed = make_seed(dir, &[("a", 0, 0), ("b", 0, 1)]);
+            let layout = solve_layout_with_seed(&input, Some(&seed))
+                .unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert_no_sibling_overlaps(label, &input, &layout);
+        }
+
+        // 3. 3-node chain `a -> b -> c` with `c | align_x(a)` in LR: a & c stack vertically, b clears both.
+        let chain_input = SolverInput {
+            nodes: vec![
+                node("a", 80.0, 40.0, 1),
+                node("b", 80.0, 40.0, 2),
+                node("c", 100.0, 40.0, 3),
+            ],
+            constraints: vec![constraint(
+                "c",
+                ConstraintKind::AlignX {
+                    target: String::from("a"),
+                },
+                "c align_x a",
+                3,
+            )],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let chain_seed = make_seed(SoftSeedDir::Lr, &[("a", 0, 0), ("b", 1, 0), ("c", 2, 0)]);
+        let chain_layout =
+            solve_layout_with_seed(&chain_input, Some(&chain_seed)).expect("3-node chain solves");
+        assert_no_sibling_overlaps("chain_align_x", &chain_input, &chain_layout);
+        let ac_cx_diff = ((chain_layout.rects["a"].x0 + chain_layout.rects["a"].x1)
+            - (chain_layout.rects["c"].x0 + chain_layout.rects["c"].x1))
+            .abs();
+        assert!(
+            ac_cx_diff < 1e-3,
+            "a and c centers must align on X: {ac_cx_diff}"
+        );
+        let rank0_max_x = chain_layout.rects["a"].x1.max(chain_layout.rects["c"].x1);
+        assert!(chain_layout.rects["b"].x0 >= rank0_max_x + 72.0 - EPS);
+
+        // 4. Inside a container and cross-container alignment.
+        let mut z = node("z", 40.0, 40.0, 1);
+        z.is_container = true;
+        z.header_reserve = 28.0;
+        z.pad = 16.0;
+        let mut n1 = node("n1", 80.0, 40.0, 2);
+        n1.parent_id = Some(String::from("z"));
+        let mut n2 = node("n2", 80.0, 40.0, 3);
+        n2.parent_id = Some(String::from("z"));
+        let ext = node("ext", 80.0, 40.0, 4);
+        let zone_input = SolverInput {
+            nodes: vec![z, n1, n2, ext],
+            constraints: vec![
+                constraint(
+                    "n2",
+                    ConstraintKind::AlignX {
+                        target: String::from("n1"),
+                    },
+                    "n2 align_x n1",
+                    3,
+                ),
+                constraint(
+                    "ext",
+                    ConstraintKind::AlignX {
+                        target: String::from("n1"),
+                    },
+                    "ext align_x n1",
+                    4,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let zone_seed = SoftLayoutSeed {
+            dir: SoftSeedDir::Lr,
+            rank_gap: 72.0,
+            node_gap: 28.0,
+            scopes: vec![
+                (
+                    None,
+                    BTreeMap::from([(String::from("z"), (0, 0)), (String::from("ext"), (1, 0))]),
+                ),
+                (
+                    Some(String::from("z")),
+                    BTreeMap::from([(String::from("n1"), (0, 0)), (String::from("n2"), (1, 0))]),
+                ),
+            ],
+        };
+        let zone_layout =
+            solve_layout_with_seed(&zone_input, Some(&zone_seed)).expect("zoned align solves");
+        assert_no_sibling_overlaps("zoned_cross_align", &zone_input, &zone_layout);
+        assert!(!rects_overlap(
+            zone_layout.rects["z"],
+            zone_layout.rects["ext"]
+        ));
+    }
+
+    #[test]
+    fn soft_layout_seed_single_alignment_fuzz_400_cases() {
+        use std::collections::BTreeMap;
+
+        use super::{SoftLayoutSeed, SoftSeedDir, solve_layout_with_seed};
+
+        let mut rng: u64 = 20_261_220;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for case_idx in 0..400 {
+            let n_total = 3 + (next_u64() as usize % 10); // 3..=12
+            let n_zones = (next_u64() as usize % 3).min(n_total / 3); // 0..=2
+            let dir = if next_u64().is_multiple_of(2) {
+                SoftSeedDir::Lr
+            } else {
+                SoftSeedDir::Tb
+            };
+
+            let mut nodes = Vec::with_capacity(n_total);
+            let mut scope_members: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+            for z in 0..n_zones {
+                let id = format!("z{z}");
+                let mut spec = node(&id, 40.0, 40.0, (z + 1) as u32);
+                spec.is_container = true;
+                spec.header_reserve = 28.0;
+                spec.pad = 14.0;
+                nodes.push(spec);
+                scope_members.entry(None).or_default().push(id);
+            }
+            for i in n_zones..n_total {
+                let id = format!("n{i}");
+                let w = 60.0 + (next_u64() % 70) as f64;
+                let h = 32.0 + (next_u64() % 30) as f64;
+                let mut spec = node(&id, w, h, (i + 1) as u32);
+                let parent = if n_zones > 0 && next_u64().is_multiple_of(2) {
+                    Some(format!("z{}", next_u64() as usize % n_zones))
+                } else {
+                    None
+                };
+                spec.parent_id = parent.clone();
+                scope_members.entry(parent).or_default().push(id);
+                nodes.push(spec);
+            }
+
+            let mut scopes = Vec::new();
+            for (parent, members) in &scope_members {
+                let max_ranks = (members.len()).clamp(1, 4);
+                let mut layer_map = BTreeMap::new();
+                let mut rank_orders = vec![0usize; max_ranks];
+                for m in members {
+                    let r = next_u64() as usize % max_ranks;
+                    let o = rank_orders[r];
+                    rank_orders[r] += 1;
+                    layer_map.insert(m.clone(), (r, o));
+                }
+                scopes.push((parent.clone(), layer_map));
+            }
+
+            // Pick a single random alignment between two non-ancestor solid nodes.
+            let solid_ids: Vec<(String, Option<String>)> = nodes
+                .iter()
+                .filter(|n| !n.is_container)
+                .map(|n| (n.id.clone(), n.parent_id.clone()))
+                .collect();
+            let a_idx = next_u64() as usize % solid_ids.len();
+            let mut b_idx = next_u64() as usize % solid_ids.len();
+            if b_idx == a_idx {
+                b_idx = (a_idx + 1) % solid_ids.len();
+            }
+            let target = solid_ids[a_idx].0.clone();
+            let subj = solid_ids[b_idx].0.clone();
+            let kind = match next_u64() % 6 {
+                0 => ConstraintKind::AlignX { target },
+                1 => ConstraintKind::AlignY { target },
+                2 => ConstraintKind::AlignLeft { target },
+                3 => ConstraintKind::AlignRight { target },
+                4 => ConstraintKind::AlignTop { target },
+                _ => ConstraintKind::AlignBottom { target },
+            };
+
+            let input = SolverInput {
+                nodes,
+                constraints: vec![constraint(&subj, kind.clone(), "fuzz align", 99)],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 28.0,
+            };
+            let seed = SoftLayoutSeed {
+                dir,
+                rank_gap: 72.0,
+                node_gap: 28.0,
+                scopes,
+            };
+            let layout = solve_layout_with_seed(&input, Some(&seed))
+                .unwrap_or_else(|e| panic!("fuzz case {case_idx} failed: {e}"));
+
+            for i in 0..input.nodes.len() {
+                for j in (i + 1)..input.nodes.len() {
+                    let ni = &input.nodes[i];
+                    let nj = &input.nodes[j];
+                    if ni.parent_id == nj.parent_id {
+                        let ri = layout.rects[&ni.id];
+                        let rj = layout.rects[&nj.id];
+                        assert!(
+                            !rects_overlap(ri, rj),
+                            "fuzz case {case_idx} ({dir:?}, {subj} {kind:?}): `{}` {:?} overlaps `{}` {:?}",
+                            ni.id,
+                            ri,
+                            nj.id,
+                            rj
+                        );
+                    }
+                }
+            }
+        }
     }
 }
