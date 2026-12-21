@@ -13,7 +13,7 @@ pub struct Program {
 /// Top-level or container-scoped statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Stmt {
-    /// File-level directive (`pack`, `units`, `theme`, `canvas`).
+    /// File-level directive (`pack`, `units`, `theme`, `canvas`, `layout`).
     Directive(Directive),
     /// Named entity declaration (`id = callee(...) | pipe(...) { ... }`).
     Decl(Decl),
@@ -26,7 +26,7 @@ pub enum Stmt {
 /// File-level directive statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Directive {
-    /// Directive name (`pack`, `units`, `theme`, or `canvas`).
+    /// Directive name (`pack`, `units`, `theme`, `canvas`, or `layout`).
     pub name: String,
     /// Positional and named directive arguments.
     pub args: Vec<Arg>,

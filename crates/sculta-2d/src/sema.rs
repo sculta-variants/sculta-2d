@@ -74,6 +74,53 @@ pub enum FlushSide {
     South,
 }
 
+/// Layout arrangement mode selected by the top-level `layout(...)` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    /// Manual coordinate placement governed strictly by pipe constraints.
+    #[default]
+    Manual,
+    /// Layered Sugiyama auto-arrangement seeded beneath explicit pipe constraints.
+    Layered,
+}
+
+/// Flow direction for layered auto-arrangement (`layout(dir=...)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutDir {
+    /// Left-to-right rank progression.
+    #[default]
+    Lr,
+    /// Top-to-bottom rank progression.
+    Tb,
+}
+
+/// Validated `layout(...)` directive settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct LayoutDirective {
+    /// Manual or layered auto-arrangement mode.
+    pub mode: LayoutMode,
+    /// Rank progression direction (`lr` or `tb`).
+    pub dir: LayoutDir,
+    /// Separation between adjacent ranks (finite, `>= 0`, `<= MAX_LAYOUT_COORD`).
+    pub rank_gap: f64,
+    /// Separation between sibling nodes within a rank (finite, `>= 0`, `<= MAX_LAYOUT_COORD`).
+    pub node_gap: f64,
+}
+
+impl Default for LayoutDirective {
+    fn default() -> Self {
+        Self {
+            mode: LayoutMode::Manual,
+            dir: LayoutDir::Lr,
+            rank_gap: 72.0,
+            node_gap: 36.0,
+        }
+    }
+}
+
 /// Validated, flat-namespace diagram ready for layout solving and routing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedDiagram {
@@ -89,6 +136,8 @@ pub struct ResolvedDiagram {
     pub canvas_h: Option<f64>,
     /// Optional outer canvas padding override.
     pub canvas_pad: Option<f64>,
+    /// Top-level layout arrangement settings.
+    pub layout: LayoutDirective,
     /// All resolved nodes and containers.
     pub nodes: Vec<ResolvedNode>,
     /// All resolved relational and containment constraints.
@@ -294,6 +343,7 @@ struct SemaState {
     canvas_w: Option<f64>,
     canvas_h: Option<f64>,
     canvas_pad: Option<f64>,
+    layout: Option<LayoutDirective>,
 
     claimed_ids: BTreeSet<String>,
     next_callout_num: usize,
@@ -316,6 +366,7 @@ impl SemaState {
             canvas_w: None,
             canvas_h: None,
             canvas_pad: None,
+            layout: None,
             claimed_ids: BTreeSet::new(),
             next_callout_num: 1,
             next_edge_num: 1,
@@ -508,6 +559,13 @@ impl SemaState {
                         }
                     }
                 }
+                Ok(())
+            }
+            "layout" => {
+                if self.layout.is_some() {
+                    return Err(SemaError::new("duplicate 'layout' directive", dir.span));
+                }
+                self.layout = Some(parse_layout_directive(dir)?);
                 Ok(())
             }
             other => Err(SemaError::new(
@@ -1095,6 +1153,83 @@ fn expect_single_str_arg(dir: &Directive) -> Result<String, SemaError> {
     expect_str(&arg.value, &dir.name, arg.span)
 }
 
+fn parse_layout_mode(val: &Value, span: SourceSpan) -> Result<LayoutMode, SemaError> {
+    let raw = expect_str(val, "mode", span)?;
+    match raw.as_str() {
+        "manual" => Ok(LayoutMode::Manual),
+        "layered" => Ok(LayoutMode::Layered),
+        other => Err(SemaError::new(
+            format!("unknown layout mode '{other}'; expected \"manual\" or \"layered\""),
+            span,
+        )),
+    }
+}
+
+fn parse_layout_dir(val: &Value, span: SourceSpan) -> Result<LayoutDir, SemaError> {
+    let raw = expect_str(val, "dir", span)?;
+    match raw.as_str() {
+        "lr" => Ok(LayoutDir::Lr),
+        "tb" => Ok(LayoutDir::Tb),
+        other => Err(SemaError::new(
+            format!("unknown layout dir '{other}'; expected \"lr\" or \"tb\""),
+            span,
+        )),
+    }
+}
+
+fn parse_layout_directive(dir: &Directive) -> Result<LayoutDirective, SemaError> {
+    let mut layout = LayoutDirective::default();
+    let mut seen = BTreeSet::new();
+    let mut saw_positional = false;
+
+    for arg in &dir.args {
+        match arg.name.as_deref() {
+            None => {
+                if saw_positional {
+                    return Err(SemaError::new(
+                        "layout() accepts at most one positional argument (mode)",
+                        arg.span,
+                    ));
+                }
+                if !seen.insert(String::from("mode")) {
+                    return Err(SemaError::new(
+                        "duplicate argument 'mode' in layout()",
+                        arg.span,
+                    ));
+                }
+                saw_positional = true;
+                layout.mode = parse_layout_mode(&arg.value, arg.span)?;
+            }
+            Some(name) => {
+                if !seen.insert(name.to_owned()) {
+                    return Err(SemaError::new(
+                        format!("duplicate argument '{name}' in layout()"),
+                        arg.span,
+                    ));
+                }
+                match name {
+                    "mode" => layout.mode = parse_layout_mode(&arg.value, arg.span)?,
+                    "dir" => layout.dir = parse_layout_dir(&arg.value, arg.span)?,
+                    "rank_gap" => {
+                        layout.rank_gap = expect_bounded_nonneg(&arg.value, "rank_gap", arg.span)?
+                    }
+                    "node_gap" => {
+                        layout.node_gap = expect_bounded_nonneg(&arg.value, "node_gap", arg.span)?
+                    }
+                    other => {
+                        return Err(SemaError::new(
+                            format!("unknown argument '{other}' in layout()"),
+                            arg.span,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(layout)
+}
+
 fn expect_target_arg(pipe: &PipeCall) -> Result<(String, &[Arg]), SemaError> {
     let Some(first) = pipe.args.first() else {
         return Err(SemaError::new(
@@ -1391,6 +1526,7 @@ pub fn analyze(program: &Program) -> Result<ResolvedDiagram, SemaError> {
         canvas_w: state.canvas_w,
         canvas_h: state.canvas_h,
         canvas_pad: state.canvas_pad,
+        layout: state.layout.unwrap_or_default(),
         nodes: state.nodes,
         constraints,
         edges: resolved_edges.edges,
@@ -1407,7 +1543,9 @@ mod tests {
 
     use sculta_scene2d::{EdgeRole, NodeKind, StrokeStyle, ThemeId};
 
-    use super::{ConstraintOp, FlushSide, SemaError, analyze};
+    use super::{
+        ConstraintOp, FlushSide, LayoutDir, LayoutDirective, LayoutMode, SemaError, analyze,
+    };
     use crate::parser::parse;
 
     fn must_analyze(src: &str) -> super::ResolvedDiagram {
@@ -1432,6 +1570,15 @@ route(a.east -> b.west, role="flow", style="dashed", bidirectional=true, label="
         assert_eq!(diag.pack, "figure");
         assert_eq!(diag.units, "px");
         assert_eq!(diag.theme, ThemeId::CleanLight);
+        assert_eq!(
+            diag.layout,
+            LayoutDirective {
+                mode: LayoutMode::Manual,
+                dir: LayoutDir::Lr,
+                rank_gap: 72.0,
+                node_gap: 36.0,
+            }
+        );
         assert_eq!(diag.nodes.len(), 3);
         assert_eq!(
             diag.declared_node_ids,
@@ -1800,5 +1947,133 @@ b = box("B") | east_of(a, gap=1000000000000000000)
                 }))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn layout_directive_accepts_valid_positional_and_named_forms() {
+        let diag_default = must_analyze(r#"a = box("A")"#);
+        assert_eq!(diag_default.layout, LayoutDirective::default());
+        assert_eq!(diag_default.layout.mode, LayoutMode::Manual);
+        assert_eq!(diag_default.layout.dir, LayoutDir::Lr);
+        assert_eq!(diag_default.layout.rank_gap, 72.0);
+        assert_eq!(diag_default.layout.node_gap, 36.0);
+
+        let diag_empty = must_analyze("layout()");
+        assert_eq!(diag_empty.layout, LayoutDirective::default());
+
+        let diag_pos = must_analyze(r#"layout("layered", dir="tb", rank_gap=96, node_gap=40)"#);
+        assert_eq!(
+            diag_pos.layout,
+            LayoutDirective {
+                mode: LayoutMode::Layered,
+                dir: LayoutDir::Tb,
+                rank_gap: 96.0,
+                node_gap: 40.0,
+            }
+        );
+
+        let diag_named =
+            must_analyze(r#"layout(mode="layered", dir="lr", rank_gap=0, node_gap=12)"#);
+        assert_eq!(
+            diag_named.layout,
+            LayoutDirective {
+                mode: LayoutMode::Layered,
+                dir: LayoutDir::Lr,
+                rank_gap: 0.0,
+                node_gap: 12.0,
+            }
+        );
+    }
+
+    #[test]
+    fn layout_directive_rejects_invalid_duplicate_nested_and_out_of_range_args() {
+        assert!(
+            must_fail("layout(\"manual\")\nlayout(\"layered\")")
+                .message
+                .contains("duplicate 'layout'")
+        );
+        assert!(
+            must_fail("z = zone(\"Z\") { layout(\"layered\") }")
+                .message
+                .contains("top level")
+        );
+        assert!(
+            must_fail("layout(\"layered\", mode=\"manual\")")
+                .message
+                .contains("duplicate argument 'mode'")
+        );
+        assert!(
+            must_fail("layout(mode=\"manual\", \"layered\")")
+                .message
+                .contains("duplicate argument 'mode'")
+        );
+        assert!(
+            must_fail("layout(\"manual\", \"layered\")")
+                .message
+                .contains("at most one positional argument")
+        );
+        assert!(
+            must_fail("layout(\"force\")")
+                .message
+                .contains("unknown layout mode 'force'")
+        );
+        assert!(
+            must_fail("layout(\"layered\", dir=\"rl\")")
+                .message
+                .contains("unknown layout dir 'rl'")
+        );
+        assert!(
+            must_fail("layout(\"layered\", bogus=1)")
+                .message
+                .contains("unknown argument 'bogus'")
+        );
+        assert!(
+            must_fail("layout(mode=123)")
+                .message
+                .contains("must be a string")
+        );
+        assert!(
+            must_fail("layout(dir=true)")
+                .message
+                .contains("must be a string")
+        );
+        assert!(
+            must_fail("layout(rank_gap=-1)")
+                .message
+                .contains("finite number >= 0")
+        );
+        assert!(
+            must_fail("layout(node_gap=-0.5)")
+                .message
+                .contains("finite number >= 0")
+        );
+        assert!(
+            must_fail("layout(rank_gap=10000000000)")
+                .message
+                .contains("<=")
+        );
+        assert!(
+            must_fail("layout(node_gap=10000000000)")
+                .message
+                .contains("<=")
+        );
+        assert!(
+            must_fail("layout(rank_gap=\"wide\")")
+                .message
+                .contains("must be a number")
+        );
+
+        for nonfinite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut prog = parse("layout(rank_gap=0)").expect("base layout parses");
+            let crate::ast::Stmt::Directive(dir) = &mut prog.stmts[0] else {
+                panic!("expected directive");
+            };
+            dir.args[0].value = crate::ast::Value::Number(nonfinite);
+            let err = analyze(&prog).expect_err("non-finite rank_gap must fail");
+            assert!(
+                err.message.contains("finite number >= 0"),
+                "unexpected error for {nonfinite}: {err}"
+            );
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod fonts;
 pub mod ir;
+pub mod labeler;
 pub mod lint;
 pub mod provenance;
 pub mod render;
@@ -9,6 +10,9 @@ pub mod theme;
 
 pub use fonts::{FontError, FontRegistry, TextLayout, TextMeasurer, TextMetrics};
 pub use ir::{EdgeRole, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, StrokeStyle};
+pub use labeler::{
+    EdgeSegmentObstacle, LabelCandidateRequest, LabelObstacle, LabelerConfig, place_edge_labels,
+};
 pub use lint::{hard_inner_bounds, is_supported_units, lint_scene, repel_points_rstar};
 pub use provenance::{SourceProvenance, SourceSpan};
 pub use render::{RenderError, build_sculta_meta, render_png_proof, render_svg};

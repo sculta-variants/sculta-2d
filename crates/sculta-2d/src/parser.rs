@@ -193,14 +193,14 @@ impl<'a> Parser<'a> {
                 block_depth,
             )?)),
             TokenKind::LParen => match head.as_str() {
-                "pack" | "units" | "theme" | "canvas" => Ok(Stmt::Directive(
+                "pack" | "units" | "theme" | "canvas" | "layout" => Ok(Stmt::Directive(
                     self.parse_directive_rest(head, start_span)?,
                 )),
                 "route" | "arrow" => Ok(Stmt::Edge(self.parse_edge_stmt_rest(head, start_span)?)),
                 "callout" => Ok(Stmt::Callout(self.parse_callout_stmt_rest(start_span)?)),
                 _ => Err(ParseError {
                     message: format!(
-                        "unknown statement '{head}'; expected directive (pack, units, theme, canvas), edge (route, arrow), callout, or declaration 'id = ...'"
+                        "unknown statement '{head}'; expected directive (pack, units, theme, canvas, layout), edge (route, arrow), callout, or declaration 'id = ...'"
                     ),
                     span: start_span,
                 }),
@@ -672,5 +672,39 @@ callout("Note", dashed=true)
             assert!(d.args[0].name.is_none());
             assert_eq!(d.args[0].value, Value::Ident(String::from("lbl")));
         }
+    }
+
+    #[test]
+    fn parses_layout_directive_forms() {
+        let prog = parse(
+            r#"
+layout("layered", dir="tb", rank_gap=96, node_gap=40)
+layout("manual")
+"#,
+        )
+        .expect("layout directives should parse");
+        assert_eq!(prog.stmts.len(), 2);
+
+        let Stmt::Directive(full) = &prog.stmts[0] else {
+            panic!("expected layout directive");
+        };
+        assert_eq!(full.name, "layout");
+        assert_eq!(full.args.len(), 4);
+        assert!(full.args[0].name.is_none());
+        assert_eq!(full.args[0].value, Value::Str(String::from("layered")));
+        assert_eq!(full.args[1].name.as_deref(), Some("dir"));
+        assert_eq!(full.args[1].value, Value::Str(String::from("tb")));
+        assert_eq!(full.args[2].name.as_deref(), Some("rank_gap"));
+        assert_eq!(full.args[2].value, Value::Number(96.0));
+        assert_eq!(full.args[3].name.as_deref(), Some("node_gap"));
+        assert_eq!(full.args[3].value, Value::Number(40.0));
+
+        let Stmt::Directive(bare) = &prog.stmts[1] else {
+            panic!("expected bare layout directive");
+        };
+        assert_eq!(bare.name, "layout");
+        assert_eq!(bare.args.len(), 1);
+        assert!(bare.args[0].name.is_none());
+        assert_eq!(bare.args[0].value, Value::Str(String::from("manual")));
     }
 }

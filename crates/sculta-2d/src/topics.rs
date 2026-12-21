@@ -18,7 +18,7 @@ pub const AVAILABLE_TOPICS: &[&str] = &[
 const GRAMMAR_EBNF: &str = "\
 program = stmt* EOF
 stmt = directive | decl | edge | callout
-directive = (pack|units|theme|canvas)(args?)
+directive = (pack|units|theme|canvas|layout)(args?)
 decl = ID = expr pipe* | ID = (zone|group)(args?) pipe* { stmt* }
 pipe = | ID(args?)
 edge = (route|arrow)(endpoint -> endpoint (, named)*)
@@ -177,7 +177,8 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "pack": "pack(\"figure\") (arch/plan/cad2d/wire deferred to Phase 2.3)",
                 "units": "units(\"px\" | \"pt\")",
                 "theme": "theme(\"clean-light\" | \"clean-dark\" | \"blueprint\")",
-                "canvas": "canvas(w=NUM, h=NUM, pad=NUM)"
+                "canvas": "canvas(w=NUM, h=NUM, pad=NUM)",
+                "layout": "layout(\"manual\"|\"layered\", dir=\"lr\"|\"tb\", rank_gap=NUM, node_gap=NUM)"
             },
             "entities": {
                 "kinds": ["box", "node", "group", "zone", "callout"],
@@ -212,7 +213,7 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "strict_false": "Exits 0 with warnings/errors when a solved scene exists; still exits 3 when OVERCONSTRAINED yields no scene."
             },
             "layer_1_errors": [
-                { "code": "OVERCONSTRAINED", "detail": "Exact deletion-based QuickXplain MUS conflicting source lines; no scene emitted." },
+                { "code": "OVERCONSTRAINED", "detail": "Exact QuickXplain MUS conflicting source lines; no scene emitted." },
                 { "code": "COLLISION", "detail": "Sibling node-on-node, label-on-label, or label-on-unrelated-node overlap." },
                 { "code": "CLIPPING", "detail": "Node, edge, or label extending outside canvas safe bounds or non-finite geometry." },
                 { "code": "OVERFLOW", "detail": "Explicit fixed w/h smaller than measured glyph minimum bounds." },
@@ -323,5 +324,27 @@ mod tests {
             );
             assert!(out.scene.is_some(), "recipe `{name}` must yield a scene");
         }
+    }
+
+    #[test]
+    fn primitives_documents_layout_and_lints_aligns_quickxplain_wording() {
+        let primitives = topic_reference("primitives").expect("primitives topic");
+        assert!(
+            primitives["directives"]["layout"]
+                .as_str()
+                .is_some_and(|s| s.contains("layout(\"manual\"|\"layered\"")),
+            "primitives.directives.layout missing or malformed: {primitives}"
+        );
+
+        let lints = topic_reference("lints").expect("lints topic");
+        let overconstrained_detail = lints["layer_1_errors"]
+            .as_array()
+            .expect("layer_1_errors array")
+            .iter()
+            .find(|e| e["code"] == "OVERCONSTRAINED")
+            .and_then(|e| e["detail"].as_str())
+            .expect("OVERCONSTRAINED detail");
+        assert!(overconstrained_detail.contains("Exact QuickXplain MUS"));
+        assert!(!overconstrained_detail.contains("deletion-based"));
     }
 }
