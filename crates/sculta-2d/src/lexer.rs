@@ -220,10 +220,6 @@ impl<'a> Lexer<'a> {
                             self.advance_char();
                             value.push('\t');
                         }
-                        'r' => {
-                            self.advance_char();
-                            value.push('\r');
-                        }
                         '\\' => {
                             self.advance_char();
                             value.push('\\');
@@ -604,16 +600,19 @@ mod tests {
 
     #[test]
     fn decodes_valid_string_escapes() {
-        let src = r#""a\"b\nc\td\re\\f""#;
+        let src = r#""a\"b\nc\td\\f""#;
         let tokens = must_lex(src);
         assert_eq!(
             tokens[0].kind,
-            TokenKind::StringLit(String::from("a\"b\nc\td\re\\f"))
+            TokenKind::StringLit(String::from("a\"b\nc\td\\f"))
         );
     }
 
     #[test]
     fn rejects_invalid_strings_and_numbers() {
+        let err = must_fail(r#""a\rb""#);
+        assert!(err.message.contains("unknown escape"));
+
         let err = must_fail(r#""bad\x""#);
         assert!(err.message.contains("unknown escape"));
 

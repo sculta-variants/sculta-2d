@@ -107,13 +107,6 @@ impl<'a> Parser<'a> {
             .unwrap_or_else(|| unreachable!("tokenize always appends Eof"))
     }
 
-    fn peek_next(&self) -> &Token {
-        self.tokens
-            .get(self.pos + 1)
-            .or_else(|| self.tokens.last())
-            .unwrap_or_else(|| unreachable!("tokenize always appends Eof"))
-    }
-
     fn advance(&mut self) -> Token {
         let tok = self.current().clone();
         if !matches!(tok.kind, TokenKind::Eof) {
@@ -187,23 +180,29 @@ impl<'a> Parser<'a> {
                 span: cur.span,
             });
         };
+        let start_span = cur.span;
+        self.advance();
 
-        let next = self.peek_next().clone();
+        let next = self.current().clone();
         self.ensure_not_reserved(&next)?;
 
         match next.kind {
-            TokenKind::Equals => Ok(Stmt::Decl(self.parse_decl(block_depth)?)),
+            TokenKind::Equals => Ok(Stmt::Decl(self.parse_decl_rest(
+                head,
+                start_span,
+                block_depth,
+            )?)),
             TokenKind::LParen => match head.as_str() {
-                "pack" | "units" | "theme" | "canvas" => {
-                    Ok(Stmt::Directive(self.parse_directive()?))
-                }
-                "route" | "arrow" => Ok(Stmt::Edge(self.parse_edge_stmt()?)),
-                "callout" => Ok(Stmt::Callout(self.parse_callout_stmt()?)),
+                "pack" | "units" | "theme" | "canvas" => Ok(Stmt::Directive(
+                    self.parse_directive_rest(head, start_span)?,
+                )),
+                "route" | "arrow" => Ok(Stmt::Edge(self.parse_edge_stmt_rest(head, start_span)?)),
+                "callout" => Ok(Stmt::Callout(self.parse_callout_stmt_rest(start_span)?)),
                 _ => Err(ParseError {
                     message: format!(
                         "unknown statement '{head}'; expected directive (pack, units, theme, canvas), edge (route, arrow), callout, or declaration 'id = ...'"
                     ),
-                    span: cur.span,
+                    span: start_span,
                 }),
             },
             _ => Err(ParseError {
@@ -216,8 +215,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_directive(&mut self) -> Result<Directive, ParseError> {
-        let (name, start_span) = self.expect_ident("directive name")?;
+    fn parse_directive_rest(
+        &mut self,
+        name: String,
+        start_span: SourceSpan,
+    ) -> Result<Directive, ParseError> {
         let (args, end_span) = self.parse_paren_arg_list()?;
         Ok(Directive {
             name,
@@ -227,8 +229,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_decl(&mut self, block_depth: usize) -> Result<Decl, ParseError> {
-        let (id, start_span) = self.expect_ident("declaration identifier")?;
+    fn parse_decl_rest(
+        &mut self,
+        id: String,
+        start_span: SourceSpan,
+        block_depth: usize,
+    ) -> Result<Decl, ParseError> {
         self.expect_kind(&TokenKind::Equals, "'='")?;
         let (callee, _) = self.expect_ident("entity constructor name")?;
         let (args, mut end_span) = self.parse_paren_arg_list()?;
@@ -284,8 +290,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_callout_stmt(&mut self) -> Result<CalloutStmt, ParseError> {
-        let (_, start_span) = self.expect_ident("'callout'")?;
+    fn parse_callout_stmt_rest(
+        &mut self,
+        start_span: SourceSpan,
+    ) -> Result<CalloutStmt, ParseError> {
         let (args, mut end_span) = self.parse_paren_arg_list()?;
         let pipes = self.parse_pipe_chain()?;
         if let Some(last) = pipes.last() {
@@ -315,8 +323,11 @@ impl<'a> Parser<'a> {
         Ok(pipes)
     }
 
-    fn parse_edge_stmt(&mut self) -> Result<EdgeStmt, ParseError> {
-        let (callee, start_span) = self.expect_ident("edge statement")?;
+    fn parse_edge_stmt_rest(
+        &mut self,
+        callee: String,
+        start_span: SourceSpan,
+    ) -> Result<EdgeStmt, ParseError> {
         self.expect_kind(&TokenKind::LParen, "'('")?;
         let source = self.parse_endpoint()?;
         self.expect_kind(&TokenKind::Arrow, "'->'")?;
@@ -325,9 +336,6 @@ impl<'a> Parser<'a> {
         let mut named_args = Vec::new();
         while matches!(self.current().kind, TokenKind::Comma) {
             self.advance();
-            if matches!(self.current().kind, TokenKind::RParen) {
-                break;
-            }
             let (arg_name, arg_start) = self.expect_ident("named edge argument")?;
             self.expect_kind(&TokenKind::Equals, "'='")?;
             let (value, arg_end) = self.parse_value(0)?;
@@ -381,16 +389,23 @@ impl<'a> Parser<'a> {
             let cur = self.current().clone();
             self.ensure_not_reserved(&cur)?;
 
-            let arg = if matches!(cur.kind, TokenKind::Ident(_))
-                && matches!(self.peek_next().kind, TokenKind::Equals)
-            {
-                let (name, arg_start) = self.expect_ident("argument name")?;
-                self.expect_kind(&TokenKind::Equals, "'='")?;
-                let (value, arg_end) = self.parse_value(0)?;
-                Arg {
-                    name: Some(name),
-                    value,
-                    span: span_union(arg_start, arg_end),
+            let arg = if let TokenKind::Ident(ident) = cur.kind {
+                let start_span = cur.span;
+                self.advance();
+                if matches!(self.current().kind, TokenKind::Equals) {
+                    self.advance();
+                    let (value, arg_end) = self.parse_value(0)?;
+                    Arg {
+                        name: Some(ident),
+                        value,
+                        span: span_union(start_span, arg_end),
+                    }
+                } else {
+                    Arg {
+                        name: None,
+                        value: Value::Ident(ident),
+                        span: start_span,
+                    }
                 }
             } else {
                 let (value, span) = self.parse_value(0)?;
@@ -503,7 +518,7 @@ core = zone("Core", pad=16,) {
 }
 
 callout("Watch latency",) | north_of(core, gap=12,)
-route(api.east -> worker.west, role="flow", label="jobs",)
+route(api.east -> worker.west, role="flow", label="jobs")
 "#;
         let prog = parse(src).expect("expected valid program");
         assert_eq!(prog.stmts.len(), 7);
@@ -621,5 +636,41 @@ route(api.east -> worker.west, role="flow", label="jobs",)
         );
         let err = must_fail(&too_deep);
         assert!(err.message.contains("list nesting depth"));
+    }
+
+    #[test]
+    fn rejects_trailing_comma_in_edge_statement() {
+        let err = must_fail("route(a->b,)");
+        assert!(
+            err.message.contains("named edge argument"),
+            "unexpected error for trailing comma: {}",
+            err.message
+        );
+
+        let err = must_fail(r#"route(a->b, label="x",)"#);
+        assert!(
+            err.message.contains("named edge argument"),
+            "unexpected error for trailing comma after named arg: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn parses_left_factored_callout_and_ident_args() {
+        let prog = parse(
+            r#"
+callout = box(lbl)
+callout("Note", dashed=true)
+"#,
+        )
+        .expect("left-factored LL(1) constructs should parse");
+        assert_eq!(prog.stmts.len(), 2);
+        assert!(matches!(&prog.stmts[0], Stmt::Decl(d) if d.id == "callout"));
+        assert!(matches!(&prog.stmts[1], Stmt::Callout(_)));
+        if let Stmt::Decl(d) = &prog.stmts[0] {
+            assert_eq!(d.args.len(), 1);
+            assert!(d.args[0].name.is_none());
+            assert_eq!(d.args[0].value, Value::Ident(String::from("lbl")));
+        }
     }
 }

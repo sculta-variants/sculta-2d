@@ -442,4 +442,127 @@ route(a -> b, label="   ")
             scene.labels
         );
     }
+
+    #[test]
+    fn synthetic_edge_skips_node_id_and_preserves_label_collision() {
+        let src = r#"
+a=box(h=200)
+edge_1=box("Middle",w=200,h=200)|east_of(a)
+b=box(h=200)|east_of(edge_1)
+arrow(a->b,label="X")
+"#;
+        let out = compile_source(src, &test_fonts(), CompileConfig::default())
+            .expect("should compile with synthetic edge_2");
+        assert_eq!(out.exit_code(), ExitCode::StrictLintFailure);
+        let scene = out.scene.expect("scene should be present");
+        assert!(
+            scene.edges.iter().any(|e| e.id == "edge_2"),
+            "expected synthetic edge_2, got {:?}",
+            scene.edges.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+        assert!(
+            out.report
+                .errors
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Collision && d.severity == Severity::Error),
+            "expected COLLISION error for label overlapping edge_1 node, got {:?}",
+            out.report.errors
+        );
+    }
+
+    #[test]
+    fn degenerate_flush_route_fails_layer1_inventory_parity() {
+        let src = r#"
+a=box()
+b=box()|east_of(a,flush=true)
+arrow(a->b)
+"#;
+        let out = compile_source(src, &test_fonts(), CompileConfig::default())
+            .expect("flush arrow should return CompileOutput");
+        assert_eq!(out.exit_code(), ExitCode::StrictLintFailure);
+        assert!(
+            out.report.errors.iter().any(|d| {
+                d.code == DiagnosticCode::EvidenceCompleteness
+                    && d.severity == Severity::Error
+                    && d.message.contains("degenerate unrenderable route")
+            }),
+            "expected degenerate route EvidenceCompleteness error, got {:?}",
+            out.report.errors
+        );
+    }
+
+    #[test]
+    fn overconstrained_messages_are_distinct_single_line_and_actionable() {
+        let src = r#"
+z = zone("Zone", w=200) {
+    a = box("A", w=120)
+    b = box("B", w=120) | east_of(a, gap=10)
+}
+"#;
+        let out = compile_source(src, &test_fonts(), CompileConfig::default())
+            .expect("overconstrained zone should return CompileOutput");
+        assert_eq!(out.exit_code(), ExitCode::StrictLintFailure);
+        let msgs: Vec<&str> = out
+            .report
+            .errors
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::Overconstrained)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(!msgs.is_empty(), "expected OVERCONSTRAINED diagnostics");
+        let unique: BTreeSet<&str> = msgs.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            msgs.len(),
+            "expected no byte-identical duplicate OVERCONSTRAINED messages: {msgs:#?}"
+        );
+        for msg in &msgs {
+            assert!(
+                !msg.contains('\n') && !msg.contains('\r') && !msg.contains('{'),
+                "OVERCONSTRAINED message must be single-line with no block dump: {msg}"
+            );
+        }
+        assert!(
+            msgs.iter().any(|m| m.contains("fixed width")),
+            "expected fixed width conflict description: {msgs:#?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("inside")),
+            "expected inside conflict description: {msgs:#?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("east_of")),
+            "expected east_of conflict description: {msgs:#?}"
+        );
+    }
+
+    #[test]
+    fn sublabel_only_and_narrow_wrap_compile_without_overflow() {
+        let fonts = test_fonts();
+        let src_sub = r#"a=box(sublabel="b", pad=0, h=14)"#;
+        let out_sub = compile_source(src_sub, &fonts, CompileConfig::default())
+            .expect("sublabel-only box should compile");
+        assert!(
+            !out_sub
+                .report
+                .errors
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Overflow),
+            "sublabel-only h=14 pad=0 must not trigger OVERFLOW: {:?}",
+            out_sub.report.errors
+        );
+
+        let src_wrap = r#"a=box(w=8, pad=0, label="iiiii", h=100)"#;
+        let out_wrap = compile_source(src_wrap, &fonts, CompileConfig::default())
+            .expect("narrow wrap box should compile");
+        assert!(
+            !out_wrap
+                .report
+                .errors
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Overflow),
+            "narrow wrap w=8 pad=0 label=iiiii h=100 must not trigger OVERFLOW: {:?}",
+            out_wrap.report.errors
+        );
+    }
 }

@@ -13,6 +13,9 @@ use crate::ast::{
 
 const KNOWN_PORTS: &[&str] = &["north", "south", "east", "west", "center"];
 const FUTURE_PACKS: &[&str] = &["arch", "plan", "cad2d", "wire"];
+const MIN_EXTENT: f64 = 1e-3;
+const MAX_LAYOUT_COORD: f64 = 1e9;
+const MAX_FONT_SIZE: f64 = 1e6;
 
 /// Static semantic validation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,10 +295,7 @@ struct SemaState {
     canvas_h: Option<f64>,
     canvas_pad: Option<f64>,
 
-    claimed_node_ids: BTreeSet<String>,
-    claimed_edge_ids: BTreeSet<String>,
-    allocated_callout_ids: BTreeSet<String>,
-    allocated_edge_ids: BTreeSet<String>,
+    claimed_ids: BTreeSet<String>,
     next_callout_num: usize,
     next_edge_num: usize,
 
@@ -316,10 +316,7 @@ impl SemaState {
             canvas_w: None,
             canvas_h: None,
             canvas_pad: None,
-            claimed_node_ids: BTreeSet::new(),
-            claimed_edge_ids: BTreeSet::new(),
-            allocated_callout_ids: BTreeSet::new(),
-            allocated_edge_ids: BTreeSet::new(),
+            claimed_ids: BTreeSet::new(),
             next_callout_num: 1,
             next_edge_num: 1,
             nodes: Vec::new(),
@@ -334,15 +331,16 @@ impl SemaState {
         for stmt in stmts {
             match stmt {
                 Stmt::Decl(decl) => {
-                    self.claimed_node_ids.insert(decl.id.clone());
+                    self.claimed_ids.insert(decl.id.clone());
                     self.precollect_claimed_ids(&decl.children);
                 }
                 Stmt::Edge(edge) => {
                     for arg in &edge.named_args {
                         if arg.name.as_deref() == Some("id")
                             && let Value::Str(id) = &arg.value
+                            && !id.is_empty()
                         {
-                            self.claimed_edge_ids.insert(id.clone());
+                            self.claimed_ids.insert(id.clone());
                         }
                     }
                 }
@@ -355,11 +353,7 @@ impl SemaState {
         loop {
             let candidate = format!("callout_{}", self.next_callout_num);
             self.next_callout_num += 1;
-            if !self.claimed_node_ids.contains(&candidate)
-                && !self.allocated_callout_ids.contains(&candidate)
-                && !self.node_index.contains_key(&candidate)
-            {
-                self.allocated_callout_ids.insert(candidate.clone());
+            if self.claimed_ids.insert(candidate.clone()) {
                 return candidate;
             }
         }
@@ -369,10 +363,7 @@ impl SemaState {
         loop {
             let candidate = format!("edge_{}", self.next_edge_num);
             self.next_edge_num += 1;
-            if !self.claimed_edge_ids.contains(&candidate)
-                && !self.allocated_edge_ids.contains(&candidate)
-            {
-                self.allocated_edge_ids.insert(candidate.clone());
+            if self.claimed_ids.insert(candidate.clone()) {
                 return candidate;
             }
         }
@@ -490,11 +481,15 @@ impl SemaState {
                         ));
                     }
                     match name {
-                        "w" => self.canvas_w = Some(expect_pos_number(&arg.value, "w", arg.span)?),
-                        "h" => self.canvas_h = Some(expect_pos_number(&arg.value, "h", arg.span)?),
+                        "w" => {
+                            self.canvas_w = Some(expect_bounded_extent(&arg.value, "w", arg.span)?)
+                        }
+                        "h" => {
+                            self.canvas_h = Some(expect_bounded_extent(&arg.value, "h", arg.span)?)
+                        }
                         "pad" => {
                             self.canvas_pad =
-                                Some(expect_nonneg_number(&arg.value, "pad", arg.span)?)
+                                Some(expect_bounded_nonneg(&arg.value, "pad", arg.span)?)
                         }
                         other => {
                             return Err(SemaError::new(
@@ -804,6 +799,14 @@ impl SemaState {
                         if s.is_empty() {
                             return Err(SemaError::new("edge id must not be empty", arg.span));
                         }
+                        if self.node_index.contains_key(&s) {
+                            return Err(SemaError::new(
+                                format!(
+                                    "duplicate identifier '{s}' (node and edge IDs share one namespace)"
+                                ),
+                                arg.span,
+                            ));
+                        }
                         if !self.seen_explicit_edge_ids.insert(s.clone()) {
                             return Err(SemaError::new(
                                 format!("duplicate edge identifier '{s}'"),
@@ -1022,13 +1025,14 @@ fn build_node(
                 match name {
                     "label" => label = Some(expect_str(&arg.value, "label", arg.span)?),
                     "sublabel" => sublabel = Some(expect_str(&arg.value, "sublabel", arg.span)?),
-                    "w" => fixed_w = Some(expect_pos_number(&arg.value, "w", arg.span)?),
-                    "h" => fixed_h = Some(expect_pos_number(&arg.value, "h", arg.span)?),
-                    "pad" => pad = Some(expect_nonneg_number(&arg.value, "pad", arg.span)?),
+                    "w" => fixed_w = Some(expect_bounded_extent(&arg.value, "w", arg.span)?),
+                    "h" => fixed_h = Some(expect_bounded_extent(&arg.value, "h", arg.span)?),
+                    "pad" => pad = Some(expect_bounded_nonneg(&arg.value, "pad", arg.span)?),
                     "ports" => allowed_ports = Some(expect_ports_list(&arg.value, arg.span)?),
                     "dashed" => dashed = Some(expect_bool(&arg.value, "dashed", arg.span)?),
                     "font_size" => {
-                        font_size = Some(expect_pos_number(&arg.value, "font_size", arg.span)?)
+                        font_size =
+                            Some(expect_bounded_font_size(&arg.value, "font_size", arg.span)?)
                     }
                     other => {
                         return Err(SemaError::new(
@@ -1120,7 +1124,7 @@ fn parse_directional_args(pipe: &PipeCall, args: &[Arg]) -> Result<(Option<f64>,
             ));
         }
         match name {
-            "gap" => gap = Some(expect_nonneg_number(&arg.value, "gap", arg.span)?),
+            "gap" => gap = Some(expect_bounded_nonneg(&arg.value, "gap", arg.span)?),
             "flush" => flush = expect_bool(&arg.value, "flush", arg.span)?,
             other => {
                 return Err(SemaError::new(
@@ -1198,7 +1202,7 @@ fn parse_inside_args(args: &[Arg]) -> Result<Option<f64>, SemaError> {
                     ));
                 }
                 seen = true;
-                pad = Some(expect_nonneg_number(&arg.value, "pad", arg.span)?);
+                pad = Some(expect_bounded_nonneg(&arg.value, "pad", arg.span)?);
             }
             other => {
                 return Err(SemaError::new(
@@ -1271,6 +1275,51 @@ fn expect_nonneg_number(val: &Value, name: &str, span: SourceSpan) -> Result<f64
         ));
     }
     Ok(*n)
+}
+
+fn expect_bounded_extent(val: &Value, name: &str, span: SourceSpan) -> Result<f64, SemaError> {
+    let n = expect_pos_number(val, name, span)?;
+    if n < MIN_EXTENT {
+        return Err(SemaError::new(
+            format!("argument '{name}' must be >= {MIN_EXTENT}"),
+            span,
+        ));
+    }
+    if n > MAX_LAYOUT_COORD {
+        return Err(SemaError::new(
+            format!("argument '{name}' must be <= {MAX_LAYOUT_COORD}"),
+            span,
+        ));
+    }
+    Ok(n)
+}
+
+fn expect_bounded_nonneg(val: &Value, name: &str, span: SourceSpan) -> Result<f64, SemaError> {
+    let n = expect_nonneg_number(val, name, span)?;
+    if n > MAX_LAYOUT_COORD {
+        return Err(SemaError::new(
+            format!("argument '{name}' must be <= {MAX_LAYOUT_COORD}"),
+            span,
+        ));
+    }
+    Ok(n)
+}
+
+fn expect_bounded_font_size(val: &Value, name: &str, span: SourceSpan) -> Result<f64, SemaError> {
+    let n = expect_pos_number(val, name, span)?;
+    if n < MIN_EXTENT {
+        return Err(SemaError::new(
+            format!("argument '{name}' must be >= {MIN_EXTENT}"),
+            span,
+        ));
+    }
+    if n > MAX_FONT_SIZE {
+        return Err(SemaError::new(
+            format!("argument '{name}' must be <= {MAX_FONT_SIZE}"),
+            span,
+        ));
+    }
+    Ok(n)
 }
 
 fn expect_ports_list(val: &Value, span: SourceSpan) -> Result<BTreeSet<String>, SemaError> {
@@ -1592,6 +1641,116 @@ route(a -> b)
             diag.dangling_endpoints[0].message.contains("ports=[]"),
             "{:?}",
             diag.dangling_endpoints
+        );
+    }
+
+    #[test]
+    fn unified_namespace_rejects_cross_kind_collisions_and_skips_reserved_ids() {
+        let err = must_fail(
+            r#"
+a = box("A")
+b = box("B")
+route(a -> b, id="b")
+"#,
+        );
+        assert!(
+            err.message
+                .contains("duplicate identifier 'b' (node and edge IDs share one namespace)"),
+            "unexpected error: {err}"
+        );
+
+        let err_fwd = must_fail(
+            r#"
+route(a -> b, id="b")
+a = box("A")
+b = box("B")
+"#,
+        );
+        assert!(
+            err_fwd
+                .message
+                .contains("duplicate identifier 'b' (node and edge IDs share one namespace)"),
+            "unexpected error: {err_fwd}"
+        );
+
+        let diag = must_analyze(
+            r#"
+a = box("A")
+edge_1 = box("Middle", w=200, h=200) | east_of(a)
+b = box("B") | east_of(edge_1)
+arrow(a -> b, label="X")
+callout("Note")
+route(a -> b, id="callout_1")
+"#,
+        );
+        assert!(
+            diag.declared_node_ids.contains("callout_2"),
+            "synthetic callout should skip explicit edge id callout_1: {:?}",
+            diag.declared_node_ids
+        );
+        let arrow = diag
+            .edges
+            .iter()
+            .find(|e| e.label.as_deref() == Some("X"))
+            .expect("missing labeled arrow");
+        assert_eq!(arrow.id, "edge_2", "synthetic edge should skip node edge_1");
+    }
+
+    #[test]
+    fn rejects_out_of_range_dimensions_gaps_and_font_sizes() {
+        assert!(
+            must_fail(
+                r#"
+a = box("A")
+b = box("B") | east_of(a, gap=1000000000000000000)
+"#
+            )
+            .message
+            .contains("<=")
+        );
+        assert!(
+            must_fail(r#"a = box("X", font_size=1000000000000000000000000000000000000000)"#)
+                .message
+                .contains("<=")
+        );
+        assert!(
+            must_fail(r#"a = box("X", w=0.000001)"#)
+                .message
+                .contains(">=")
+        );
+        assert!(
+            must_fail(r#"a = box("X", h=0.000001)"#)
+                .message
+                .contains(">=")
+        );
+        assert!(
+            must_fail(r#"canvas(w=0.000001, h=100)"#)
+                .message
+                .contains(">=")
+        );
+        assert!(
+            must_fail(r#"canvas(w=10000000000, h=100)"#)
+                .message
+                .contains("<=")
+        );
+        assert!(
+            must_fail(r#"canvas(pad=10000000000)"#)
+                .message
+                .contains("<=")
+        );
+        assert!(
+            must_fail(r#"a = box("X", font_size=0.000001)"#)
+                .message
+                .contains(">=")
+        );
+        // Sub-pixel font size >= MIN_EXTENT still passes sema for Layer 1 legibility linting.
+        assert!(
+            parse(r#"a = box("X", font_size=0.004)"#)
+                .and_then(|p| analyze(&p).map_err(|e| crate::ParseError {
+                    message: e.message,
+                    span: e.span
+                }))
+                .is_ok()
         );
     }
 }

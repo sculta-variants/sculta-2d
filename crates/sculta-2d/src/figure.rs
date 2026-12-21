@@ -34,9 +34,6 @@ const MIN_CONTAINER_H: f64 = 48.0;
 /// Horizontal total padding inside container headers (`12.0` left + `12.0` right).
 const CONTAINER_HEADER_PAD_X: f64 = 24.0;
 
-/// Minimum wrap width floor when a fixed width is set on a node.
-const MIN_WRAP_WIDTH: f64 = 20.0;
-
 /// Minimum margin kept around placed edge labels when avoiding obstacles and other labels.
 const LABEL_CLEARANCE_MARGIN: f64 = 2.0;
 
@@ -175,6 +172,11 @@ fn format_constraint_op(node_id: &str, op: &ConstraintOp) -> String {
     }
 }
 
+fn positive_wrap_width(inner: f64) -> Option<f32> {
+    let w = inner as f32;
+    (inner > 0.0 && w.is_finite() && w > 0.0).then_some(w)
+}
+
 fn measure_node(
     node: &ResolvedNode,
     tokens: ThemeTokens,
@@ -191,30 +193,36 @@ fn measure_node(
         let pad = node.pad.unwrap_or(tokens.zone_pad);
         let wrap = node
             .fixed_w
-            .map(|fw| (fw - CONTAINER_HEADER_PAD_X).max(MIN_WRAP_WIDTH) as f32);
+            .and_then(|fw| positive_wrap_width(fw - CONTAINER_HEADER_PAD_X));
         (0.0, 0.0, pad, wrap)
     } else {
         let px = node.pad.unwrap_or(tokens.pad_x);
         let py = node.pad.unwrap_or(tokens.pad_y);
         let wrap = node
             .fixed_w
-            .map(|fw| (fw - 2.0 * px).max(MIN_WRAP_WIDTH) as f32);
+            .and_then(|fw| positive_wrap_width(fw - 2.0 * px));
         (px, py, px, wrap)
     };
 
-    let label_layout: TextLayout = if node.label.is_empty() {
-        TextLayout::default()
-    } else {
-        measurer.layout_text(&node.label, font_size as f32, 600, false, max_w)
-    };
+    let font_size_f32 = font_size as f32;
+    let label_layout: TextLayout =
+        if node.label.is_empty() || !font_size_f32.is_finite() || font_size_f32 <= 0.0 {
+            TextLayout::default()
+        } else {
+            measurer.layout_text(&node.label, font_size_f32, 600, false, max_w)
+        };
     let rendered_label = label_layout.lines.join("\n");
     let label_lines_count = label_layout.lines.len();
 
-    let sub_layout = node
-        .sublabel
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|sub| measurer.layout_text(sub, sub_size as f32, 400, true, max_w));
+    let sub_size_f32 = sub_size as f32;
+    let sub_layout = if !sub_size_f32.is_finite() || sub_size_f32 <= 0.0 {
+        None
+    } else {
+        node.sublabel
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|sub| measurer.layout_text(sub, sub_size_f32, 400, true, max_w))
+    };
 
     let (rendered_sublabel, sub_w, sub_h, sub_lines_count) = match sub_layout {
         Some(layout) if !layout.lines.is_empty() => (
@@ -254,11 +262,12 @@ fn measure_node(
         };
         (mw, mh, reserve)
     } else {
-        let sub_block = if sub_lines_count > 0 {
-            sub_h + 4.0
+        let sub_gap = if label_lines_count > 0 && sub_lines_count > 0 {
+            2.0
         } else {
             0.0
         };
+        let sub_block = sub_h + sub_gap;
         let empty = label_lines_count == 0 && sub_lines_count == 0;
         let mw = if node.fixed_w.is_some() {
             if empty {
@@ -541,7 +550,9 @@ pub fn compile_figure(
                 .provenance
                 .statement
                 .clone()
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.is_empty() && !s.contains('\n') && !s.contains('\r') && s.len() <= 120
+                })
                 .unwrap_or_else(|| format_constraint_op(&c.node_id, &c.op));
             SolverConstraint {
                 node_id: c.node_id.clone(),

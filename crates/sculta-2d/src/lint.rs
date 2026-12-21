@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
-use sculta_scene2d::{EdgeRole, Scene2D, SourceProvenance, lint_scene};
+use sculta_scene2d::{EdgeRole, Scene2D, SceneEdge, SourceProvenance, lint_scene};
 
 use crate::sema::{DanglingEndpoint, ResolvedDiagram};
 use crate::solver::{ConflictStatement, OverflowAxis, OverflowHint};
@@ -42,12 +42,6 @@ pub fn diagnostics_for_overconstrained(conflicts: &[ConflictStatement]) -> Vec<D
         .iter()
         .map(|c| {
             let line = line_opt(&c.provenance);
-            let statement_label = c
-                .provenance
-                .statement
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(c.description.as_str());
             Diagnostic {
                 code: DiagnosticCode::Overconstrained,
                 severity: Severity::Error,
@@ -58,8 +52,8 @@ pub fn diagnostics_for_overconstrained(conflicts: &[ConflictStatement]) -> Vec<D
                     bbox: None,
                 }),
                 message: format!(
-                    "Overconstrained layout on `{}`: statement `{statement_label}` conflicts within irreducible set [lines {lines_summary}].",
-                    c.target_id
+                    "Overconstrained layout on `{}`: {} (conflicts within irreducible set [lines {lines_summary}]).",
+                    c.target_id, c.description
                 ),
                 measured: Some(conflicts.len() as f64),
                 limit: Some(0.0),
@@ -157,6 +151,25 @@ pub fn diagnostics_for_crossings(
         .collect()
 }
 
+fn is_drawable_edge(edge: &SceneEdge) -> bool {
+    if edge.points.len() < 2 {
+        return false;
+    }
+    if edge
+        .points
+        .iter()
+        .any(|pt| !pt[0].is_finite() || !pt[1].is_finite())
+    {
+        return false;
+    }
+    let arc_len: f64 = edge
+        .points
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    arc_len.is_finite() && arc_len > 1e-6
+}
+
 /// Verifies exact node-ID set and directed edge multiset parity between declaration and scene.
 #[must_use]
 pub fn check_inventory_parity(
@@ -211,6 +224,31 @@ pub fn check_inventory_parity(
 
     let mut scene_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for edge in &scene.edges {
+        if !is_drawable_edge(edge) {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::EvidenceCompleteness,
+                severity: Severity::Error,
+                target: Some(edge.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line: line_opt(&edge.provenance),
+                    bbox: None,
+                }),
+                message: format!(
+                    "Edge `{}` ({} -> {}) has a degenerate unrenderable route ({} point(s)) and is omitted by SVG rendering.",
+                    edge.id,
+                    edge.source_id,
+                    edge.target_id,
+                    edge.points.len()
+                ),
+                measured: Some(edge.points.len() as f64),
+                limit: Some(2.0),
+                hint: Some(String::from(
+                    "Add a positive gap between nodes or choose non-coincident ports so the route has drawable length.",
+                )),
+            });
+            continue;
+        }
         *scene_counts
             .entry((edge.source_id.as_str(), edge.target_id.as_str()))
             .or_insert(0) += 1;

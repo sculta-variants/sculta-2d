@@ -1,9 +1,10 @@
-//! Kasuari linear layout solver and exact deletion-based MUS conflict attribution.
+//! Kasuari linear layout solver and exact QuickXplain MUS conflict attribution.
 //!
 //! Solves 2D node bounding boxes `(left, right, top, bottom)` from linear layout
 //! constraints using `kasuari`, extracts exact Minimal Unsatisfiable Subsets (MUS)
-//! when hard constraints conflict, and applies deterministic soft preferences for
-//! auto-sizing, container shrink-wrap, and overlap-free staggering.
+//! via prefix shrinking and QuickXplain when hard constraints conflict, and applies
+//! deterministic soft preferences for auto-sizing, container shrink-wrap, and
+//! overlap-free staggering.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -20,14 +21,20 @@ use serde::{Deserialize, Serialize};
 /// Minimum positive extent enforced on fixed-dimension axes in base axioms.
 const MIN_FIXED_EXTENT: f64 = 1e-3;
 
+/// Maximum finite coordinate or dimension magnitude accepted by the layout solver.
+const MAX_COORD_MAGNITUDE: f64 = 1e9;
+
+/// Maximum permitted post-normalization residual on hard linear bounds.
+const HARD_BOUND_TOLERANCE: f64 = 1e-3;
+
 /// Default canvas width returned when solving an empty node list without `canvas_w`.
 const EMPTY_CANVAS_W: f64 = 320.0;
 
 /// Default canvas height returned when solving an empty node list without `canvas_h`.
 const EMPTY_CANVAS_H: f64 = 180.0;
 
-/// Maximum tagged hard constraint groups admitted into deletion-based MUS search.
-const MAX_MUS_GROUPS: usize = 512;
+/// Maximum solver satisfiability trials budgeted during QuickXplain MUS extraction.
+const MAX_MUS_TRIALS: usize = 4096;
 
 /// Soft constraint strength tiers (strictly below `Strength::REQUIRED`).
 const STRENGTH_LEAF_AUTOFIT: Strength = Strength::MEDIUM; // 1_000.0
@@ -216,7 +223,7 @@ pub enum SolverError {
         /// Deterministically sorted irreducible conflict statements.
         conflicts: Vec<ConflictStatement>,
     },
-    /// Unexpected internal solver failure or MUS group limit exceeded.
+    /// Unexpected internal solver failure or post-normalization hard-bound violation.
     Internal(String),
 }
 
@@ -247,7 +254,7 @@ impl fmt::Display for SolverError {
 impl Error for SolverError {}
 
 /// Axis variable selector for a single node's bounding box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum VarAxis {
     Left,
     Right,
@@ -267,7 +274,7 @@ impl VarAxis {
 }
 
 /// Variable reference inside a pure-data [`LinearRule`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum VarRef {
     Node(usize, VarAxis),
     Aux(usize),
@@ -281,11 +288,54 @@ struct LinearTerm {
 }
 
 /// Relational operator for a pure-data [`LinearRule`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RuleOp {
     Eq,
     Le,
     Ge,
+}
+
+/// Canonicalized linear term key used for deterministic structural deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalTerm {
+    var: VarRef,
+    coeff_bits: u64,
+}
+
+/// Canonicalized hard linear rule key used for deterministic structural deduplication.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalRule {
+    op: RuleOp,
+    rhs_bits: u64,
+    terms: Vec<CanonicalTerm>,
+}
+
+/// Directional side relative to an anchor node for canonical peer bucketing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PeerSide {
+    East,
+    West,
+    North,
+    South,
+}
+
+impl PeerSide {
+    const fn opposite(self) -> Self {
+        match self {
+            Self::East => Self::West,
+            Self::West => Self::East,
+            Self::North => Self::South,
+            Self::South => Self::North,
+        }
+    }
+
+    const fn is_horizontal(self) -> bool {
+        matches!(self, Self::East | Self::West)
+    }
+}
+
+fn ordered_pair(a: usize, b: usize) -> (usize, usize) {
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 /// Pure-data linear rule representing `sum(coeff_k * var_k) op rhs` at `strength`.
@@ -437,7 +487,7 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
             }
             groups.push(TaggedGroup {
                 target_id: node.id.clone(),
-                description: format!("fixed width of `{}` = {fw}", node.id),
+                description: format!("fixed width of '{}' = {fw}", node.id),
                 provenance: node.provenance.clone(),
                 rules: vec![LinearRule::diff(
                     VarRef::Node(idx, VarAxis::Right),
@@ -476,7 +526,7 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
             }
             groups.push(TaggedGroup {
                 target_id: node.id.clone(),
-                description: format!("fixed height of `{}` = {fh}", node.id),
+                description: format!("fixed height of '{}' = {fh}", node.id),
                 provenance: node.provenance.clone(),
                 rules: vec![LinearRule::diff(
                     VarRef::Node(idx, VarAxis::Bottom),
@@ -529,8 +579,8 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
             groups.push(TaggedGroup {
                 target_id: node.id.clone(),
                 description: format!(
-                    "`{}` inside `{}` (pad={})",
-                    node.id, parent_id, parent_node.pad
+                    "containment of '{}' inside '{parent_id}' (pad={})",
+                    node.id, parent_node.pad
                 ),
                 provenance: node.provenance.clone(),
                 rules: build_inside_rules(
@@ -546,7 +596,10 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
     // 3. Explicit user constraint groups.
     for constraint in &input.constraints {
         let node_idx = id_to_idx[&constraint.node_id];
-        let description = if constraint.description.is_empty() {
+        let description = if constraint.description.trim().is_empty()
+            || constraint.description.contains('\n')
+            || constraint.description.contains('\r')
+        {
             fallback_constraint_description(&constraint.node_id, &constraint.kind)
         } else {
             constraint.description.clone()
@@ -560,11 +613,14 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
         });
     }
 
-    // 4. Hard satisfiability check; extract exact deletion-based MUS on UNSAT.
+    // 4. Hard satisfiability check by independent variable component; extract exact MUS on UNSAT.
     let all_indices: Vec<usize> = (0..groups.len()).collect();
-    if check_hard_sat(n_nodes, &base_rules, &groups, &all_indices)? == HardSat::Unsat {
-        let conflicts = extract_mus(n_nodes, &base_rules, &groups)?;
-        return Err(SolverError::Overconstrained { conflicts });
+    let hard_components = partition_hard_components(n_nodes, &groups, &all_indices);
+    for comp in &hard_components {
+        if check_hard_sat(n_nodes, &base_rules, &groups, comp)? == HardSat::Unsat {
+            let conflicts = extract_mus(n_nodes, &base_rules, &groups, comp)?;
+            return Err(SolverError::Overconstrained { conflicts });
+        }
     }
 
     // 5. Build deterministic soft preferences now that the hard system is proven SAT.
@@ -620,6 +676,7 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
     let shift_x = input.canvas_pad - min_x;
     let shift_y = input.canvas_pad - min_y;
     let mut rects = BTreeMap::new();
+    let mut norm_vars: Vec<[f64; 4]> = Vec::with_capacity(n_nodes);
     for (idx, node) in input.nodes.iter().enumerate() {
         let [l, t, r, b] = raw_rects[idx];
         let x0 = clean_zero(l + shift_x);
@@ -632,7 +689,45 @@ pub fn solve_layout(input: &SolverInput) -> Result<SolvedLayout, SolverError> {
                 node.id
             )));
         }
+        let final_w = x1 - x0;
+        let final_h = y1 - y0;
+        if let Some(fw) = node.fixed_w {
+            if (final_w - fw).abs() > HARD_BOUND_TOLERANCE {
+                return Err(SolverError::Internal(format!(
+                    "post-normalization fixed width drift for node `{}`: expected {fw}, got {final_w}",
+                    node.id
+                )));
+            }
+        } else if final_w < node.min_w - HARD_BOUND_TOLERANCE {
+            return Err(SolverError::Internal(format!(
+                "post-normalization width below minimum for node `{}`: min {}, got {final_w}",
+                node.id, node.min_w
+            )));
+        }
+        if let Some(fh) = node.fixed_h {
+            if (final_h - fh).abs() > HARD_BOUND_TOLERANCE {
+                return Err(SolverError::Internal(format!(
+                    "post-normalization fixed height drift for node `{}`: expected {fh}, got {final_h}",
+                    node.id
+                )));
+            }
+        } else if final_h < node.min_h - HARD_BOUND_TOLERANCE {
+            return Err(SolverError::Internal(format!(
+                "post-normalization height below minimum for node `{}`: min {}, got {final_h}",
+                node.id, node.min_h
+            )));
+        }
+        norm_vars.push([x0, x1, y0, y1]);
         rects.insert(node.id.clone(), Rect2D::new(x0, y0, x1, y1));
+    }
+
+    for rule in &base_rules {
+        verify_hard_rule(rule, &norm_vars)?;
+    }
+    for group in &groups {
+        for rule in &group.rules {
+            verify_hard_rule(rule, &norm_vars)?;
+        }
     }
 
     let content_w = (max_x - min_x).max(0.0);
@@ -657,19 +752,51 @@ fn clean_zero(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+fn verify_hard_rule(rule: &LinearRule, norm_vars: &[[f64; 4]]) -> Result<(), SolverError> {
+    let mut lhs = 0.0_f64;
+    for term in &rule.terms {
+        let val = match term.var {
+            VarRef::Node(idx, axis) => norm_vars[idx][axis.index()],
+            VarRef::Aux(_) => {
+                return Err(SolverError::Internal(String::from(
+                    "unexpected auxiliary variable in hard rule verification",
+                )));
+            }
+        };
+        lhs += term.coeff * val;
+    }
+    if !lhs.is_finite() {
+        return Err(SolverError::Internal(String::from(
+            "hard rule evaluation produced non-finite value after normalization",
+        )));
+    }
+    let satisfied = match rule.op {
+        RuleOp::Eq => (lhs - rule.rhs).abs() <= HARD_BOUND_TOLERANCE,
+        RuleOp::Le => lhs <= rule.rhs + HARD_BOUND_TOLERANCE,
+        RuleOp::Ge => lhs >= rule.rhs - HARD_BOUND_TOLERANCE,
+    };
+    if !satisfied {
+        return Err(SolverError::Internal(format!(
+            "post-normalization hard constraint drift exceeded tolerance {HARD_BOUND_TOLERANCE}: lhs={lhs}, op={:?}, rhs={}",
+            rule.op, rule.rhs
+        )));
+    }
+    Ok(())
+}
+
 fn validate_positive(val: f64, field: &str) -> Result<(), SolverError> {
-    if !val.is_finite() || val <= 0.0 {
+    if !val.is_finite() || !(MIN_FIXED_EXTENT..=MAX_COORD_MAGNITUDE).contains(&val) {
         return Err(SolverError::InvalidInput(format!(
-            "{field} must be finite and > 0 (got {val})"
+            "{field} must be finite and within [{MIN_FIXED_EXTENT}, {MAX_COORD_MAGNITUDE}] (got {val})"
         )));
     }
     Ok(())
 }
 
 fn validate_non_negative(val: f64, field: &str) -> Result<(), SolverError> {
-    if !val.is_finite() || val < 0.0 {
+    if !val.is_finite() || !(0.0..=MAX_COORD_MAGNITUDE).contains(&val) {
         return Err(SolverError::InvalidInput(format!(
-            "{field} must be finite and >= 0 (got {val})"
+            "{field} must be finite and within [0, {MAX_COORD_MAGNITUDE}] (got {val})"
         )));
     }
     Ok(())
@@ -1022,43 +1149,43 @@ fn fallback_constraint_description(node_id: &str, kind: &ConstraintKind) -> Stri
     match kind {
         ConstraintKind::EastOf { target, gap, flush } => {
             if *flush {
-                format!("`{node_id}` east_of `{target}` (flush)")
+                format!("'{node_id}' east_of '{target}' (flush)")
             } else {
-                format!("`{node_id}` east_of `{target}` (gap={gap})")
+                format!("'{node_id}' east_of '{target}' (gap={gap})")
             }
         }
         ConstraintKind::WestOf { target, gap, flush } => {
             if *flush {
-                format!("`{node_id}` west_of `{target}` (flush)")
+                format!("'{node_id}' west_of '{target}' (flush)")
             } else {
-                format!("`{node_id}` west_of `{target}` (gap={gap})")
+                format!("'{node_id}' west_of '{target}' (gap={gap})")
             }
         }
         ConstraintKind::NorthOf { target, gap, flush } => {
             if *flush {
-                format!("`{node_id}` north_of `{target}` (flush)")
+                format!("'{node_id}' north_of '{target}' (flush)")
             } else {
-                format!("`{node_id}` north_of `{target}` (gap={gap})")
+                format!("'{node_id}' north_of '{target}' (gap={gap})")
             }
         }
         ConstraintKind::SouthOf { target, gap, flush } => {
             if *flush {
-                format!("`{node_id}` south_of `{target}` (flush)")
+                format!("'{node_id}' south_of '{target}' (flush)")
             } else {
-                format!("`{node_id}` south_of `{target}` (gap={gap})")
+                format!("'{node_id}' south_of '{target}' (gap={gap})")
             }
         }
-        ConstraintKind::AlignX { target } => format!("`{node_id}` align_x `{target}`"),
-        ConstraintKind::AlignY { target } => format!("`{node_id}` align_y `{target}`"),
-        ConstraintKind::AlignLeft { target } => format!("`{node_id}` align_left `{target}`"),
-        ConstraintKind::AlignRight { target } => format!("`{node_id}` align_right `{target}`"),
-        ConstraintKind::AlignTop { target } => format!("`{node_id}` align_top `{target}`"),
-        ConstraintKind::AlignBottom { target } => format!("`{node_id}` align_bottom `{target}`"),
+        ConstraintKind::AlignX { target } => format!("'{node_id}' align_x '{target}'"),
+        ConstraintKind::AlignY { target } => format!("'{node_id}' align_y '{target}'"),
+        ConstraintKind::AlignLeft { target } => format!("'{node_id}' align_left '{target}'"),
+        ConstraintKind::AlignRight { target } => format!("'{node_id}' align_right '{target}'"),
+        ConstraintKind::AlignTop { target } => format!("'{node_id}' align_top '{target}'"),
+        ConstraintKind::AlignBottom { target } => format!("'{node_id}' align_bottom '{target}'"),
         ConstraintKind::Flush { target, side } => {
-            format!("`{node_id}` flush({side:?}) `{target}`")
+            format!("'{node_id}' flush({side:?}) '{target}'")
         }
         ConstraintKind::Inside { target, pad } => {
-            format!("`{node_id}` inside `{target}` (pad={pad})")
+            format!("containment of '{node_id}' inside '{target}' (pad={pad})")
         }
     }
 }
@@ -1097,15 +1224,85 @@ fn add_rule_ignoring_duplicate(
     }
 }
 
+fn rule_domain(var: VarRef) -> Option<usize> {
+    match var {
+        VarRef::Node(idx, VarAxis::Left | VarAxis::Right) => Some(idx * 2),
+        VarRef::Node(idx, VarAxis::Top | VarAxis::Bottom) => Some(idx * 2 + 1),
+        VarRef::Aux(_) => None,
+    }
+}
+
+fn partition_hard_components(
+    n_nodes: usize,
+    groups: &[TaggedGroup],
+    indices: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut uf = UnionFind::new(n_nodes * 2);
+    let mut group_rep_domain: Vec<(usize, Option<usize>)> = Vec::with_capacity(indices.len());
+
+    for &group_idx in indices {
+        let mut first_domain: Option<usize> = None;
+        for rule in &groups[group_idx].rules {
+            for term in &rule.terms {
+                if let Some(dom) = rule_domain(term.var) {
+                    if let Some(first) = first_domain {
+                        uf.union(first, dom);
+                    } else {
+                        first_domain = Some(dom);
+                    }
+                }
+            }
+        }
+        group_rep_domain.push((group_idx, first_domain));
+    }
+
+    let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut constant_groups: Vec<usize> = Vec::new();
+    for (group_idx, first_domain) in group_rep_domain {
+        if let Some(dom) = first_domain {
+            buckets.entry(uf.find(dom)).or_default().push(group_idx);
+        } else {
+            constant_groups.push(group_idx);
+        }
+    }
+
+    let mut components: Vec<Vec<usize>> = buckets.into_values().collect();
+    if !constant_groups.is_empty() {
+        components.push(constant_groups);
+    }
+    components.sort_by_key(|comp| (comp.len(), comp.first().copied().unwrap_or(usize::MAX)));
+    components
+}
+
 fn check_hard_sat(
     n_nodes: usize,
     base_rules: &[LinearRule],
     groups: &[TaggedGroup],
     selected_indices: &[usize],
 ) -> Result<HardSat, SolverError> {
+    let mut active_domains = vec![false; n_nodes * 2];
+    for &group_idx in selected_indices {
+        for rule in &groups[group_idx].rules {
+            for term in &rule.terms {
+                if let Some(dom) = rule_domain(term.var) {
+                    active_domains[dom] = true;
+                }
+            }
+        }
+    }
+
     let (mut solver, node_vars, aux_vars) = init_solver(n_nodes, 0);
 
     for rule in base_rules {
+        let touches_active = selected_indices.is_empty()
+            || rule
+                .terms
+                .iter()
+                .filter_map(|t| rule_domain(t.var))
+                .any(|dom| active_domains[dom]);
+        if !touches_active {
+            continue;
+        }
         match solver.add_constraint(rule.to_kasuari(&node_vars, &aux_vars)) {
             Ok(()) | Err(AddConstraintError::DuplicateConstraint) => {}
             Err(AddConstraintError::UnsatisfiableConstraint) => return Ok(HardSat::Unsat),
@@ -1134,52 +1331,168 @@ fn check_hard_sat(
     Ok(HardSat::Sat)
 }
 
-/// Extracts an exact Minimal Unsatisfiable Subset (MUS) via prefix-shrinking + deletion loop.
+struct MusContext<'a> {
+    n_nodes: usize,
+    base_rules: &'a [LinearRule],
+    groups: &'a [TaggedGroup],
+    trials: usize,
+    max_trials: usize,
+}
+
+impl<'a> MusContext<'a> {
+    fn new(
+        n_nodes: usize,
+        base_rules: &'a [LinearRule],
+        groups: &'a [TaggedGroup],
+        max_trials: usize,
+    ) -> Self {
+        Self {
+            n_nodes,
+            base_rules,
+            groups,
+            trials: 0,
+            max_trials,
+        }
+    }
+
+    const fn budget_exhausted(&self) -> bool {
+        self.trials >= self.max_trials
+    }
+
+    fn is_unsat(&mut self, selected_indices: &[usize]) -> Result<bool, SolverError> {
+        self.trials += 1;
+        Ok(
+            check_hard_sat(self.n_nodes, self.base_rules, self.groups, selected_indices)?
+                == HardSat::Unsat,
+        )
+    }
+}
+
+fn canonical_group_key(rules: &[LinearRule]) -> Vec<CanonicalRule> {
+    let mut key: Vec<CanonicalRule> = rules
+        .iter()
+        .map(|rule| {
+            let mut terms: Vec<CanonicalTerm> = rule
+                .terms
+                .iter()
+                .map(|t| CanonicalTerm {
+                    var: t.var,
+                    coeff_bits: clean_zero(t.coeff).to_bits(),
+                })
+                .collect();
+            terms.sort();
+            CanonicalRule {
+                op: rule.op,
+                rhs_bits: clean_zero(rule.rhs).to_bits(),
+                terms,
+            }
+        })
+        .collect();
+    key.sort();
+    key.dedup();
+    key
+}
+
+/// QuickXplain recursive 1-minimal MUS extractor over `candidates` given `background`.
+///
+/// Precondition: `background ∪ candidates` is unsatisfiable.
+/// Postcondition: returns a subset `X ⊆ candidates` such that `background ∪ X` is
+/// unsatisfiable, and `X` is exact 1-minimal whenever the trial budget is not exhausted.
+fn quickxplain(
+    ctx: &mut MusContext<'_>,
+    background: &[usize],
+    delta_non_empty: bool,
+    candidates: &[usize],
+) -> Result<Vec<usize>, SolverError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ctx.budget_exhausted() {
+        return Ok(candidates.to_vec());
+    }
+    if delta_non_empty && ctx.is_unsat(background)? {
+        return Ok(Vec::new());
+    }
+    if candidates.len() == 1 {
+        return Ok(vec![candidates[0]]);
+    }
+
+    let mid = candidates.len() / 2;
+    let (c1, c2) = candidates.split_at(mid);
+
+    let mut bg_with_c1 = Vec::with_capacity(background.len() + c1.len());
+    bg_with_c1.extend_from_slice(background);
+    bg_with_c1.extend_from_slice(c1);
+    let d2 = quickxplain(ctx, &bg_with_c1, !c1.is_empty(), c2)?;
+
+    let mut bg_with_d2 = Vec::with_capacity(background.len() + d2.len());
+    bg_with_d2.extend_from_slice(background);
+    bg_with_d2.extend_from_slice(&d2);
+    let mut d1 = quickxplain(ctx, &bg_with_d2, !d2.is_empty(), c1)?;
+
+    d1.extend(d2);
+    Ok(d1)
+}
+
+/// Extracts an exact Minimal Unsatisfiable Subset (MUS) from a failing candidate slice
+/// via structural deduplication, `O(log N)` prefix shrinking, and QuickXplain
+/// (`O(m log(N/m))` solver calls).
 fn extract_mus(
     n_nodes: usize,
     base_rules: &[LinearRule],
     groups: &[TaggedGroup],
+    candidate_indices: &[usize],
 ) -> Result<Vec<ConflictStatement>, SolverError> {
-    if groups.len() > MAX_MUS_GROUPS {
-        return Err(SolverError::Internal(format!(
-            "overconstrained system has {} tagged constraint groups, exceeding MUS cap of {MAX_MUS_GROUPS}",
-            groups.len()
-        )));
-    }
-
     if check_hard_sat(n_nodes, base_rules, groups, &[])? == HardSat::Unsat {
         return Err(SolverError::Internal(String::from(
             "base layout axioms alone are unsatisfiable",
         )));
     }
 
-    // Monotonic binary search for the shortest failing prefix `0..=k` (prefix_len = k + 1).
+    // 1. Deduplicate structurally identical hard candidate groups (keeping first occurrence).
+    let mut seen_keys: BTreeSet<Vec<CanonicalRule>> = BTreeSet::new();
+    let mut dedup_indices: Vec<usize> = Vec::with_capacity(candidate_indices.len());
+    for &idx in candidate_indices {
+        let group = &groups[idx];
+        if group.rules.is_empty() {
+            continue;
+        }
+        if seen_keys.insert(canonical_group_key(&group.rules)) {
+            dedup_indices.push(idx);
+        }
+    }
+
+    if dedup_indices.is_empty() {
+        return Err(SolverError::Internal(String::from(
+            "overconstrained system has no hard constraint groups",
+        )));
+    }
+
+    let mut ctx = MusContext::new(n_nodes, base_rules, groups, MAX_MUS_TRIALS);
+
+    // 2. Monotonic binary search for the shortest failing prefix `dedup_indices[..lo]`.
     let mut lo: usize = 1;
-    let mut hi: usize = groups.len();
+    let mut hi: usize = dedup_indices.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let prefix: Vec<usize> = (0..mid).collect();
-        if check_hard_sat(n_nodes, base_rules, groups, &prefix)? == HardSat::Unsat {
+        if ctx.is_unsat(&dedup_indices[..mid])? {
             hi = mid;
         } else {
             lo = mid + 1;
         }
     }
-    let last_required = lo - 1;
+    let last_required = dedup_indices[lo - 1];
+    let prefix_candidates = &dedup_indices[..lo - 1];
 
-    // Deletion loop over `0..last_required`. Index `last_required` is guaranteed essential
-    // because `0..last_required` is SAT and any subset of a SAT set remains SAT.
-    let mut active: Vec<usize> = (0..=last_required).collect();
-    for candidate in 0..last_required {
-        let trial: Vec<usize> = active
-            .iter()
-            .copied()
-            .filter(|&idx| idx != candidate)
-            .collect();
-        if check_hard_sat(n_nodes, base_rules, groups, &trial)? == HardSat::Unsat {
-            active = trial;
-        }
-    }
+    // 3. Extract exact 1-minimal MUS from `prefix_candidates` given `{last_required}`.
+    // Since `prefix_candidates` is SAT and `prefix_candidates ∪ {last_required}` is UNSAT,
+    // `last_required` is guaranteed essential in any subset of `prefix_candidates ∪ {last_required}`.
+    let mut active = if prefix_candidates.is_empty() {
+        Vec::new()
+    } else {
+        quickxplain(&mut ctx, &[last_required], true, prefix_candidates)?
+    };
+    active.push(last_required);
 
     let mut conflicts: Vec<ConflictStatement> = active
         .into_iter()
@@ -1258,11 +1571,14 @@ fn build_soft_rules(
         }
     }
 
-    // Track explicit axis positioning and hard connectivity.
+    // Track explicit axis positioning, hard connectivity, and canonical bidirectional peer buckets.
     let mut has_horiz_pos = vec![false; n_nodes];
     let mut has_vert_pos = vec![false; n_nodes];
     let mut x_edges: Vec<(usize, usize)> = Vec::new();
     let mut y_edges: Vec<(usize, usize)> = Vec::new();
+    let mut direct_dir_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut peer_buckets: BTreeMap<(usize, PeerSide), Vec<usize>> = BTreeMap::new();
+    let mut directional_records: Vec<(usize, usize, PeerSide, Option<f64>)> = Vec::new();
 
     for constraint in &input.constraints {
         let u = id_to_idx[&constraint.node_id];
@@ -1271,54 +1587,46 @@ fn build_soft_rules(
             ConstraintKind::EastOf { gap, flush, .. } => {
                 has_horiz_pos[u] = true;
                 x_edges.push((u, v));
-                if !*flush {
-                    rules.push(LinearRule::diff(
-                        VarRef::Node(u, VarAxis::Left),
-                        VarRef::Node(v, VarAxis::Right),
-                        RuleOp::Eq,
-                        *gap,
-                        STRENGTH_PREFERRED_GAP,
-                    ));
-                }
+                direct_dir_pairs.insert(ordered_pair(u, v));
+                peer_buckets.entry((v, PeerSide::East)).or_default().push(u);
+                peer_buckets.entry((u, PeerSide::West)).or_default().push(v);
+                directional_records.push((u, v, PeerSide::East, (!*flush).then_some(*gap)));
             }
             ConstraintKind::WestOf { gap, flush, .. } => {
                 has_horiz_pos[u] = true;
                 x_edges.push((u, v));
-                if !*flush {
-                    rules.push(LinearRule::diff(
-                        VarRef::Node(v, VarAxis::Left),
-                        VarRef::Node(u, VarAxis::Right),
-                        RuleOp::Eq,
-                        *gap,
-                        STRENGTH_PREFERRED_GAP,
-                    ));
-                }
+                direct_dir_pairs.insert(ordered_pair(u, v));
+                peer_buckets.entry((v, PeerSide::West)).or_default().push(u);
+                peer_buckets.entry((u, PeerSide::East)).or_default().push(v);
+                directional_records.push((u, v, PeerSide::West, (!*flush).then_some(*gap)));
             }
             ConstraintKind::SouthOf { gap, flush, .. } => {
                 has_vert_pos[u] = true;
                 y_edges.push((u, v));
-                if !*flush {
-                    rules.push(LinearRule::diff(
-                        VarRef::Node(u, VarAxis::Top),
-                        VarRef::Node(v, VarAxis::Bottom),
-                        RuleOp::Eq,
-                        *gap,
-                        STRENGTH_PREFERRED_GAP,
-                    ));
-                }
+                direct_dir_pairs.insert(ordered_pair(u, v));
+                peer_buckets
+                    .entry((v, PeerSide::South))
+                    .or_default()
+                    .push(u);
+                peer_buckets
+                    .entry((u, PeerSide::North))
+                    .or_default()
+                    .push(v);
+                directional_records.push((u, v, PeerSide::South, (!*flush).then_some(*gap)));
             }
             ConstraintKind::NorthOf { gap, flush, .. } => {
                 has_vert_pos[u] = true;
                 y_edges.push((u, v));
-                if !*flush {
-                    rules.push(LinearRule::diff(
-                        VarRef::Node(v, VarAxis::Top),
-                        VarRef::Node(u, VarAxis::Bottom),
-                        RuleOp::Eq,
-                        *gap,
-                        STRENGTH_PREFERRED_GAP,
-                    ));
-                }
+                direct_dir_pairs.insert(ordered_pair(u, v));
+                peer_buckets
+                    .entry((v, PeerSide::North))
+                    .or_default()
+                    .push(u);
+                peer_buckets
+                    .entry((u, PeerSide::South))
+                    .or_default()
+                    .push(v);
+                directional_records.push((u, v, PeerSide::North, (!*flush).then_some(*gap)));
             }
             ConstraintKind::AlignX { .. }
             | ConstraintKind::AlignLeft { .. }
@@ -1334,137 +1642,230 @@ fn build_soft_rules(
                 has_vert_pos[v] = true;
                 y_edges.push((u, v));
             }
-            ConstraintKind::Flush { side, .. } => match side {
-                FlushSide::East | FlushSide::West => {
+            ConstraintKind::Flush { side, .. } => {
+                let peer_side = match side {
+                    FlushSide::East => PeerSide::East,
+                    FlushSide::West => PeerSide::West,
+                    FlushSide::North => PeerSide::North,
+                    FlushSide::South => PeerSide::South,
+                };
+                if peer_side.is_horizontal() {
                     has_horiz_pos[u] = true;
                     x_edges.push((u, v));
-                }
-                FlushSide::North | FlushSide::South => {
+                } else {
                     has_vert_pos[u] = true;
                     y_edges.push((u, v));
                 }
-            },
+                direct_dir_pairs.insert(ordered_pair(u, v));
+                peer_buckets.entry((v, peer_side)).or_default().push(u);
+                peer_buckets
+                    .entry((u, peer_side.opposite()))
+                    .or_default()
+                    .push(v);
+                directional_records.push((u, v, peer_side, None));
+            }
             ConstraintKind::Inside { .. } => {}
         }
     }
 
-    // Tier 2: Perpendicular alignment and peer staggering for directional relative constraints.
-    let mut horiz_peers: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
-    let mut vert_peers: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
+    // Deduplicate and deterministically sort peer buckets by node declaration index (0..n).
+    for peers in peer_buckets.values_mut() {
+        peers.sort_unstable();
+        peers.dedup();
+    }
+
+    // Tier 2: Unified peer staggering across inverse directions and perpendicular alignments.
+    let mut suppress_pref_gap: BTreeSet<(usize, usize, PeerSide)> = BTreeSet::new();
+    let mut suppress_perp_x: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut suppress_perp_y: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut staggered_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for (&(anchor, side), peers) in &peer_buckets {
+        if peers.len() < 2 {
+            continue;
+        }
+        let first = peers[0];
+        let is_horiz_side = side.is_horizontal();
+        let mut perp_peers: Vec<usize> = Vec::new();
+        let mut dir_peers: Vec<usize> = Vec::new();
+
+        for &peer in &peers[1..] {
+            let perp_pinned = if is_horiz_side {
+                has_vert_pos[peer]
+            } else {
+                has_horiz_pos[peer]
+            };
+            if perp_pinned {
+                dir_peers.push(peer);
+            } else {
+                perp_peers.push(peer);
+            }
+            if is_horiz_side {
+                suppress_perp_y.insert(ordered_pair(anchor, peer));
+            } else {
+                suppress_perp_x.insert(ordered_pair(anchor, peer));
+            }
+        }
+
+        // Stagger unpinned peers along the perpendicular axis starting after `first`.
+        let mut prev = first;
+        for &curr in &perp_peers {
+            let pair_key = ordered_pair(prev, curr);
+            if !direct_dir_pairs.contains(&pair_key) && staggered_pairs.insert(pair_key) {
+                if is_horiz_side {
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(curr, VarAxis::Top),
+                        VarRef::Node(prev, VarAxis::Bottom),
+                        RuleOp::Ge,
+                        input.default_gap,
+                        STRENGTH_STAGGER_MIN,
+                    ));
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(curr, VarAxis::Top),
+                        VarRef::Node(prev, VarAxis::Bottom),
+                        RuleOp::Eq,
+                        input.default_gap,
+                        STRENGTH_STAGGER_EXACT,
+                    ));
+                    y_edges.push((curr, prev));
+                } else {
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(curr, VarAxis::Left),
+                        VarRef::Node(prev, VarAxis::Right),
+                        RuleOp::Ge,
+                        input.default_gap,
+                        STRENGTH_STAGGER_MIN,
+                    ));
+                    rules.push(LinearRule::diff(
+                        VarRef::Node(curr, VarAxis::Left),
+                        VarRef::Node(prev, VarAxis::Right),
+                        RuleOp::Eq,
+                        input.default_gap,
+                        STRENGTH_STAGGER_EXACT,
+                    ));
+                    x_edges.push((curr, prev));
+                }
+            }
+            prev = curr;
+        }
+
+        // Stagger perpendicularly pinned peers along the directional axis and suppress
+        // their preferred-gap equality to `anchor` so they do not pile onto `first`.
+        if let Some(&first_dir) = dir_peers.first() {
+            let mut staggered_first_dir = false;
+            for pred in std::iter::once(first).chain(perp_peers.iter().copied()) {
+                let pair_key = ordered_pair(pred, first_dir);
+                if !direct_dir_pairs.contains(&pair_key) && staggered_pairs.insert(pair_key) {
+                    push_directional_stagger(
+                        pred,
+                        first_dir,
+                        side,
+                        input.default_gap,
+                        pred == first,
+                        &mut rules,
+                    );
+                    if is_horiz_side {
+                        x_edges.push((first_dir, pred));
+                    } else {
+                        y_edges.push((first_dir, pred));
+                    }
+                    staggered_first_dir = true;
+                }
+            }
+            if staggered_first_dir {
+                suppress_pref_gap.insert((anchor, first_dir, side));
+            }
+            for pair in dir_peers.windows(2) {
+                let prev_dir = pair[0];
+                let curr_dir = pair[1];
+                let pair_key = ordered_pair(prev_dir, curr_dir);
+                if !direct_dir_pairs.contains(&pair_key) && staggered_pairs.insert(pair_key) {
+                    push_directional_stagger(
+                        prev_dir,
+                        curr_dir,
+                        side,
+                        input.default_gap,
+                        true,
+                        &mut rules,
+                    );
+                    if is_horiz_side {
+                        x_edges.push((curr_dir, prev_dir));
+                    } else {
+                        y_edges.push((curr_dir, prev_dir));
+                    }
+                    suppress_pref_gap.insert((anchor, curr_dir, side));
+                }
+            }
+        }
+    }
+
+    // Emit preferred exact directional gaps unless suppressed for a directionally staggered peer.
+    for &(u, v, side, gap_opt) in &directional_records {
+        let Some(gap) = gap_opt else {
+            continue;
+        };
+        if suppress_pref_gap.contains(&(v, u, side))
+            || suppress_pref_gap.contains(&(u, v, side.opposite()))
+        {
+            continue;
+        }
+        let (a, b) = match side {
+            PeerSide::East => (
+                VarRef::Node(u, VarAxis::Left),
+                VarRef::Node(v, VarAxis::Right),
+            ),
+            PeerSide::West => (
+                VarRef::Node(v, VarAxis::Left),
+                VarRef::Node(u, VarAxis::Right),
+            ),
+            PeerSide::South => (
+                VarRef::Node(u, VarAxis::Top),
+                VarRef::Node(v, VarAxis::Bottom),
+            ),
+            PeerSide::North => (
+                VarRef::Node(v, VarAxis::Top),
+                VarRef::Node(u, VarAxis::Bottom),
+            ),
+        };
+        rules.push(LinearRule::diff(
+            a,
+            b,
+            RuleOp::Eq,
+            gap,
+            STRENGTH_PREFERRED_GAP,
+        ));
+    }
+
+    // Emit soft perpendicular alignment on the first non-suppressed directional target per node.
     let mut assigned_perp_y: BTreeSet<usize> = BTreeSet::new();
     let mut assigned_perp_x: BTreeSet<usize> = BTreeSet::new();
-
-    for constraint in &input.constraints {
-        let u = id_to_idx[&constraint.node_id];
-        let v = id_to_idx[constraint_target(&constraint.kind)];
-        match &constraint.kind {
-            ConstraintKind::EastOf { .. }
-            | ConstraintKind::Flush {
-                side: FlushSide::East,
-                ..
-            } => {
-                if !has_vert_pos[u] && assigned_perp_y.insert(u) {
-                    horiz_peers.entry((v, true)).or_default().push(u);
-                }
+    for &(u, v, side, _) in &directional_records {
+        if side.is_horizontal() {
+            if !has_vert_pos[u]
+                && !suppress_perp_y.contains(&ordered_pair(u, v))
+                && assigned_perp_y.insert(u)
+            {
+                rules.push(LinearRule::diff(
+                    VarRef::Node(u, VarAxis::Top),
+                    VarRef::Node(v, VarAxis::Top),
+                    RuleOp::Eq,
+                    0.0,
+                    STRENGTH_PERP_ALIGN,
+                ));
+                y_edges.push((u, v));
             }
-            ConstraintKind::WestOf { .. }
-            | ConstraintKind::Flush {
-                side: FlushSide::West,
-                ..
-            } => {
-                if !has_vert_pos[u] && assigned_perp_y.insert(u) {
-                    horiz_peers.entry((v, false)).or_default().push(u);
-                }
-            }
-            ConstraintKind::SouthOf { .. }
-            | ConstraintKind::Flush {
-                side: FlushSide::South,
-                ..
-            } => {
-                if !has_horiz_pos[u] && assigned_perp_x.insert(u) {
-                    vert_peers.entry((v, true)).or_default().push(u);
-                }
-            }
-            ConstraintKind::NorthOf { .. }
-            | ConstraintKind::Flush {
-                side: FlushSide::North,
-                ..
-            } => {
-                if !has_horiz_pos[u] && assigned_perp_x.insert(u) {
-                    vert_peers.entry((v, false)).or_default().push(u);
-                }
-            }
-            ConstraintKind::AlignX { .. }
-            | ConstraintKind::AlignY { .. }
-            | ConstraintKind::AlignLeft { .. }
-            | ConstraintKind::AlignRight { .. }
-            | ConstraintKind::AlignTop { .. }
-            | ConstraintKind::AlignBottom { .. }
-            | ConstraintKind::Inside { .. } => {}
-        }
-    }
-
-    for ((target, _is_east), peers) in &horiz_peers {
-        if let Some(&first) = peers.first() {
+        } else if !has_horiz_pos[u]
+            && !suppress_perp_x.contains(&ordered_pair(u, v))
+            && assigned_perp_x.insert(u)
+        {
             rules.push(LinearRule::diff(
-                VarRef::Node(first, VarAxis::Top),
-                VarRef::Node(*target, VarAxis::Top),
+                VarRef::Node(u, VarAxis::Left),
+                VarRef::Node(v, VarAxis::Left),
                 RuleOp::Eq,
                 0.0,
                 STRENGTH_PERP_ALIGN,
             ));
-            y_edges.push((first, *target));
-            for pair in peers.windows(2) {
-                let prev = pair[0];
-                let curr = pair[1];
-                rules.push(LinearRule::diff(
-                    VarRef::Node(curr, VarAxis::Top),
-                    VarRef::Node(prev, VarAxis::Bottom),
-                    RuleOp::Ge,
-                    input.default_gap,
-                    STRENGTH_STAGGER_MIN,
-                ));
-                rules.push(LinearRule::diff(
-                    VarRef::Node(curr, VarAxis::Top),
-                    VarRef::Node(prev, VarAxis::Bottom),
-                    RuleOp::Eq,
-                    input.default_gap,
-                    STRENGTH_STAGGER_EXACT,
-                ));
-                y_edges.push((curr, prev));
-            }
-        }
-    }
-
-    for ((target, _is_south), peers) in &vert_peers {
-        if let Some(&first) = peers.first() {
-            rules.push(LinearRule::diff(
-                VarRef::Node(first, VarAxis::Left),
-                VarRef::Node(*target, VarAxis::Left),
-                RuleOp::Eq,
-                0.0,
-                STRENGTH_PERP_ALIGN,
-            ));
-            x_edges.push((first, *target));
-            for pair in peers.windows(2) {
-                let prev = pair[0];
-                let curr = pair[1];
-                rules.push(LinearRule::diff(
-                    VarRef::Node(curr, VarAxis::Left),
-                    VarRef::Node(prev, VarAxis::Right),
-                    RuleOp::Ge,
-                    input.default_gap,
-                    STRENGTH_STAGGER_MIN,
-                ));
-                rules.push(LinearRule::diff(
-                    VarRef::Node(curr, VarAxis::Left),
-                    VarRef::Node(prev, VarAxis::Right),
-                    RuleOp::Eq,
-                    input.default_gap,
-                    STRENGTH_STAGGER_EXACT,
-                ));
-                x_edges.push((curr, prev));
-            }
+            x_edges.push((u, v));
         }
     }
 
@@ -1612,6 +2013,51 @@ fn build_soft_rules(
     }
 
     (rules, aux_count)
+}
+
+/// Emits directional stagger rules placing `curr` past `prev` along `side`.
+fn push_directional_stagger(
+    prev: usize,
+    curr: usize,
+    side: PeerSide,
+    gap: f64,
+    include_exact: bool,
+    rules: &mut Vec<LinearRule>,
+) {
+    let (a, b) = match side {
+        PeerSide::South => (
+            VarRef::Node(curr, VarAxis::Top),
+            VarRef::Node(prev, VarAxis::Bottom),
+        ),
+        PeerSide::North => (
+            VarRef::Node(prev, VarAxis::Top),
+            VarRef::Node(curr, VarAxis::Bottom),
+        ),
+        PeerSide::East => (
+            VarRef::Node(curr, VarAxis::Left),
+            VarRef::Node(prev, VarAxis::Right),
+        ),
+        PeerSide::West => (
+            VarRef::Node(prev, VarAxis::Left),
+            VarRef::Node(curr, VarAxis::Right),
+        ),
+    };
+    rules.push(LinearRule::diff(
+        a,
+        b,
+        RuleOp::Ge,
+        gap,
+        STRENGTH_STAGGER_MIN,
+    ));
+    if include_exact {
+        rules.push(LinearRule::diff(
+            a,
+            b,
+            RuleOp::Eq,
+            gap,
+            STRENGTH_STAGGER_EXACT,
+        ));
+    }
 }
 
 /// Walks up `effective_parent` from `node` to find the immediate child of `target_parent`, if any.
@@ -3126,6 +3572,491 @@ mod tests {
                 assert_eq!(conflicts.len(), 3);
                 let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
                 assert_eq!(lines, vec![1, 2, 3]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mus_scales_past_512_with_trailing_redundant_constraints_critic_p1_3() {
+        let mut constraints = vec![
+            constraint(
+                "b",
+                ConstraintKind::EastOf {
+                    target: String::from("a"),
+                    gap: 24.0,
+                    flush: false,
+                },
+                "b east_of a",
+                3,
+            ),
+            constraint(
+                "b",
+                ConstraintKind::WestOf {
+                    target: String::from("a"),
+                    gap: 24.0,
+                    flush: false,
+                },
+                "b west_of a",
+                4,
+            ),
+        ];
+        for i in 0..511_u32 {
+            constraints.push(constraint(
+                "b",
+                ConstraintKind::AlignY {
+                    target: String::from("a"),
+                },
+                "b align_y a",
+                5 + i,
+            ));
+        }
+
+        let err = solve_layout(&SolverInput {
+            nodes: vec![node("a", 80.0, 40.0, 1), node("b", 80.0, 40.0, 2)],
+            constraints,
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect_err("east_of + west_of + 511 trailing align_y must be Overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(
+                    conflicts.len(),
+                    2,
+                    "expected exact 2-line MUS, got {conflicts:?}"
+                );
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![3, 4]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mus_scales_past_600_distinct_chain_groups_challenger_p3_1() {
+        let chain_len = 601_usize;
+        let mut nodes: Vec<SolverNodeSpec> = Vec::with_capacity(chain_len);
+        for i in 0..chain_len {
+            nodes.push(node(&format!("n{i}"), 60.0, 30.0, (i + 1) as u32));
+        }
+        let mut constraints: Vec<SolverConstraint> = Vec::with_capacity(602);
+        for i in 1..chain_len {
+            constraints.push(constraint(
+                &format!("n{i}"),
+                ConstraintKind::SouthOf {
+                    target: format!("n{}", i - 1),
+                    gap: 16.0,
+                    flush: false,
+                },
+                &format!("n{i} south_of n{}", i - 1),
+                1000 + i as u32,
+            ));
+        }
+        constraints.push(constraint(
+            "n1",
+            ConstraintKind::EastOf {
+                target: String::from("n0"),
+                gap: 20.0,
+                flush: false,
+            },
+            "n1 east_of n0",
+            2001,
+        ));
+        constraints.push(constraint(
+            "n1",
+            ConstraintKind::WestOf {
+                target: String::from("n0"),
+                gap: 20.0,
+                flush: false,
+            },
+            "n1 west_of n0",
+            2002,
+        ));
+
+        let err = solve_layout(&SolverInput {
+            nodes,
+            constraints,
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        })
+        .expect_err("600 south_of chain + east_of/west_of conflict must be Overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                assert_eq!(
+                    conflicts.len(),
+                    2,
+                    "expected exact 2-line MUS, got {conflicts:?}"
+                );
+                let lines: Vec<u32> = conflicts.iter().map(|c| c.provenance.span.line).collect();
+                assert_eq!(lines, vec![2001, 2002]);
+            }
+            other => panic!("expected Overconstrained, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inverse_direction_peers_stagger_without_overlap_critic_p2_4() {
+        let input = SolverInput {
+            nodes: vec![
+                node("a", 48.0, 32.0, 1),
+                node("b", 48.0, 32.0, 2),
+                node("c", 48.0, 32.0, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 32.0,
+                        flush: false,
+                    },
+                    "b east_of a",
+                    2,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::WestOf {
+                        target: String::from("b"),
+                        gap: 32.0,
+                        flush: false,
+                    },
+                    "c west_of b",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 24.0,
+            default_gap: 32.0,
+        };
+
+        let layout = solve_layout(&input).expect("inverse direction peers should solve");
+        let ra = layout.rects["a"];
+        let rb = layout.rects["b"];
+        let rc = layout.rects["c"];
+
+        assert!(rb.x0 >= ra.x1 + 32.0 - EPS);
+        assert!(rb.x0 >= rc.x1 + 32.0 - EPS);
+        assert!(!rects_overlap(ra, rb), "a overlaps b: {ra:?} vs {rb:?}");
+        assert!(!rects_overlap(ra, rc), "a overlaps c: {ra:?} vs {rc:?}");
+        assert!(!rects_overlap(rb, rc), "b overlaps c: {rb:?} vs {rc:?}");
+
+        // Determinism check across repeated solves.
+        let rerun = solve_layout(&input).expect("repeated solve should succeed");
+        assert_eq!(layout, rerun);
+    }
+
+    #[test]
+    fn aligned_peers_stagger_along_directional_axis_challenger_p2_2() {
+        // Vertical stack: hub + 6 peers all south_of(hub) | align_x(hub)
+        let mut v_nodes = vec![node("hub", 120.0, 44.0, 1)];
+        let mut v_constraints = Vec::new();
+        for i in 1..=6_u32 {
+            let id = format!("item{i}");
+            v_nodes.push(node(&id, 100.0, 36.0, i + 1));
+            v_constraints.push(constraint(
+                &id,
+                ConstraintKind::SouthOf {
+                    target: String::from("hub"),
+                    gap: 24.0,
+                    flush: false,
+                },
+                &format!("{id} south_of hub"),
+                i + 1,
+            ));
+            v_constraints.push(constraint(
+                &id,
+                ConstraintKind::AlignX {
+                    target: String::from("hub"),
+                },
+                &format!("{id} align_x hub"),
+                i + 1,
+            ));
+        }
+
+        let v_layout = solve_layout(&SolverInput {
+            nodes: v_nodes,
+            constraints: v_constraints,
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 20.0,
+        })
+        .expect("6 aligned south_of peers should solve");
+
+        let hub_r = v_layout.rects["hub"];
+        let hub_cx = (hub_r.x0 + hub_r.x1) * 0.5;
+        let mut prev_bottom = hub_r.y1;
+        for i in 1..=6 {
+            let r = v_layout.rects[&format!("item{i}")];
+            assert!(
+                approx_eq((r.x0 + r.x1) * 0.5, hub_cx),
+                "item{i} must stay center-aligned on hub"
+            );
+            assert!(
+                r.y0 >= prev_bottom + 20.0 - EPS,
+                "item{i} must stack cleanly below previous item"
+            );
+            prev_bottom = r.y1;
+        }
+        let v_all: Vec<_> = v_layout.rects.values().copied().collect();
+        for i in 0..v_all.len() {
+            for j in (i + 1)..v_all.len() {
+                assert!(!rects_overlap(v_all[i], v_all[j]));
+            }
+        }
+
+        // Horizontal row: hub + 4 peers all east_of(hub) | align_top(hub)
+        let mut h_nodes = vec![node("hub", 100.0, 48.0, 1)];
+        let mut h_constraints = Vec::new();
+        for i in 1..=4_u32 {
+            let id = format!("peer{i}");
+            h_nodes.push(node(&id, 90.0, 40.0, i + 1));
+            h_constraints.push(constraint(
+                &id,
+                ConstraintKind::EastOf {
+                    target: String::from("hub"),
+                    gap: 24.0,
+                    flush: false,
+                },
+                &format!("{id} east_of hub"),
+                i + 1,
+            ));
+            h_constraints.push(constraint(
+                &id,
+                ConstraintKind::AlignTop {
+                    target: String::from("hub"),
+                },
+                &format!("{id} align_top hub"),
+                i + 1,
+            ));
+        }
+
+        let h_layout = solve_layout(&SolverInput {
+            nodes: h_nodes,
+            constraints: h_constraints,
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 20.0,
+        })
+        .expect("4 aligned east_of peers should solve");
+
+        let h_hub = h_layout.rects["hub"];
+        let mut prev_right = h_hub.x1;
+        for i in 1..=4 {
+            let r = h_layout.rects[&format!("peer{i}")];
+            assert!(
+                approx_eq(r.y0, h_hub.y0),
+                "peer{i} must stay top-aligned with hub"
+            );
+            assert!(
+                r.x0 >= prev_right + 20.0 - EPS,
+                "peer{i} must stagger east of previous peer"
+            );
+            prev_right = r.x1;
+        }
+        let h_all: Vec<_> = h_layout.rects.values().copied().collect();
+        for i in 0..h_all.len() {
+            for j in (i + 1)..h_all.len() {
+                assert!(!rects_overlap(h_all[i], h_all[j]));
+            }
+        }
+
+        // Edge case: only p1 aligned to hub, plus p0 aligned to hub & p1 aligned to p0
+        let mixed_a = solve_layout(&SolverInput {
+            nodes: vec![
+                node("hub", 100.0, 40.0, 1),
+                node("p0", 120.0, 40.0, 2),
+                node("p1", 100.0, 40.0, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "p0",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "p0 south_of hub",
+                    2,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "p1 south_of hub",
+                    3,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p1 align_x hub",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 20.0,
+        })
+        .expect("mixed p0 unaligned + p1 aligned should solve");
+        assert!(!rects_overlap(mixed_a.rects["p0"], mixed_a.rects["p1"]));
+        assert!(!rects_overlap(mixed_a.rects["hub"], mixed_a.rects["p0"]));
+        assert!(!rects_overlap(mixed_a.rects["hub"], mixed_a.rects["p1"]));
+
+        let mixed_b = solve_layout(&SolverInput {
+            nodes: vec![
+                node("hub", 100.0, 40.0, 1),
+                node("p0", 100.0, 40.0, 2),
+                node("p1", 100.0, 40.0, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "p0",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "p0 south_of hub",
+                    2,
+                ),
+                constraint(
+                    "p0",
+                    ConstraintKind::AlignX {
+                        target: String::from("hub"),
+                    },
+                    "p0 align_x hub",
+                    2,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::SouthOf {
+                        target: String::from("hub"),
+                        gap: 20.0,
+                        flush: false,
+                    },
+                    "p1 south_of hub",
+                    3,
+                ),
+                constraint(
+                    "p1",
+                    ConstraintKind::AlignX {
+                        target: String::from("p0"),
+                    },
+                    "p1 align_x p0",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 20.0,
+        })
+        .expect("p0 aligned to hub + p1 aligned to p0 should solve");
+        assert!(!rects_overlap(mixed_b.rects["p0"], mixed_b.rects["p1"]));
+        assert!(!rects_overlap(mixed_b.rects["hub"], mixed_b.rects["p0"]));
+        assert!(!rects_overlap(mixed_b.rects["hub"], mixed_b.rects["p1"]));
+    }
+
+    #[test]
+    fn numeric_range_guards_reject_extreme_and_sub_minimum_values_critic_p2_6() {
+        // Huge gap = 1e18
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![node("a", 80.0, 40.0, 1), node("b", 80.0, 40.0, 2)],
+                constraints: vec![constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 1e18,
+                        flush: false,
+                    },
+                    "huge gap",
+                    2,
+                )],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 24.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Huge fixed_w = 1e18
+        let mut huge_fixed = node("a", 80.0, 40.0, 1);
+        huge_fixed.fixed_w = Some(1e18);
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![huge_fixed],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 24.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+
+        // Tiny fixed_w = 1e-5 (< MIN_FIXED_EXTENT)
+        let mut tiny_fixed = node("a", 80.0, 40.0, 1);
+        tiny_fixed.fixed_w = Some(1e-5);
+        assert!(matches!(
+            solve_layout(&SolverInput {
+                nodes: vec![tiny_fixed],
+                constraints: vec![],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 24.0,
+            }),
+            Err(SolverError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn mus_group_descriptions_are_crisp_and_distinct_challenger_p2_3() {
+        let mut z = container("z", 60.0, 60.0, 20.0, 16.0, 1);
+        z.fixed_w = Some(100.0);
+
+        let mut a = node("a", 60.0, 40.0, 2);
+        a.fixed_w = Some(120.0);
+        a.parent_id = Some(String::from("z"));
+
+        let err = solve_layout(&SolverInput {
+            nodes: vec![z, a],
+            constraints: vec![],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 12.0,
+            default_gap: 20.0,
+        })
+        .expect_err("oversized child inside fixed zone must be Overconstrained");
+
+        match err {
+            SolverError::Overconstrained { conflicts } => {
+                let descs: Vec<&str> = conflicts.iter().map(|c| c.description.as_str()).collect();
+                assert_eq!(
+                    descs,
+                    vec![
+                        "fixed width of 'z' = 100",
+                        "containment of 'a' inside 'z' (pad=16)",
+                        "fixed width of 'a' = 120",
+                    ]
+                );
             }
             other => panic!("expected Overconstrained, got {other:?}"),
         }
