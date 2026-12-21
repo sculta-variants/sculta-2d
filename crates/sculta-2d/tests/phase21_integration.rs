@@ -1306,6 +1306,87 @@ arrow(b.east -> c.west, id="a.east", role="flow", label="ok")
             );
             assert_eq!(nfc_res.status.code(), Some(2));
             assert_eq!(fs::read_dir(&nfc_dir).expect("read nfc").count(), 0);
+
+            // 7d. Inherited deny delete ACL leaves zero staging files with or without RLIMIT_FSIZE=128.
+            let ddi_dir = acl_root.join("ddi");
+            fs::create_dir_all(&ddi_dir).expect("mkdir ddi");
+            assert!(
+                Command::new("/bin/chmod")
+                    .args([
+                        "+a",
+                        &format!("user:{user} deny delete,file_inherit,only_inherit")
+                    ])
+                    .arg(&ddi_dir)
+                    .status()
+                    .expect("/bin/chmod +a ddi")
+                    .success()
+            );
+            let ddi_out = ddi_dir.join("a.svg");
+            let ddi_plain = run_cli(
+                &["export", &clean_s, "--out", &ddi_out.to_string_lossy()],
+                None,
+            );
+            assert_eq!(ddi_plain.status.code(), Some(2));
+            assert_eq!(fs::read_dir(&ddi_dir).expect("read ddi").count(), 0);
+
+            let ddi_lim = Command::new("python3")
+                .args(["-c", py_script, bin(), &clean_s, &ddi_out.to_string_lossy()])
+                .output()
+                .expect("run python3 ddi rlimit");
+            assert_eq!(ddi_lim.status.code(), Some(2));
+            assert_eq!(fs::read_dir(&ddi_dir).expect("read ddi").count(), 0);
+
+            // 7e. Inherited everyone allow read (alone & combined with deny delete) rejects cleanly.
+            let rdi_dir = acl_root.join("rdi");
+            fs::create_dir_all(&rdi_dir).expect("mkdir rdi");
+            let rdi_svg = rdi_dir.join("a.svg");
+            let rdi_meta = rdi_dir.join("a.svg.sculta-meta.json");
+            fs::write(&rdi_svg, b"PRIV_A").expect("write rdi_svg");
+            fs::write(&rdi_meta, b"PRIV_META").expect("write rdi_meta");
+            fs::set_permissions(&rdi_svg, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+            fs::set_permissions(&rdi_meta, fs::Permissions::from_mode(0o640)).expect("chmod 640");
+            assert!(
+                Command::new("/bin/chmod")
+                    .args(["+a", "group:everyone allow read,file_inherit,only_inherit"])
+                    .arg(&rdi_dir)
+                    .status()
+                    .expect("/bin/chmod +a rdi")
+                    .success()
+            );
+            let rdi_res = run_cli(
+                &["export", &clean_s, "--out", &rdi_svg.to_string_lossy()],
+                None,
+            );
+            assert_eq!(rdi_res.status.code(), Some(2));
+            assert_eq!(fs::read(&rdi_svg).expect("read rdi_svg"), b"PRIV_A");
+            assert_eq!(fs::read(&rdi_meta).expect("read rdi_meta"), b"PRIV_META");
+            let rdi_ls = Command::new("/bin/ls")
+                .args(["-le"])
+                .arg(&rdi_svg)
+                .output()
+                .expect("/bin/ls -le rdi");
+            assert!(!String::from_utf8_lossy(&rdi_ls.stdout).contains("everyone"));
+            assert_eq!(fs::read_dir(&rdi_dir).expect("read rdi").count(), 2);
+
+            assert!(
+                Command::new("/bin/chmod")
+                    .args([
+                        "+a",
+                        &format!("user:{user} deny delete,file_inherit,only_inherit")
+                    ])
+                    .arg(&rdi_dir)
+                    .status()
+                    .expect("/bin/chmod +a rdi combined")
+                    .success()
+            );
+            let rdi_comb_lim = Command::new("python3")
+                .args(["-c", py_script, bin(), &clean_s, &rdi_svg.to_string_lossy()])
+                .output()
+                .expect("run python3 rdi combined rlimit");
+            assert_eq!(rdi_comb_lim.status.code(), Some(2));
+            assert_eq!(fs::read(&rdi_svg).expect("read rdi_svg"), b"PRIV_A");
+            assert_eq!(fs::read(&rdi_meta).expect("read rdi_meta"), b"PRIV_META");
+            assert_eq!(fs::read_dir(&rdi_dir).expect("read rdi").count(), 2);
         }
     }
 

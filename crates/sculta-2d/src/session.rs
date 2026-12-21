@@ -850,19 +850,95 @@ mod macos_fs {
     const DARWIN_DELETE_OK: c_int = 1 << 12;
     const DARWIN_RMFILE_OK: c_int = 1 << 14;
     const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_ENTRY_FILE_INHERIT: c_int = 1 << 5;
     const ENOTSUP: i32 = 45;
     const EOPNOTSUPP: i32 = 102;
 
     unsafe extern "C" {
         fn faccessat(dirfd: c_int, pathname: *const c_char, mode: c_int, flags: c_int) -> c_int;
+        fn acl_get_file(path_p: *const c_char, acl_type: c_int) -> *mut c_void;
         fn acl_get_link_np(path_p: *const c_char, acl_type: c_int) -> *mut c_void;
         fn acl_set_link_np(path_p: *const c_char, acl_type: c_int, acl: *mut c_void) -> c_int;
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
+        fn acl_get_flagset_np(obj_p: *mut c_void, flagset_p: *mut *mut c_void) -> c_int;
+        fn acl_get_flag_np(flagset_d: *mut c_void, flag: c_int) -> c_int;
         fn acl_free(obj_p: *mut c_void) -> c_int;
     }
 
     fn path_cstring(path: &Path) -> Result<CString, io::Error> {
         CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+
+    fn parent_has_file_inherit_acl(c_path: &CString) -> Result<bool, io::Error> {
+        // SAFETY: `c_path` is a valid NUL-terminated path; returned handle is owned by us if non-null.
+        let acl = unsafe { acl_get_file(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(err.raw_os_error(), Some(ENOTSUP | EOPNOTSUPP))
+            {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+
+        let mut result = Ok(false);
+        let mut entry_id = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `acl` is a live handle returned by `acl_get_file` and `entry` points to valid stack storage.
+            let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+            if rc != 0 {
+                break;
+            }
+            entry_id = ACL_NEXT_ENTRY;
+
+            let mut flagset: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `entry` was populated by `acl_get_entry` for live `acl`, and `flagset` is valid stack storage.
+            let fs_rc = unsafe { acl_get_flagset_np(entry, &mut flagset) };
+            if fs_rc != 0 {
+                result = Err(io::Error::last_os_error());
+                break;
+            }
+
+            // SAFETY: `flagset` was populated by `acl_get_flagset_np` for live `entry`.
+            let flag = unsafe { acl_get_flag_np(flagset, ACL_ENTRY_FILE_INHERIT) };
+            if flag < 0 {
+                result = Err(io::Error::last_os_error());
+                break;
+            }
+            if flag == 1 {
+                result = Ok(true);
+                break;
+            }
+        }
+
+        // SAFETY: `acl` was returned non-null by `acl_get_file` and is freed exactly once here.
+        let _ = unsafe { acl_free(acl) };
+        result
+    }
+
+    fn clear_extended_acl(dst_c: &CString) -> Result<(), io::Error> {
+        // SAFETY: `acl_init(0)` allocates an empty ACL handle owned by us when non-null.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dst_c` is a valid NUL-terminated path and `empty` is a live handle from `acl_init`.
+        let rc = unsafe { acl_set_link_np(dst_c.as_ptr(), ACL_TYPE_EXTENDED, empty) };
+        let set_err = (rc != 0).then(io::Error::last_os_error);
+        // SAFETY: `empty` was returned non-null by `acl_init` and is freed exactly once here.
+        let _ = unsafe { acl_free(empty) };
+        if let Some(err) = set_err
+            && !matches!(err.raw_os_error(), Some(ENOTSUP | EOPNOTSUPP))
+        {
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) fn check_parent_stageable(parent: &Path) -> Result<(), String> {
@@ -888,7 +964,17 @@ mod macos_fs {
                 parent.display()
             ));
         }
-        Ok(())
+        match parent_has_file_inherit_acl(&c_path) {
+            Ok(true) => Err(format!(
+                "parent directory `{}` has file-inheritable ACL entries that prevent safe private staging and cleanup",
+                parent.display()
+            )),
+            Ok(false) => Ok(()),
+            Err(err) => Err(format!(
+                "cannot inspect ACL on parent directory `{}`: {err}",
+                parent.display()
+            )),
+        }
     }
 
     pub(super) fn check_existing_target_replaceable(
@@ -927,9 +1013,10 @@ mod macos_fs {
         let acl = unsafe { acl_get_link_np(src_c.as_ptr(), ACL_TYPE_EXTENDED) };
         if acl.is_null() {
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound
-                || matches!(err.raw_os_error(), Some(ENOTSUP | EOPNOTSUPP))
-            {
+            if err.kind() == io::ErrorKind::NotFound {
+                return clear_extended_acl(&dst_c);
+            }
+            if matches!(err.raw_os_error(), Some(ENOTSUP | EOPNOTSUPP)) {
                 return Ok(());
             }
             return Err(err);
@@ -2499,6 +2586,165 @@ arrow(a.east -> b.west, role="flow", label="bad")
             .collect();
         names.sort();
         assert_eq!(names, vec!["a.svg", "a.svg.sculta-meta.json", "b.svg"]);
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    #[test]
+    fn macos_file_inherit_acls_are_rejected_and_absent_acl_is_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct AclDirGuard(std::path::PathBuf);
+        impl Drop for AclDirGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/bin/chmod")
+                    .args(["-RN"])
+                    .arg(&self.0)
+                    .status();
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sculta-2d-macos-inherit-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let _guard = AclDirGuard(dir.clone());
+
+        let user_out = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .expect("/usr/bin/id -un");
+        assert!(user_out.status.success());
+        let user = String::from_utf8_lossy(&user_out.stdout).trim().to_owned();
+
+        let mut session = SceneSession::with_fonts(test_fonts());
+
+        // Case 1: inherited deny delete on empty directory leaves zero files.
+        let dd_inh = dir.join("deny_del_inherit");
+        std::fs::create_dir_all(&dd_inh).expect("mkdir deny_del_inherit");
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args([
+                    "+a",
+                    &format!("user:{user} deny delete,file_inherit,only_inherit")
+                ])
+                .arg(&dd_inh)
+                .status()
+                .expect("/bin/chmod +a")
+                .success()
+        );
+        let res1 = session.eval(EvalRequest {
+            code: String::from(CLEAN_SRC),
+            out: vec![dd_inh.join("fig.svg").to_string_lossy().into_owned()],
+            ..EvalRequest::default()
+        });
+        assert_eq!(res1.exit_code, ExitCode::CliIoError);
+        assert_eq!(std::fs::read_dir(&dd_inh).expect("read dd_inh").count(), 0);
+
+        // Case 2: cross-dir with normal first dir and file_inherit second dir leaves both clean.
+        let normal = dir.join("normal");
+        std::fs::create_dir_all(&normal).expect("mkdir normal");
+        let n_svg = normal.join("a.svg");
+        let n_meta = normal.join("a.svg.sculta-meta.json");
+        std::fs::write(&n_svg, b"ORIG_A").expect("write a.svg");
+        std::fs::write(&n_meta, b"ORIG_META").expect("write a.meta");
+        let res2 = session.eval(EvalRequest {
+            code: String::from(CLEAN_SRC),
+            out: vec![
+                n_svg.to_string_lossy().into_owned(),
+                dd_inh.join("b.svg").to_string_lossy().into_owned(),
+            ],
+            ..EvalRequest::default()
+        });
+        assert_eq!(res2.exit_code, ExitCode::CliIoError);
+        assert_eq!(std::fs::read(&n_svg).expect("read n_svg"), b"ORIG_A");
+        assert_eq!(std::fs::read(&n_meta).expect("read n_meta"), b"ORIG_META");
+        assert_eq!(std::fs::read_dir(&dd_inh).expect("read dd_inh").count(), 0);
+
+        // Case 3: inherited everyone allow read over ACL-free private 0600/0640 files is rejected.
+        let rd_inh = dir.join("allow_read_inherit");
+        std::fs::create_dir_all(&rd_inh).expect("mkdir allow_read_inherit");
+        let p_svg = rd_inh.join("a.svg");
+        let p_meta = rd_inh.join("a.svg.sculta-meta.json");
+        std::fs::write(&p_svg, b"PRIV_A").expect("write priv a.svg");
+        std::fs::write(&p_meta, b"PRIV_META").expect("write priv a.meta");
+        std::fs::set_permissions(&p_svg, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+        std::fs::set_permissions(&p_meta, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod 640");
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "group:everyone allow read,file_inherit,only_inherit"])
+                .arg(&rd_inh)
+                .status()
+                .expect("/bin/chmod +a allow read")
+                .success()
+        );
+        let res3 = session.eval(EvalRequest {
+            code: String::from(CLEAN_SRC),
+            out: vec![p_svg.to_string_lossy().into_owned()],
+            ..EvalRequest::default()
+        });
+        assert_eq!(res3.exit_code, ExitCode::CliIoError);
+        assert_eq!(std::fs::read(&p_svg).expect("read p_svg"), b"PRIV_A");
+        assert_eq!(std::fs::read(&p_meta).expect("read p_meta"), b"PRIV_META");
+        assert_eq!(
+            std::fs::symlink_metadata(&p_svg)
+                .expect("meta p_svg")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&p_meta)
+                .expect("meta p_meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        let ls_out = std::process::Command::new("/bin/ls")
+            .args(["-le"])
+            .arg(&p_svg)
+            .output()
+            .expect("/bin/ls -le");
+        assert!(
+            !String::from_utf8_lossy(&ls_out.stdout).contains("everyone"),
+            "p_svg must remain ACL-free"
+        );
+        assert_eq!(std::fs::read_dir(&rd_inh).expect("read rd_inh").count(), 2);
+
+        // Case 4: copy_extended_acl clears an existing destination ACL when source has none.
+        let src_no_acl = normal.join("src_clean");
+        let dst_with_acl = normal.join("dst_acl");
+        std::fs::write(&src_no_acl, b"s").expect("write src_clean");
+        std::fs::write(&dst_with_acl, b"d").expect("write dst_acl");
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "group:nobody deny read"])
+                .arg(&dst_with_acl)
+                .status()
+                .expect("/bin/chmod +a dst")
+                .success()
+        );
+        super::macos_fs::copy_extended_acl(&src_no_acl, &dst_with_acl)
+            .expect("copy absent ACL should clear destination ACL");
+        let dst_ls = std::process::Command::new("/bin/ls")
+            .args(["-le"])
+            .arg(&dst_with_acl)
+            .output()
+            .expect("/bin/ls -le dst");
+        assert!(
+            !String::from_utf8_lossy(&dst_ls.stdout).contains("group:nobody"),
+            "destination ACL must be cleared when source has no ACL, got:\n{}",
+            String::from_utf8_lossy(&dst_ls.stdout)
+        );
     }
 
     #[test]
