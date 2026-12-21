@@ -1153,6 +1153,91 @@ fn dense_20_and_40_node_diagrams_compile_with_zero_errors_piercing_or_label_coll
     verify_dense_diagram("manual_40", &manual_40, 40, &fonts);
 }
 
+fn build_dense_layered_with_pipes(
+    cols: usize,
+    rows: usize,
+    pipe_cols: &[usize],
+    pipe_rows: usize,
+) -> String {
+    let mut src = build_dense_layered_dag(cols, rows);
+    for &c in pipe_cols {
+        for r in 0..pipe_rows {
+            let decl = format!("n_{c}_{r} = box(\"S{c}.{r}\", w=92, h=40)");
+            assert!(src.contains(&decl), "missing decl {decl}");
+            src = src.replace(&decl, &format!("{decl} | east_of(n_{}_{r}, gap=20)", c - 2));
+        }
+    }
+    src
+}
+
+fn build_layered_20_zoned_conflict() -> String {
+    let mut src = String::from(
+        "pack(\"figure\")\nunits(\"px\")\ntheme(\"clean-light\")\nlayout(\"layered\", dir=\"lr\", rank_gap=84, node_gap=32)\n\n",
+    );
+    src.push_str("z1 = zone(\"Conflicting\") {\n");
+    for c in 0..4 {
+        for r in 0..4 {
+            if c == 2 && r < 2 {
+                let _ = writeln!(
+                    src,
+                    "  a_{c}_{r} = box(\"A{c}.{r}\", w=88, h=40) | east_of(a_0_{r}, gap=20)"
+                );
+            } else {
+                let _ = writeln!(src, "  a_{c}_{r} = box(\"A{c}.{r}\", w=88, h=40)");
+            }
+        }
+    }
+    for c in 0..3 {
+        for r in 0..4 {
+            let _ = writeln!(src, "  arrow(a_{c}_{r} -> a_{}_{r}, role=\"flow\")", c + 1);
+        }
+    }
+    src.push_str("}\n\nz2 = zone(\"Clean\") {\n");
+    src.push_str("  p = box(\"P\", w=80, h=40)\n");
+    src.push_str("  q = box(\"Q\", w=80, h=40)\n");
+    src.push_str("  r = box(\"R\", w=80, h=40)\n");
+    src.push_str("  arrow(p -> q, role=\"flow\")\n");
+    src.push_str("  arrow(q -> r, role=\"flow\")\n");
+    src.push_str("}\n");
+    src
+}
+
+#[test]
+fn challenger_p2c_9node_repro_svg_is_byte_identical_across_40_runs() {
+    let fonts = test_fonts();
+    let src = r#"
+pack("figure")
+units("px")
+layout("layered", dir="lr")
+n0 = box("N0", w=61, h=41)
+n1 = box("N1", w=54, h=51)
+n2 = box("N2", w=74, h=48) | east_of(n1, gap=28)
+n3 = box("N3", w=90, h=42)
+n4 = box("N4", w=63, h=50)
+n5 = box("N5", w=55, h=44)
+n6 = box("N6", w=100, h=48)
+n7 = box("N7", w=98, h=51)
+n8 = box("N8", w=48, h=56)
+arrow(n0 -> n3)
+arrow(n6 -> n7, label="l1")
+arrow(n3 -> n6)
+arrow(n7 -> n8)
+arrow(n2 -> n8, label="l4")
+"#;
+    let first = compile_source(src, &fonts, CompileConfig::default()).expect("first compile");
+    assert_eq!(first.exit_code(), ExitCode::Success);
+    assert!(first.report.errors.is_empty(), "{:?}", first.report.errors);
+    let first_svg = sculta_scene2d::render_svg(first.scene.as_ref().expect("scene"));
+
+    for run in 1..40 {
+        let out = compile_source(src, &fonts, CompileConfig::default())
+            .unwrap_or_else(|e| panic!("run {run} compile failed: {e}"));
+        assert_eq!(out.exit_code(), ExitCode::Success);
+        let svg = sculta_scene2d::render_svg(out.scene.as_ref().expect("scene"));
+        assert_eq!(svg, first_svg, "SVG bytes diverged on run {run}");
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn dense_20_and_40_node_warm_render_and_lint_latency_report() {
@@ -1164,22 +1249,56 @@ fn dense_20_and_40_node_warm_render_and_lint_latency_report() {
         ("manual_20", build_dense_manual_grid(5, 4)),
         ("layered_40", build_dense_layered_dag(8, 5)),
         ("manual_40", build_dense_manual_grid(8, 5)),
+        (
+            "layered_40_4pipes",
+            build_dense_layered_with_pipes(8, 5, &[2, 5], 2),
+        ),
+        (
+            "layered_40_2pipes_4x10",
+            build_dense_layered_with_pipes(4, 10, &[2], 2),
+        ),
+        (
+            "layered_40_15pipes",
+            build_dense_layered_with_pipes(8, 5, &[2, 4, 6], 5),
+        ),
+        (
+            "layered_20_zoned_conflict",
+            build_layered_20_zoned_conflict(),
+        ),
     ];
 
     let mut medians: BTreeMap<&str, f64> = BTreeMap::new();
     for (name, src) in &cases {
         // Warmup run
         let warm = compile_source(src, &fonts, CompileConfig::default()).expect("warmup compile");
-        assert!(warm.report.errors.is_empty(), "{name} warmup errors");
-        let warm_svg = sculta_scene2d::render_svg(warm.scene.as_ref().expect("warmup scene"));
+        assert!(
+            warm.report.errors.is_empty(),
+            "{name} warmup errors: {:?}",
+            warm.report.errors
+        );
+        let warm_scene = warm.scene.as_ref().expect("warmup scene");
+        if *name == "layered_40_4pipes" {
+            for c in [2, 5] {
+                for r in 0..2 {
+                    let ra = node_rect(warm_scene, &format!("n_{}_{r}", c - 2));
+                    let rc = node_rect(warm_scene, &format!("n_{c}_{r}"));
+                    assert!(
+                        ((rc.x0 - ra.x1) - 20.0).abs() <= 1e-2,
+                        "{name}: exact east_of gap=20 violated for c={c} r={r}: {ra:?} -> {rc:?}"
+                    );
+                }
+            }
+        }
+        let warm_svg = sculta_scene2d::render_svg(warm_scene);
         assert!(!warm_svg.is_empty());
 
         let mut samples_ms: Vec<f64> = Vec::with_capacity(5);
-        for _ in 0..5 {
+        for run in 0..5 {
             let t0 = Instant::now();
             let out = compile_source(src, &fonts, CompileConfig::default()).expect("timed compile");
             assert!(out.report.errors.is_empty());
             let svg = sculta_scene2d::render_svg(out.scene.as_ref().expect("timed scene"));
+            assert_eq!(svg, warm_svg, "{name} SVG diverged on timed run {run}");
             std::hint::black_box(svg.len());
             samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
         }

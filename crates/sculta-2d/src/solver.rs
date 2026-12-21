@@ -11,8 +11,8 @@ use std::error::Error;
 use std::fmt;
 
 use kasuari::{
-    AddConstraintError, Constraint, Expression, RelationalOperator, Solver, Strength, Term,
-    Variable,
+    AddConstraintError, Constraint, Expression, RelationalOperator, RemoveConstraintError, Solver,
+    Strength, Term, Variable,
 };
 use sculta_core::lint::Rect2D;
 use sculta_scene2d::SourceProvenance;
@@ -33,26 +33,46 @@ const EMPTY_CANVAS_W: f64 = 320.0;
 /// Default canvas height returned when solving an empty node list without `canvas_h`.
 const EMPTY_CANVAS_H: f64 = 180.0;
 
-/// Soft constraint strength tiers (strictly below `Strength::REQUIRED`).
-const STRENGTH_LEAF_AUTOFIT: Strength = Strength::MEDIUM; // 1_000.0
-const STRENGTH_REPAIR_STRONG: Strength = Strength::new(900.0);
-const STRENGTH_PREFERRED_GAP: Strength = Strength::new(800.0);
-const STRENGTH_REPAIR_SOFT: Strength = Strength::new(650.0);
-const STRENGTH_BBOX_BOUND: Strength = Strength::new(500.0);
-const STRENGTH_SEED_SEP: Strength = Strength::new(350.0);
-const STRENGTH_STAGGER_MIN: Strength = Strength::new(200.0);
-const STRENGTH_SEED_EXACT: Strength = Strength::new(120.0);
-const STRENGTH_SEED_ALIGN: Strength = Strength::new(60.0);
-const STRENGTH_STAGGER_EXACT: Strength = Strength::new(50.0);
-const STRENGTH_PERP_ALIGN: Strength = Strength::new(20.0);
-const STRENGTH_CONTAINER_SHRINK: Strength = Strength::WEAK; // 1.0
-const STRENGTH_BBOX_TIGHT: Strength = Strength::new(0.2);
-const STRENGTH_PARENT_PIN: Strength = Strength::new(0.05);
-const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(0.02);
-const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(1e-5);
+/// Soft constraint strength tiers (strictly below `Strength::REQUIRED`, scaled 100x above
+/// kasuari's `near_zero = 1e-8` so deterministic tie-breaking perturbations stay exact).
+const STRENGTH_LEAF_AUTOFIT: Strength = Strength::new(100_000.0);
+const STRENGTH_REPAIR_STRONG: Strength = Strength::new(90_000.0);
+const STRENGTH_PREFERRED_GAP: Strength = Strength::new(80_000.0);
+const STRENGTH_REPAIR_SOFT: Strength = Strength::new(65_000.0);
+const STRENGTH_BBOX_BOUND: Strength = Strength::new(50_000.0);
+const STRENGTH_SEED_SEP: Strength = Strength::new(35_000.0);
+const STRENGTH_STAGGER_MIN: Strength = Strength::new(20_000.0);
+const STRENGTH_SEED_EXACT: Strength = Strength::new(12_000.0);
+const STRENGTH_REPAIR_EXACT: Strength = Strength::new(8_000.0);
+const STRENGTH_SEED_ALIGN: Strength = Strength::new(6_000.0);
+const STRENGTH_STAGGER_EXACT: Strength = Strength::new(5_000.0);
+const STRENGTH_PERP_ALIGN: Strength = Strength::new(2_000.0);
+const STRENGTH_CONTAINER_SHRINK: Strength = Strength::new(200.0);
+const STRENGTH_BBOX_TIGHT: Strength = Strength::new(40.0);
+const STRENGTH_PARENT_PIN: Strength = Strength::new(10.0);
+const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(4.0);
+const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(0.05);
 
 /// Maximum bounded repair iterations for residual seeded sibling overlaps.
 const MAX_SEED_REPAIR_ITERS: usize = 16;
+
+/// Maximum incremental trial evaluations across all Layer 2 repair iterations.
+const MAX_SEED_REPAIR_TRIALS: usize = 64;
+
+/// Initial overlap count above which Layer 2 skips straight to Layer 3a/3b fallback.
+const MAX_LAYER2_INITIAL_OVERLAPS: usize = 12;
+
+/// Applies a strictly decreasing, strictly convex deterministic perturbation in `(0.995, 1.0]`
+/// to every non-`REQUIRED` rule so equal-tier LP ties (including multi-rule sums) resolve to
+/// a unique optimum independent of `kasuari`'s internal HashMap iteration order.
+fn perturb_strength(base: Strength, seq: usize) -> Strength {
+    if base == Strength::REQUIRED {
+        return base;
+    }
+    let k = seq as f64;
+    let factor = 1.0 - 0.005 * (k / (k + 512.0));
+    base * factor
+}
 
 /// Side along which two nodes touch flush with zero gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -678,12 +698,13 @@ pub fn solve_layout_with_seed(
         seed,
     );
 
-    // 6. Final full solve in a fresh kasuari::Solver.
-    let mut raw_rects =
-        solve_raw_rects(n_nodes, &base_rules, &groups, &soft_rules, &[], aux_count)?;
+    // 6. Final full solve in a single reusable kasuari::Solver.
+    let (mut solver, node_vars, aux_vars) =
+        build_solved_system(n_nodes, &base_rules, &groups, &soft_rules, aux_count)?;
+    let mut raw_rects = read_raw_rects(&solver, &node_vars);
 
-    // 6b. Bounded surgical repair + scope-selective/manual fallback if soft seeding
-    // still left sibling overlaps (preserves hard SAT/MUS isolation above).
+    // 6b. Bounded incremental surgical repair + scope-selective/manual fallback if soft
+    // seeding still left sibling overlaps (preserves hard SAT/MUS isolation above).
     if let Some(layout_seed) = seed
         && !find_sibling_overlaps(&raw_rects, &effective_parent).is_empty()
     {
@@ -694,8 +715,10 @@ pub fn solve_layout_with_seed(
             &effective_parent_pad,
             &base_rules,
             &groups,
-            &soft_rules,
-            aux_count,
+            &mut solver,
+            &node_vars,
+            &aux_vars,
+            soft_rules.len(),
             layout_seed,
             raw_rects,
         )?;
@@ -2165,6 +2188,10 @@ fn build_soft_rules(
         ));
     }
 
+    for (seq, rule) in rules.iter_mut().enumerate() {
+        rule.strength = perturb_strength(rule.strength, seq);
+    }
+
     (rules, aux_count)
 }
 
@@ -2192,16 +2219,29 @@ fn compute_transitive_lt(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<BTreeSet<usi
     reach
 }
 
-/// Solves a fresh `kasuari::Solver` instance with base, hard user, soft, and optional
-/// repair rules, returning raw `[left, top, right, bottom]` rectangles for every node.
-fn solve_raw_rects(
+/// Reads raw `[left, top, right, bottom]` rectangles from an active `kasuari::Solver`.
+fn read_raw_rects(solver: &Solver, node_vars: &[[Variable; 4]]) -> Vec<[f64; 4]> {
+    let mut raw_rects = Vec::with_capacity(node_vars.len());
+    for vars in node_vars {
+        let l = solver.get_value(vars[VarAxis::Left.index()]);
+        let r = solver.get_value(vars[VarAxis::Right.index()]);
+        let t = solver.get_value(vars[VarAxis::Top.index()]);
+        let b = solver.get_value(vars[VarAxis::Bottom.index()]);
+        raw_rects.push([l, t, r, b]);
+    }
+    raw_rects
+}
+
+type SolvedSystem = (Solver, Vec<[Variable; 4]>, Vec<Variable>);
+
+/// Builds and solves a fresh `kasuari::Solver` populated with base, hard user, and soft rules.
+fn build_solved_system(
     n_nodes: usize,
     base_rules: &[LinearRule],
     groups: &[TaggedGroup],
     soft_rules: &[LinearRule],
-    extra_rules: &[LinearRule],
     aux_count: usize,
-) -> Result<Vec<[f64; 4]>, SolverError> {
+) -> Result<SolvedSystem, SolverError> {
     let (mut solver, node_vars, aux_vars) = init_solver(n_nodes, aux_count);
     for rule in base_rules {
         add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
@@ -2214,18 +2254,51 @@ fn solve_raw_rects(
     for rule in soft_rules {
         add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
     }
-    for rule in extra_rules {
-        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    Ok((solver, node_vars, aux_vars))
+}
+
+/// Solves a fresh `kasuari::Solver` instance with base, hard user, and soft rules,
+/// returning raw `[left, top, right, bottom]` rectangles for every node.
+fn solve_raw_rects(
+    n_nodes: usize,
+    base_rules: &[LinearRule],
+    groups: &[TaggedGroup],
+    soft_rules: &[LinearRule],
+    aux_count: usize,
+) -> Result<Vec<[f64; 4]>, SolverError> {
+    let (solver, node_vars, _aux_vars) =
+        build_solved_system(n_nodes, base_rules, groups, soft_rules, aux_count)?;
+    Ok(read_raw_rects(&solver, &node_vars))
+}
+
+/// Incrementally adds a soft trial constraint, returning `true` when newly inserted.
+fn add_trial_constraint(solver: &mut Solver, constraint: Constraint) -> Result<bool, SolverError> {
+    match solver.add_constraint(constraint) {
+        Ok(()) => Ok(true),
+        Err(AddConstraintError::DuplicateConstraint) => Ok(false),
+        Err(AddConstraintError::UnsatisfiableConstraint) => Err(SolverError::Internal(
+            String::from("unexpected unsatisfiable soft repair constraint"),
+        )),
+        Err(AddConstraintError::InternalSolverError(err)) => Err(SolverError::Internal(format!(
+            "kasuari internal error during repair add: {err}"
+        ))),
     }
-    let mut raw_rects = Vec::with_capacity(n_nodes);
-    for vars in &node_vars {
-        let l = solver.get_value(vars[VarAxis::Left.index()]);
-        let r = solver.get_value(vars[VarAxis::Right.index()]);
-        let t = solver.get_value(vars[VarAxis::Top.index()]);
-        let b = solver.get_value(vars[VarAxis::Bottom.index()]);
-        raw_rects.push([l, t, r, b]);
+}
+
+/// Removes a previously inserted soft trial constraint from the active solver.
+fn remove_trial_constraint(
+    solver: &mut Solver,
+    constraint: &Constraint,
+) -> Result<(), SolverError> {
+    match solver.remove_constraint(constraint) {
+        Ok(()) => Ok(()),
+        Err(RemoveConstraintError::UnknownConstraint) => Err(SolverError::Internal(String::from(
+            "missing soft trial constraint during repair removal",
+        ))),
+        Err(RemoveConstraintError::InternalSolverError(err)) => Err(SolverError::Internal(
+            format!("kasuari internal error during repair remove: {err}"),
+        )),
     }
-    Ok(raw_rects)
 }
 
 /// Returns all canonically sorted overlapping sibling pairs `(i, j)` (`i < j`).
@@ -2351,11 +2424,15 @@ fn project_axis_relations_to_scope(
 }
 
 /// Layer 2 + Layer 3 overlap repair for seeded layouts:
-/// 1. Tries bounded perpendicular-first separation rules at `STRENGTH_REPAIR_SOFT (650.0)`
-///    (preserving `STRENGTH_PREFERRED_GAP=800.0` where feasible), escalating to
-///    `STRENGTH_REPAIR_STRONG (900.0)` only when needed.
-/// 2. If any overlap still remains, falls back selectively by dropping only the
-///    overlapping scope(s) from the seed, and finally to the full manual Tier 3 solve.
+/// 1. When initial overlaps are `<= MAX_LAYER2_INITIAL_OVERLAPS`, reuses the active
+///    `kasuari::Solver` incrementally to test paired `(>= gap, == gap)` perpendicular-first
+///    separation rules at `STRENGTH_REPAIR_SOFT (65_000.0)` (preserving
+///    `STRENGTH_PREFERRED_GAP=80_000.0` where feasible), escalating to
+///    `STRENGTH_REPAIR_STRONG (90_000.0)` only when needed, capped at
+///    `MAX_SEED_REPAIR_ITERS` / `MAX_SEED_REPAIR_TRIALS`.
+/// 2. If any overlap still remains (or Layer 2 was skipped for heavy tangling), falls back
+///    selectively by dropping only the overlapping scope(s) from the seed, and finally to
+///    the full manual Tier 3 solve.
 #[expect(
     clippy::too_many_arguments,
     reason = "repair orchestrates existing solve_layout_with_seed state without redundant copies"
@@ -2367,8 +2444,10 @@ fn repair_or_fallback_seeded_layout(
     effective_parent_pad: &[f64],
     base_rules: &[LinearRule],
     groups: &[TaggedGroup],
-    soft_rules: &[LinearRule],
-    aux_count: usize,
+    solver: &mut Solver,
+    node_vars: &[[Variable; 4]],
+    aux_vars: &[Variable],
+    soft_rule_count: usize,
     seed: &SoftLayoutSeed,
     initial_rects: Vec<[f64; 4]>,
 ) -> Result<Vec<[f64; 4]>, SolverError> {
@@ -2389,7 +2468,6 @@ fn repair_or_fallback_seeded_layout(
     let mut curr_overlaps = find_sibling_overlaps(&curr_rects, effective_parent);
     let mut best_rects = curr_rects.clone();
     let mut best_overlaps = curr_overlaps.clone();
-    let mut repair_rules: Vec<LinearRule> = Vec::new();
     let mut unfixable: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut seen_states: BTreeSet<Vec<(usize, usize)>> = BTreeSet::new();
     seen_states.insert(curr_overlaps.clone());
@@ -2400,132 +2478,153 @@ fn repair_or_fallback_seeded_layout(
         UnionFind,
         Vec<BTreeSet<usize>>,
     );
-    type RepairTrial = (LinearRule, Vec<[f64; 4]>, Vec<(usize, usize)>);
+    type RepairTrial = (Constraint, Constraint, Vec<[f64; 4]>, Vec<(usize, usize)>);
     let mut scope_cache: BTreeMap<Option<usize>, ScopeAxisRels> = BTreeMap::new();
 
-    for _ in 0..MAX_SEED_REPAIR_ITERS {
-        let Some(&(u, v)) = curr_overlaps.iter().find(|p| !unfixable.contains(*p)) else {
-            break;
-        };
-        let parent_opt = effective_parent[u];
-        let (scope_primary_align, scope_primary_lt, scope_perp_align, scope_perp_lt) =
-            scope_cache.entry(parent_opt).or_insert_with(|| {
-                let (xa, xlt) = project_axis_relations_to_scope(
-                    n_nodes,
-                    parent_opt,
-                    effective_parent,
-                    &mut global_x_align,
-                    &global_x_lt,
-                );
-                let (ya, ylt) = project_axis_relations_to_scope(
-                    n_nodes,
-                    parent_opt,
-                    effective_parent,
-                    &mut global_y_align,
-                    &global_y_lt,
-                );
-                match seed.dir {
-                    SoftSeedDir::Lr => (xa, xlt, ya, ylt),
-                    SoftSeedDir::Tb => (ya, ylt, xa, xlt),
-                }
-            });
+    if curr_overlaps.len() <= MAX_LAYER2_INITIAL_OVERLAPS {
+        let mut trials_used = 0usize;
+        let mut repair_seq = soft_rule_count;
 
-        let same_perp = scope_perp_align.find(u) == scope_perp_align.find(v);
-        let same_primary = scope_primary_align.find(u) == scope_primary_align.find(v);
-
-        let mut accepted: Option<RepairTrial> = None;
-        for strength in [STRENGTH_REPAIR_SOFT, STRENGTH_REPAIR_STRONG] {
-            let mut candidates: Vec<LinearRule> = Vec::with_capacity(4);
-            if !same_perp {
-                if !scope_perp_lt[v].contains(&u) {
-                    candidates.push(LinearRule::diff(
-                        VarRef::Node(v, perp_lo),
-                        VarRef::Node(u, perp_hi),
-                        RuleOp::Ge,
-                        repair_gap,
-                        strength,
-                    ));
-                }
-                if !scope_perp_lt[u].contains(&v) {
-                    candidates.push(LinearRule::diff(
-                        VarRef::Node(u, perp_lo),
-                        VarRef::Node(v, perp_hi),
-                        RuleOp::Ge,
-                        repair_gap,
-                        strength,
-                    ));
-                }
-            }
-            if !same_primary {
-                if !scope_primary_lt[v].contains(&u) {
-                    candidates.push(LinearRule::diff(
-                        VarRef::Node(v, primary_lo),
-                        VarRef::Node(u, primary_hi),
-                        RuleOp::Ge,
-                        repair_gap,
-                        strength,
-                    ));
-                }
-                if !scope_primary_lt[u].contains(&v) {
-                    candidates.push(LinearRule::diff(
-                        VarRef::Node(u, primary_lo),
-                        VarRef::Node(v, primary_hi),
-                        RuleOp::Ge,
-                        repair_gap,
-                        strength,
-                    ));
-                }
-            }
-
-            let mut best_cand: Option<RepairTrial> = None;
-            for cand in candidates {
-                repair_rules.push(cand);
-                let trial_rects = solve_raw_rects(
-                    n_nodes,
-                    base_rules,
-                    groups,
-                    soft_rules,
-                    &repair_rules,
-                    aux_count,
-                )?;
-                let trial_rule = repair_rules.pop().expect("pushed candidate present");
-                let trial_overlaps = find_sibling_overlaps(&trial_rects, effective_parent);
-                let pair_resolved = !trial_overlaps.contains(&(u, v));
-                let acceptable = pair_resolved
-                    && (trial_overlaps.len() < curr_overlaps.len()
-                        || (trial_overlaps.len() == curr_overlaps.len()
-                            && !seen_states.contains(&trial_overlaps)));
-                if acceptable
-                    && best_cand
-                        .as_ref()
-                        .is_none_or(|(_, _, prev)| trial_overlaps.len() < prev.len())
-                {
-                    best_cand = Some((trial_rule, trial_rects, trial_overlaps));
-                    if best_cand.as_ref().is_some_and(|(_, _, ov)| ov.is_empty()) {
-                        break;
-                    }
-                }
-            }
-            if best_cand.is_some() {
-                accepted = best_cand;
+        for _ in 0..MAX_SEED_REPAIR_ITERS {
+            if trials_used >= MAX_SEED_REPAIR_TRIALS {
                 break;
             }
-        }
+            let Some(&(u, v)) = curr_overlaps.iter().find(|p| !unfixable.contains(*p)) else {
+                break;
+            };
+            let parent_opt = effective_parent[u];
+            let (scope_primary_align, scope_primary_lt, scope_perp_align, scope_perp_lt) =
+                scope_cache.entry(parent_opt).or_insert_with(|| {
+                    let (xa, xlt) = project_axis_relations_to_scope(
+                        n_nodes,
+                        parent_opt,
+                        effective_parent,
+                        &mut global_x_align,
+                        &global_x_lt,
+                    );
+                    let (ya, ylt) = project_axis_relations_to_scope(
+                        n_nodes,
+                        parent_opt,
+                        effective_parent,
+                        &mut global_y_align,
+                        &global_y_lt,
+                    );
+                    match seed.dir {
+                        SoftSeedDir::Lr => (xa, xlt, ya, ylt),
+                        SoftSeedDir::Tb => (ya, ylt, xa, xlt),
+                    }
+                });
 
-        if let Some((rule, next_rects, next_overlaps)) = accepted {
-            repair_rules.push(rule);
-            seen_states.insert(next_overlaps.clone());
-            curr_rects = next_rects;
-            curr_overlaps = next_overlaps;
-            if curr_overlaps.len() < best_overlaps.len() {
-                best_rects = curr_rects.clone();
-                best_overlaps = curr_overlaps.clone();
+            let same_perp = scope_perp_align.find(u) == scope_perp_align.find(v);
+            let same_primary = scope_primary_align.find(u) == scope_primary_align.find(v);
+
+            let mut accepted: Option<RepairTrial> = None;
+            for strength in [STRENGTH_REPAIR_SOFT, STRENGTH_REPAIR_STRONG] {
+                if trials_used >= MAX_SEED_REPAIR_TRIALS {
+                    break;
+                }
+                let ge_strength = perturb_strength(strength, repair_seq);
+                let eq_strength = perturb_strength(STRENGTH_REPAIR_EXACT, repair_seq + 1);
+                let mut candidates: Vec<(LinearRule, LinearRule)> = Vec::with_capacity(4);
+                let push_pair = |out: &mut Vec<(LinearRule, LinearRule)>, a: VarRef, b: VarRef| {
+                    out.push((
+                        LinearRule::diff(a, b, RuleOp::Ge, repair_gap, ge_strength),
+                        LinearRule::diff(a, b, RuleOp::Eq, repair_gap, eq_strength),
+                    ));
+                };
+                if !same_perp {
+                    if !scope_perp_lt[v].contains(&u) {
+                        push_pair(
+                            &mut candidates,
+                            VarRef::Node(v, perp_lo),
+                            VarRef::Node(u, perp_hi),
+                        );
+                    }
+                    if !scope_perp_lt[u].contains(&v) {
+                        push_pair(
+                            &mut candidates,
+                            VarRef::Node(u, perp_lo),
+                            VarRef::Node(v, perp_hi),
+                        );
+                    }
+                }
+                if !same_primary {
+                    if !scope_primary_lt[v].contains(&u) {
+                        push_pair(
+                            &mut candidates,
+                            VarRef::Node(v, primary_lo),
+                            VarRef::Node(u, primary_hi),
+                        );
+                    }
+                    if !scope_primary_lt[u].contains(&v) {
+                        push_pair(
+                            &mut candidates,
+                            VarRef::Node(u, primary_lo),
+                            VarRef::Node(v, primary_hi),
+                        );
+                    }
+                }
+
+                let mut best_cand: Option<RepairTrial> = None;
+                for (ge_rule, eq_rule) in candidates {
+                    if trials_used >= MAX_SEED_REPAIR_TRIALS {
+                        break;
+                    }
+                    trials_used += 1;
+                    let c_ge = ge_rule.to_kasuari(node_vars, aux_vars);
+                    let c_eq = eq_rule.to_kasuari(node_vars, aux_vars);
+                    let added_ge = add_trial_constraint(solver, c_ge.clone())?;
+                    let added_eq = add_trial_constraint(solver, c_eq.clone())?;
+                    let trial_rects = read_raw_rects(solver, node_vars);
+                    if added_eq {
+                        remove_trial_constraint(solver, &c_eq)?;
+                    }
+                    if added_ge {
+                        remove_trial_constraint(solver, &c_ge)?;
+                    }
+                    let trial_overlaps = find_sibling_overlaps(&trial_rects, effective_parent);
+                    let pair_resolved = !trial_overlaps.contains(&(u, v));
+                    let acceptable = pair_resolved
+                        && (trial_overlaps.len() < curr_overlaps.len()
+                            || (trial_overlaps.len() == curr_overlaps.len()
+                                && !seen_states.contains(&trial_overlaps)));
+                    if acceptable
+                        && best_cand
+                            .as_ref()
+                            .is_none_or(|(_, _, _, prev)| trial_overlaps.len() < prev.len())
+                    {
+                        best_cand = Some((c_ge, c_eq, trial_rects, trial_overlaps));
+                        if best_cand
+                            .as_ref()
+                            .is_some_and(|(_, _, _, ov)| ov.is_empty())
+                        {
+                            break;
+                        }
+                    }
+                }
+                if best_cand.is_some() {
+                    accepted = best_cand;
+                    break;
+                }
             }
-            if best_overlaps.is_empty() {
-                return Ok(best_rects);
+
+            if let Some((c_ge, c_eq, next_rects, next_overlaps)) = accepted {
+                add_trial_constraint(solver, c_ge)?;
+                add_trial_constraint(solver, c_eq)?;
+                repair_seq += 2;
+                seen_states.insert(next_overlaps.clone());
+                curr_rects = next_rects;
+                curr_overlaps = next_overlaps;
+                if curr_overlaps.len() < best_overlaps.len() {
+                    best_rects = curr_rects.clone();
+                    best_overlaps = curr_overlaps.clone();
+                }
+                if best_overlaps.is_empty() {
+                    return Ok(best_rects);
+                }
+            } else {
+                unfixable.insert((u, v));
             }
-        } else {
-            unfixable.insert((u, v));
         }
     }
 
@@ -2556,7 +2655,7 @@ fn repair_or_fallback_seeded_layout(
                 Some(&pruned_seed),
             );
             let pruned_rects =
-                solve_raw_rects(n_nodes, base_rules, groups, &pruned_soft, &[], pruned_aux)?;
+                solve_raw_rects(n_nodes, base_rules, groups, &pruned_soft, pruned_aux)?;
             let pruned_overlaps = find_sibling_overlaps(&pruned_rects, effective_parent);
             if pruned_overlaps.len() < best_overlaps.len() {
                 best_rects = pruned_rects;
@@ -2574,8 +2673,7 @@ fn repair_or_fallback_seeded_layout(
             effective_parent_pad,
             None,
         );
-        let manual_rects =
-            solve_raw_rects(n_nodes, base_rules, groups, &manual_soft, &[], manual_aux)?;
+        let manual_rects = solve_raw_rects(n_nodes, base_rules, groups, &manual_soft, manual_aux)?;
         let manual_overlaps = find_sibling_overlaps(&manual_rects, effective_parent);
         if manual_overlaps.len() < best_overlaps.len() {
             best_rects = manual_rects;
@@ -6888,11 +6986,131 @@ mod tests {
                     "cat={category} case={case_idx} ({dir:?}) manual clean but layered overlaps {layered_ov:?}: {:?}",
                     input.constraints
                 );
+
+                // Determinism check (P2-C / P3-L): second solve must be bit-identical.
+                let layered2 = solve_layout_with_seed(&input, Some(&seed)).unwrap_or_else(|e| {
+                    panic!("cat={category} case={case_idx} second layered solve err: {e}")
+                });
+                for n in &input.nodes {
+                    let r1 = layered.rects[&n.id];
+                    let r2 = layered2.rects[&n.id];
+                    assert_eq!(
+                        (
+                            r1.x0.to_bits(),
+                            r1.y0.to_bits(),
+                            r1.x1.to_bits(),
+                            r1.y1.to_bits()
+                        ),
+                        (
+                            r2.x0.to_bits(),
+                            r2.y0.to_bits(),
+                            r2.x1.to_bits(),
+                            r2.y1.to_bits()
+                        ),
+                        "cat={category} case={case_idx} ({dir:?}) nondeterministic node `{}`: {r1:?} vs {r2:?}",
+                        n.id
+                    );
+                }
             }
         }
         assert!(
             manual_clean_checked >= 350,
             "expected >= 350 manual-clean differential cases, got {manual_clean_checked}"
         );
+    }
+
+    #[test]
+    fn soft_layout_seed_challenger_9node_repro_is_deterministic_across_40_runs() {
+        use std::collections::BTreeMap;
+
+        use super::{SoftLayoutSeed, SoftSeedDir, find_sibling_overlaps, solve_layout_with_seed};
+
+        let dims = [
+            ("n0", 61.0, 41.0),
+            ("n1", 54.0, 51.0),
+            ("n2", 74.0, 48.0),
+            ("n3", 90.0, 42.0),
+            ("n4", 63.0, 50.0),
+            ("n5", 55.0, 44.0),
+            ("n6", 100.0, 48.0),
+            ("n7", 98.0, 51.0),
+            ("n8", 48.0, 56.0),
+        ];
+        let nodes: Vec<SolverNodeSpec> = dims
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, w, h))| node(id, w, h, (i + 1) as u32))
+            .collect();
+        let input = SolverInput {
+            nodes,
+            constraints: vec![constraint(
+                "n2",
+                ConstraintKind::EastOf {
+                    target: String::from("n1"),
+                    gap: 28.0,
+                    flush: false,
+                },
+                "n2 east_of n1",
+                3,
+            )],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let seed = SoftLayoutSeed {
+            dir: SoftSeedDir::Lr,
+            rank_gap: 72.0,
+            node_gap: 28.0,
+            scopes: vec![(
+                None,
+                BTreeMap::from([
+                    (String::from("n0"), (0, 0)),
+                    (String::from("n1"), (0, 1)),
+                    (String::from("n2"), (0, 2)),
+                    (String::from("n4"), (0, 3)),
+                    (String::from("n5"), (0, 4)),
+                    (String::from("n3"), (1, 0)),
+                    (String::from("n6"), (2, 0)),
+                    (String::from("n7"), (3, 0)),
+                    (String::from("n8"), (4, 0)),
+                ]),
+            )],
+        };
+        let eff_parent = vec![None; dims.len()];
+
+        let first = solve_layout_with_seed(&input, Some(&seed)).expect("first solve succeeds");
+        let first_raw: Vec<[f64; 4]> = dims
+            .iter()
+            .map(|&(id, _, _)| {
+                let r = first.rects[id];
+                [r.x0, r.y0, r.x1, r.y1]
+            })
+            .collect();
+        assert!(find_sibling_overlaps(&first_raw, &eff_parent).is_empty());
+
+        for run in 1..40 {
+            let next = solve_layout_with_seed(&input, Some(&seed))
+                .unwrap_or_else(|e| panic!("run {run} failed: {e}"));
+            for &(id, _, _) in &dims {
+                let r1 = first.rects[id];
+                let r2 = next.rects[id];
+                assert_eq!(
+                    (
+                        r1.x0.to_bits(),
+                        r1.y0.to_bits(),
+                        r1.x1.to_bits(),
+                        r1.y1.to_bits()
+                    ),
+                    (
+                        r2.x0.to_bits(),
+                        r2.y0.to_bits(),
+                        r2.x1.to_bits(),
+                        r2.y1.to_bits()
+                    ),
+                    "run {run} diverged on `{id}`: {r1:?} vs {r2:?}"
+                );
+            }
+        }
     }
 }
