@@ -1266,10 +1266,22 @@ impl SemaState {
                         bidirectional = expect_bool(&arg.value, "bidirectional", arg.span)?;
                     }
                     "protocol" if self.pack_id == PackId::Arch => {
+                        if stmt.callee != "flow" {
+                            return Err(SemaError::new(
+                                "'protocol' is only valid on flow(); use flow(...) for data paths",
+                                arg.span,
+                            ));
+                        }
                         let s = expect_str(&arg.value, "protocol", arg.span)?;
                         extra_args.insert(String::from("protocol"), Value::Str(s));
                     }
                     "encrypted" if self.pack_id == PackId::Arch => {
+                        if stmt.callee != "flow" {
+                            return Err(SemaError::new(
+                                "'encrypted' is only valid on flow(); use flow(...) for data paths",
+                                arg.span,
+                            ));
+                        }
                         let b = expect_bool(&arg.value, "encrypted", arg.span)?;
                         extra_args.insert(String::from("encrypted"), Value::Bool(b));
                     }
@@ -1602,6 +1614,12 @@ fn validate_extra_node_arg(
         }
         (PackId::Arch, NodeKind::Service | NodeKind::Store | NodeKind::Queue, "replicas") => {
             let n = expect_bounded_nonneg(value, "replicas", span)?;
+            if n.fract() != 0.0 {
+                return Err(SemaError::new(
+                    "argument 'replicas' must be a whole number",
+                    span,
+                ));
+            }
             Ok(Some(Value::Number(n)))
         }
         (PackId::Arch, NodeKind::Service | NodeKind::Store | NodeKind::Queue, "ha" | "spof") => {
@@ -1645,8 +1663,16 @@ fn validate_extra_node_arg(
             Ok(Some(Value::Str(s)))
         }
         (PackId::Wire, NodeKind::Header, "level") => {
-            let n = expect_bounded_extent(value, "level", span)?;
-            Ok(Some(Value::Number(n)))
+            let Value::Number(n) = value else {
+                return Err(SemaError::new("argument 'level' must be a number", span));
+            };
+            if !n.is_finite() || n.fract() != 0.0 || !(1.0..=6.0).contains(n) {
+                return Err(SemaError::new(
+                    "argument 'level' must be a whole integer in 1..=6",
+                    span,
+                ));
+            }
+            Ok(Some(Value::Number(*n)))
         }
         (PackId::Wire, NodeKind::Nav, "items") => {
             let Value::List(entries) = value else {
@@ -4766,5 +4792,106 @@ s_dashed = screen("Draft", w=360, h=640, dashed=true)
                 .expect("s_dashed")
                 .dashed
         );
+    }
+
+    #[test]
+    fn m2_refine_validates_replicas_header_level_and_arch_edge_security_args() {
+        // P1-1 / C8: replicas must be a whole number >= 0 across service, store, queue.
+        let ok_replicas = must_analyze(
+            r#"
+pack("arch")
+s0 = service("S0", replicas=0)
+s1 = service("S1", replicas=1)
+s2 = store("S2", replicas=2)
+q2 = queue("Q2", replicas=2.0)
+"#,
+        );
+        assert_eq!(ok_replicas.nodes.len(), 4);
+
+        for src in [
+            "pack(\"arch\")\ns = service(\"API\", replicas=1.5)\n",
+            "pack(\"arch\")\ns = store(\"DB\", replicas=1.0000000001)\n",
+            "pack(\"arch\")\nq = queue(\"Q\", replicas=0.5)\n",
+        ] {
+            let err = must_fail(src);
+            assert_eq!(err.message, "argument 'replicas' must be a whole number");
+            assert_eq!(err.span.line, 2);
+            assert!(
+                err.span.col > 1,
+                "expected arg-level span col > 1, got {:?}",
+                err.span
+            );
+        }
+
+        // P3-2: header(level=) must be a whole integer in 1..=6.
+        let ok_levels = must_analyze(
+            r#"
+pack("wire")
+h1 = header("H1", level=1)
+h2 = header("H2", level=2)
+h3 = header("H3", level=3)
+h4 = header("H4", level=4)
+h5 = header("H5", level=5)
+h6 = header("H6", level=6)
+h2f = header("H2f", level=2.0)
+"#,
+        );
+        assert_eq!(ok_levels.nodes.len(), 7);
+
+        for bad_level in ["1.5", "0", "7", "-1", "6.5"] {
+            let src = format!("pack(\"wire\")\nh = header(\"Title\", level={bad_level})\n");
+            let err = must_fail(&src);
+            assert!(
+                err.message.contains("whole integer in 1..=6"),
+                "level={bad_level} unexpected error: {err}"
+            );
+            assert_eq!(err.span.line, 2);
+            assert!(
+                err.span.col > 1,
+                "expected arg-level span col > 1 for level={bad_level}, got {:?}",
+                err.span
+            );
+        }
+
+        // P2-1 / D-008: protocol= and encrypted= in pack("arch") are valid ONLY on flow().
+        let ok_arch_edges = must_analyze(
+            r#"
+pack("arch")
+a = service("A")
+b = service("B")
+flow(a.east -> b.west, protocol="grpc", encrypted=true, label="rpc")
+route(a.south -> b.south, label="depends")
+arrow(a.north -> b.north, label="sync")
+"#,
+        );
+        assert_eq!(ok_arch_edges.edges.len(), 3);
+
+        for (src, expected) in [
+            (
+                "pack(\"arch\")\na = service(\"A\")\nb = service(\"B\")\nroute(a.east -> b.west, encrypted=false)\n",
+                "'encrypted' is only valid on flow(); use flow(...) for data paths",
+            ),
+            (
+                "pack(\"arch\")\na = service(\"A\")\nb = service(\"B\")\narrow(a.east -> b.west, encrypted=true)\n",
+                "'encrypted' is only valid on flow(); use flow(...) for data paths",
+            ),
+            (
+                "pack(\"arch\")\na = service(\"A\")\nb = service(\"B\")\nroute(a.east -> b.west, protocol=\"grpc\")\n",
+                "'protocol' is only valid on flow(); use flow(...) for data paths",
+            ),
+            (
+                "pack(\"arch\")\na = service(\"A\")\nb = service(\"B\")\narrow(a.east -> b.west, protocol=\"https\")\n",
+                "'protocol' is only valid on flow(); use flow(...) for data paths",
+            ),
+        ] {
+            let err = must_fail(src);
+            assert_eq!(err.message, expected);
+            assert_eq!(err.span.line, 4);
+            assert!(
+                err.span.col > 1,
+                "expected arg-level span col > 1 for `{src}`, got {:?}",
+                err.span
+            );
+        }
     }
 }

@@ -3,6 +3,7 @@
 /// Canonical tool identifier used across lint envelopes, sidecars, and MCP `initialize`.
 pub const TOOL_NAME: &str = "sculta-2d";
 
+pub mod arch;
 pub mod ast;
 pub mod compile;
 pub mod figure;
@@ -14,7 +15,9 @@ pub mod sema;
 pub mod session;
 pub mod solver;
 pub mod topics;
+pub mod wire;
 
+pub use arch::compile_arch;
 pub use ast::ItemStmt;
 #[cfg(feature = "bundled-fonts")]
 pub use compile::compile_source_bundled;
@@ -37,6 +40,7 @@ pub use solver::{
     solve_layout_with_seed,
 };
 pub use topics::{AVAILABLE_TOPICS, grammar_text, topic_reference};
+pub use wire::compile_wire;
 
 #[cfg(test)]
 mod tests {

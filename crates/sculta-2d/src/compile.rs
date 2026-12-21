@@ -179,16 +179,8 @@ pub fn compile_source_with_assets(
             }
             Err(FigureBuildError::SolverInternal(msg)) => Err(CompileError::SolverInternal(msg)),
         },
-        PackId::Arch | PackId::Wire => Err(CompileError::Sema(SemaError {
-            message: format!(
-                "pack '{}' is parsed and validated in Phase 2.3 M1B; compiler dispatch lands in M2",
-                diagram.pack_id.as_str()
-            ),
-            span: pack_span,
-            hint: Some(String::from(
-                "use pack(\"figure\") for full compilation until Phase 2.3 M2 lands",
-            )),
-        })),
+        PackId::Arch => crate::arch::compile_arch(diagram, fonts, cfg),
+        PackId::Wire => crate::wire::compile_wire(diagram, fonts, cfg),
         PackId::Plan | PackId::Cad2d => Err(CompileError::Sema(SemaError {
             message: format!(
                 "pack '{}' is parsed and validated in Phase 2.3 M1B; compiler dispatch lands in M3",
