@@ -35,7 +35,9 @@ const EMPTY_CANVAS_H: f64 = 180.0;
 
 /// Soft constraint strength tiers (strictly below `Strength::REQUIRED`).
 const STRENGTH_LEAF_AUTOFIT: Strength = Strength::MEDIUM; // 1_000.0
+const STRENGTH_REPAIR_STRONG: Strength = Strength::new(900.0);
 const STRENGTH_PREFERRED_GAP: Strength = Strength::new(800.0);
+const STRENGTH_REPAIR_SOFT: Strength = Strength::new(650.0);
 const STRENGTH_BBOX_BOUND: Strength = Strength::new(500.0);
 const STRENGTH_SEED_SEP: Strength = Strength::new(350.0);
 const STRENGTH_STAGGER_MIN: Strength = Strength::new(200.0);
@@ -48,6 +50,9 @@ const STRENGTH_BBOX_TIGHT: Strength = Strength::new(0.2);
 const STRENGTH_PARENT_PIN: Strength = Strength::new(0.05);
 const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(0.02);
 const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(1e-5);
+
+/// Maximum bounded repair iterations for residual seeded sibling overlaps.
+const MAX_SEED_REPAIR_ITERS: usize = 16;
 
 /// Side along which two nodes touch flush with zero gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -674,32 +679,35 @@ pub fn solve_layout_with_seed(
     );
 
     // 6. Final full solve in a fresh kasuari::Solver.
-    let (mut solver, node_vars, aux_vars) = init_solver(n_nodes, aux_count);
+    let mut raw_rects =
+        solve_raw_rects(n_nodes, &base_rules, &groups, &soft_rules, &[], aux_count)?;
 
-    for rule in &base_rules {
-        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
-    }
-    for group in &groups {
-        for rule in &group.rules {
-            add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
-        }
-    }
-    for rule in &soft_rules {
-        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    // 6b. Bounded surgical repair + scope-selective/manual fallback if soft seeding
+    // still left sibling overlaps (preserves hard SAT/MUS isolation above).
+    if let Some(layout_seed) = seed
+        && !find_sibling_overlaps(&raw_rects, &effective_parent).is_empty()
+    {
+        raw_rects = repair_or_fallback_seeded_layout(
+            input,
+            &id_to_idx,
+            &effective_parent,
+            &effective_parent_pad,
+            &base_rules,
+            &groups,
+            &soft_rules,
+            aux_count,
+            layout_seed,
+            raw_rects,
+        )?;
     }
 
-    // 7. Extract solved coordinates, validate finiteness, and normalize origin.
-    let mut raw_rects: Vec<[f64; 4]> = Vec::with_capacity(n_nodes);
+    // 7. Validate finiteness/bounds across final raw rectangles and normalize origin.
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-
     for (idx, node) in input.nodes.iter().enumerate() {
-        let l = solver.get_value(node_vars[idx][VarAxis::Left.index()]);
-        let r = solver.get_value(node_vars[idx][VarAxis::Right.index()]);
-        let t = solver.get_value(node_vars[idx][VarAxis::Top.index()]);
-        let b = solver.get_value(node_vars[idx][VarAxis::Bottom.index()]);
+        let [l, t, r, b] = raw_rects[idx];
         if !l.is_finite() || !r.is_finite() || !t.is_finite() || !b.is_finite() {
             return Err(SolverError::Internal(format!(
                 "solver produced non-finite coordinates for node `{}`",
@@ -716,7 +724,6 @@ pub fn solve_layout_with_seed(
         min_y = min_y.min(t);
         max_x = max_x.max(r);
         max_y = max_y.max(b);
-        raw_rects.push([l, t, r, b]);
     }
 
     let shift_x = input.canvas_pad - min_x;
@@ -2185,6 +2192,399 @@ fn compute_transitive_lt(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<BTreeSet<usi
     reach
 }
 
+/// Solves a fresh `kasuari::Solver` instance with base, hard user, soft, and optional
+/// repair rules, returning raw `[left, top, right, bottom]` rectangles for every node.
+fn solve_raw_rects(
+    n_nodes: usize,
+    base_rules: &[LinearRule],
+    groups: &[TaggedGroup],
+    soft_rules: &[LinearRule],
+    extra_rules: &[LinearRule],
+    aux_count: usize,
+) -> Result<Vec<[f64; 4]>, SolverError> {
+    let (mut solver, node_vars, aux_vars) = init_solver(n_nodes, aux_count);
+    for rule in base_rules {
+        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    }
+    for group in groups {
+        for rule in &group.rules {
+            add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+        }
+    }
+    for rule in soft_rules {
+        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    }
+    for rule in extra_rules {
+        add_rule_ignoring_duplicate(&mut solver, rule, &node_vars, &aux_vars)?;
+    }
+    let mut raw_rects = Vec::with_capacity(n_nodes);
+    for vars in &node_vars {
+        let l = solver.get_value(vars[VarAxis::Left.index()]);
+        let r = solver.get_value(vars[VarAxis::Right.index()]);
+        let t = solver.get_value(vars[VarAxis::Top.index()]);
+        let b = solver.get_value(vars[VarAxis::Bottom.index()]);
+        raw_rects.push([l, t, r, b]);
+    }
+    Ok(raw_rects)
+}
+
+/// Returns all canonically sorted overlapping sibling pairs `(i, j)` (`i < j`).
+fn find_sibling_overlaps(
+    raw_rects: &[[f64; 4]],
+    effective_parent: &[Option<usize>],
+) -> Vec<(usize, usize)> {
+    let mut overlaps = Vec::new();
+    let n = raw_rects.len();
+    for i in 0..n {
+        let [il, it, ir, ib] = raw_rects[i];
+        for j in (i + 1)..n {
+            if effective_parent[i] != effective_parent[j] {
+                continue;
+            }
+            let [jl, jt, jr, jb] = raw_rects[j];
+            let ox = ir.min(jr) - il.max(jl);
+            let oy = ib.min(jb) - it.max(jt);
+            if ox > HARD_BOUND_TOLERANCE && oy > HARD_BOUND_TOLERANCE {
+                overlaps.push((i, j));
+            }
+        }
+    }
+    overlaps
+}
+
+/// Builds global hard transitive precedence sets and alignment equivalence classes
+/// across both axes from user constraints.
+fn build_hard_axis_relations(
+    n_nodes: usize,
+    id_to_idx: &BTreeMap<String, usize>,
+    constraints: &[SolverConstraint],
+) -> (
+    Vec<BTreeSet<usize>>,
+    Vec<BTreeSet<usize>>,
+    UnionFind,
+    UnionFind,
+) {
+    let mut x_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut y_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut x_align = UnionFind::new(n_nodes);
+    let mut y_align = UnionFind::new(n_nodes);
+    for c in constraints {
+        let u = id_to_idx[&c.node_id];
+        let v = id_to_idx[constraint_target(&c.kind)];
+        match &c.kind {
+            ConstraintKind::EastOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::East,
+                ..
+            } => x_lt_adj[v].push(u),
+            ConstraintKind::WestOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::West,
+                ..
+            } => x_lt_adj[u].push(v),
+            ConstraintKind::SouthOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::South,
+                ..
+            } => y_lt_adj[v].push(u),
+            ConstraintKind::NorthOf { .. }
+            | ConstraintKind::Flush {
+                side: FlushSide::North,
+                ..
+            } => y_lt_adj[u].push(v),
+            ConstraintKind::AlignX { .. }
+            | ConstraintKind::AlignLeft { .. }
+            | ConstraintKind::AlignRight { .. } => {
+                x_align.union(u, v);
+            }
+            ConstraintKind::AlignY { .. }
+            | ConstraintKind::AlignTop { .. }
+            | ConstraintKind::AlignBottom { .. } => {
+                y_align.union(u, v);
+            }
+            ConstraintKind::Inside { .. } => {}
+        }
+    }
+    let x_lt = compute_transitive_lt(n_nodes, &x_lt_adj);
+    let y_lt = compute_transitive_lt(n_nodes, &y_lt_adj);
+    (x_lt, y_lt, x_align, y_align)
+}
+
+/// Projects global alignment equivalence classes and directional precedence onto the
+/// direct children of `scope_parent_idx`.
+fn project_axis_relations_to_scope(
+    n_nodes: usize,
+    scope_parent_idx: Option<usize>,
+    effective_parent: &[Option<usize>],
+    global_align: &mut UnionFind,
+    global_lt: &[BTreeSet<usize>],
+) -> (UnionFind, Vec<BTreeSet<usize>>) {
+    let mut scope_align = UnionFind::new(n_nodes);
+    let mut rep_by_global: BTreeMap<usize, usize> = BTreeMap::new();
+    for k in 0..n_nodes {
+        if let Some(child) = ancestor_under(k, scope_parent_idx, effective_parent) {
+            let root = global_align.find(k);
+            match rep_by_global.get(&root) {
+                Some(&first) => scope_align.union(first, child),
+                None => {
+                    rep_by_global.insert(root, child);
+                }
+            }
+        }
+    }
+
+    let mut scope_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for (u, targets) in global_lt.iter().enumerate().take(n_nodes) {
+        let Some(su) = ancestor_under(u, scope_parent_idx, effective_parent) else {
+            continue;
+        };
+        for &v in targets {
+            if let Some(sv) = ancestor_under(v, scope_parent_idx, effective_parent)
+                && su != sv
+            {
+                scope_lt_adj[su].push(sv);
+            }
+        }
+    }
+    let scope_lt = compute_transitive_lt(n_nodes, &scope_lt_adj);
+    (scope_align, scope_lt)
+}
+
+/// Layer 2 + Layer 3 overlap repair for seeded layouts:
+/// 1. Tries bounded perpendicular-first separation rules at `STRENGTH_REPAIR_SOFT (650.0)`
+///    (preserving `STRENGTH_PREFERRED_GAP=800.0` where feasible), escalating to
+///    `STRENGTH_REPAIR_STRONG (900.0)` only when needed.
+/// 2. If any overlap still remains, falls back selectively by dropping only the
+///    overlapping scope(s) from the seed, and finally to the full manual Tier 3 solve.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "repair orchestrates existing solve_layout_with_seed state without redundant copies"
+)]
+fn repair_or_fallback_seeded_layout(
+    input: &SolverInput,
+    id_to_idx: &BTreeMap<String, usize>,
+    effective_parent: &[Option<usize>],
+    effective_parent_pad: &[f64],
+    base_rules: &[LinearRule],
+    groups: &[TaggedGroup],
+    soft_rules: &[LinearRule],
+    aux_count: usize,
+    seed: &SoftLayoutSeed,
+    initial_rects: Vec<[f64; 4]>,
+) -> Result<Vec<[f64; 4]>, SolverError> {
+    let n_nodes = input.nodes.len();
+    let (global_x_lt, global_y_lt, mut global_x_align, mut global_y_align) =
+        build_hard_axis_relations(n_nodes, id_to_idx, &input.constraints);
+    let (primary_lo, primary_hi, perp_lo, perp_hi) = match seed.dir {
+        SoftSeedDir::Lr => (VarAxis::Left, VarAxis::Right, VarAxis::Top, VarAxis::Bottom),
+        SoftSeedDir::Tb => (VarAxis::Top, VarAxis::Bottom, VarAxis::Left, VarAxis::Right),
+    };
+    let repair_gap = if seed.node_gap > 0.0 {
+        seed.node_gap
+    } else {
+        input.default_gap
+    };
+
+    let mut curr_rects = initial_rects;
+    let mut curr_overlaps = find_sibling_overlaps(&curr_rects, effective_parent);
+    let mut best_rects = curr_rects.clone();
+    let mut best_overlaps = curr_overlaps.clone();
+    let mut repair_rules: Vec<LinearRule> = Vec::new();
+    let mut unfixable: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut seen_states: BTreeSet<Vec<(usize, usize)>> = BTreeSet::new();
+    seen_states.insert(curr_overlaps.clone());
+
+    type ScopeAxisRels = (
+        UnionFind,
+        Vec<BTreeSet<usize>>,
+        UnionFind,
+        Vec<BTreeSet<usize>>,
+    );
+    type RepairTrial = (LinearRule, Vec<[f64; 4]>, Vec<(usize, usize)>);
+    let mut scope_cache: BTreeMap<Option<usize>, ScopeAxisRels> = BTreeMap::new();
+
+    for _ in 0..MAX_SEED_REPAIR_ITERS {
+        let Some(&(u, v)) = curr_overlaps.iter().find(|p| !unfixable.contains(*p)) else {
+            break;
+        };
+        let parent_opt = effective_parent[u];
+        let (scope_primary_align, scope_primary_lt, scope_perp_align, scope_perp_lt) =
+            scope_cache.entry(parent_opt).or_insert_with(|| {
+                let (xa, xlt) = project_axis_relations_to_scope(
+                    n_nodes,
+                    parent_opt,
+                    effective_parent,
+                    &mut global_x_align,
+                    &global_x_lt,
+                );
+                let (ya, ylt) = project_axis_relations_to_scope(
+                    n_nodes,
+                    parent_opt,
+                    effective_parent,
+                    &mut global_y_align,
+                    &global_y_lt,
+                );
+                match seed.dir {
+                    SoftSeedDir::Lr => (xa, xlt, ya, ylt),
+                    SoftSeedDir::Tb => (ya, ylt, xa, xlt),
+                }
+            });
+
+        let same_perp = scope_perp_align.find(u) == scope_perp_align.find(v);
+        let same_primary = scope_primary_align.find(u) == scope_primary_align.find(v);
+
+        let mut accepted: Option<RepairTrial> = None;
+        for strength in [STRENGTH_REPAIR_SOFT, STRENGTH_REPAIR_STRONG] {
+            let mut candidates: Vec<LinearRule> = Vec::with_capacity(4);
+            if !same_perp {
+                if !scope_perp_lt[v].contains(&u) {
+                    candidates.push(LinearRule::diff(
+                        VarRef::Node(v, perp_lo),
+                        VarRef::Node(u, perp_hi),
+                        RuleOp::Ge,
+                        repair_gap,
+                        strength,
+                    ));
+                }
+                if !scope_perp_lt[u].contains(&v) {
+                    candidates.push(LinearRule::diff(
+                        VarRef::Node(u, perp_lo),
+                        VarRef::Node(v, perp_hi),
+                        RuleOp::Ge,
+                        repair_gap,
+                        strength,
+                    ));
+                }
+            }
+            if !same_primary {
+                if !scope_primary_lt[v].contains(&u) {
+                    candidates.push(LinearRule::diff(
+                        VarRef::Node(v, primary_lo),
+                        VarRef::Node(u, primary_hi),
+                        RuleOp::Ge,
+                        repair_gap,
+                        strength,
+                    ));
+                }
+                if !scope_primary_lt[u].contains(&v) {
+                    candidates.push(LinearRule::diff(
+                        VarRef::Node(u, primary_lo),
+                        VarRef::Node(v, primary_hi),
+                        RuleOp::Ge,
+                        repair_gap,
+                        strength,
+                    ));
+                }
+            }
+
+            let mut best_cand: Option<RepairTrial> = None;
+            for cand in candidates {
+                repair_rules.push(cand);
+                let trial_rects = solve_raw_rects(
+                    n_nodes,
+                    base_rules,
+                    groups,
+                    soft_rules,
+                    &repair_rules,
+                    aux_count,
+                )?;
+                let trial_rule = repair_rules.pop().expect("pushed candidate present");
+                let trial_overlaps = find_sibling_overlaps(&trial_rects, effective_parent);
+                let pair_resolved = !trial_overlaps.contains(&(u, v));
+                let acceptable = pair_resolved
+                    && (trial_overlaps.len() < curr_overlaps.len()
+                        || (trial_overlaps.len() == curr_overlaps.len()
+                            && !seen_states.contains(&trial_overlaps)));
+                if acceptable
+                    && best_cand
+                        .as_ref()
+                        .is_none_or(|(_, _, prev)| trial_overlaps.len() < prev.len())
+                {
+                    best_cand = Some((trial_rule, trial_rects, trial_overlaps));
+                    if best_cand.as_ref().is_some_and(|(_, _, ov)| ov.is_empty()) {
+                        break;
+                    }
+                }
+            }
+            if best_cand.is_some() {
+                accepted = best_cand;
+                break;
+            }
+        }
+
+        if let Some((rule, next_rects, next_overlaps)) = accepted {
+            repair_rules.push(rule);
+            seen_states.insert(next_overlaps.clone());
+            curr_rects = next_rects;
+            curr_overlaps = next_overlaps;
+            if curr_overlaps.len() < best_overlaps.len() {
+                best_rects = curr_rects.clone();
+                best_overlaps = curr_overlaps.clone();
+            }
+            if best_overlaps.is_empty() {
+                return Ok(best_rects);
+            }
+        } else {
+            unfixable.insert((u, v));
+        }
+    }
+
+    // Layer 3a: Scope-selective unseeded fallback (keep clean scopes layered).
+    if !best_overlaps.is_empty() {
+        let bad_scopes: BTreeSet<Option<String>> = best_overlaps
+            .iter()
+            .map(|&(u, _)| effective_parent[u].map(|pid| input.nodes[pid].id.clone()))
+            .collect();
+        let pruned_scopes = seed
+            .scopes
+            .iter()
+            .filter(|(scope_parent, _)| !bad_scopes.contains(scope_parent))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !pruned_scopes.is_empty() && pruned_scopes.len() < seed.scopes.len() {
+            let pruned_seed = SoftLayoutSeed {
+                dir: seed.dir,
+                rank_gap: seed.rank_gap,
+                node_gap: seed.node_gap,
+                scopes: pruned_scopes,
+            };
+            let (pruned_soft, pruned_aux) = build_soft_rules(
+                input,
+                id_to_idx,
+                effective_parent,
+                effective_parent_pad,
+                Some(&pruned_seed),
+            );
+            let pruned_rects =
+                solve_raw_rects(n_nodes, base_rules, groups, &pruned_soft, &[], pruned_aux)?;
+            let pruned_overlaps = find_sibling_overlaps(&pruned_rects, effective_parent);
+            if pruned_overlaps.len() < best_overlaps.len() {
+                best_rects = pruned_rects;
+                best_overlaps = pruned_overlaps;
+            }
+        }
+    }
+
+    // Layer 3b: Full unseeded manual Tier 3 safety net.
+    if !best_overlaps.is_empty() {
+        let (manual_soft, manual_aux) = build_soft_rules(
+            input,
+            id_to_idx,
+            effective_parent,
+            effective_parent_pad,
+            None,
+        );
+        let manual_rects =
+            solve_raw_rects(n_nodes, base_rules, groups, &manual_soft, &[], manual_aux)?;
+        let manual_overlaps = find_sibling_overlaps(&manual_rects, effective_parent);
+        if manual_overlaps.len() < best_overlaps.len() {
+            best_rects = manual_rects;
+        }
+    }
+
+    Ok(best_rects)
+}
+
 /// Deterministically orders `row` by `class_primary_lt` on `scope_primary_align` roots,
 /// breaking ties by original position in `row`. Any remaining cycle members are appended
 /// in original order so ordering is total and deterministic.
@@ -2264,38 +2664,9 @@ fn apply_soft_layout_seed(
     rules: &mut Vec<LinearRule>,
     aux_count: &mut usize,
 ) {
-    let mut x_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    let mut y_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for &(u, v, side, _) in directional_records {
-        match side {
-            PeerSide::East => x_lt_adj[v].push(u),
-            PeerSide::West => x_lt_adj[u].push(v),
-            PeerSide::South => y_lt_adj[v].push(u),
-            PeerSide::North => y_lt_adj[u].push(v),
-        }
-    }
-    let x_lt = compute_transitive_lt(n_nodes, &x_lt_adj);
-    let y_lt = compute_transitive_lt(n_nodes, &y_lt_adj);
-
-    let mut global_x_align = UnionFind::new(n_nodes);
-    let mut global_y_align = UnionFind::new(n_nodes);
-    for c in constraints {
-        let u = id_to_idx[&c.node_id];
-        let v = id_to_idx[constraint_target(&c.kind)];
-        match &c.kind {
-            ConstraintKind::AlignX { .. }
-            | ConstraintKind::AlignLeft { .. }
-            | ConstraintKind::AlignRight { .. } => {
-                global_x_align.union(u, v);
-            }
-            ConstraintKind::AlignY { .. }
-            | ConstraintKind::AlignTop { .. }
-            | ConstraintKind::AlignBottom { .. } => {
-                global_y_align.union(u, v);
-            }
-            _ => {}
-        }
-    }
+    let (x_lt, y_lt, mut global_x_align, mut global_y_align) =
+        build_hard_axis_relations(n_nodes, id_to_idx, constraints);
+    let _ = directional_records;
 
     let (
         primary_lo,
@@ -2354,54 +2725,22 @@ fn apply_soft_layout_seed(
             continue;
         }
 
-        // Project global alignment equivalence classes onto direct children of this scope.
-        let mut scope_primary_align = UnionFind::new(n_nodes);
-        let mut scope_perp_align = UnionFind::new(n_nodes);
-        let mut primary_rep_by_global: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut perp_rep_by_global: BTreeMap<usize, usize> = BTreeMap::new();
-        for k in 0..n_nodes {
-            if let Some(child) = ancestor_under(k, scope_parent_idx, effective_parent) {
-                let pr = global_primary_align.find(k);
-                match primary_rep_by_global.get(&pr) {
-                    Some(&first) => scope_primary_align.union(first, child),
-                    None => {
-                        primary_rep_by_global.insert(pr, child);
-                    }
-                }
-                let qr = global_perp_align.find(k);
-                match perp_rep_by_global.get(&qr) {
-                    Some(&first) => scope_perp_align.union(first, child),
-                    None => {
-                        perp_rep_by_global.insert(qr, child);
-                    }
-                }
-            }
-        }
-
-        // Project global directional reachability onto direct children of this scope.
-        let mut scope_primary_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-        let mut scope_perp_lt_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-        for u in 0..n_nodes {
-            let Some(su) = ancestor_under(u, scope_parent_idx, effective_parent) else {
-                continue;
-            };
-            for &v in &global_primary_lt[u] {
-                if let Some(sv) = ancestor_under(v, scope_parent_idx, effective_parent)
-                    && su != sv
-                {
-                    scope_primary_lt_adj[su].push(sv);
-                }
-            }
-            for &v in &global_perp_lt[u] {
-                if let Some(sv) = ancestor_under(v, scope_parent_idx, effective_parent)
-                    && su != sv
-                {
-                    scope_perp_lt_adj[su].push(sv);
-                }
-            }
-        }
-        let scope_primary_lt = compute_transitive_lt(n_nodes, &scope_primary_lt_adj);
-        let scope_perp_lt = compute_transitive_lt(n_nodes, &scope_perp_lt_adj);
+        // Project global alignment equivalence classes and directional reachability
+        // onto direct children of this scope.
+        let (mut scope_primary_align, scope_primary_lt) = project_axis_relations_to_scope(
+            n_nodes,
+            scope_parent_idx,
+            effective_parent,
+            global_primary_align,
+            global_primary_lt,
+        );
+        let (mut scope_perp_align, scope_perp_lt) = project_axis_relations_to_scope(
+            n_nodes,
+            scope_parent_idx,
+            effective_parent,
+            global_perp_align,
+            global_perp_lt,
+        );
 
         // Lift `scope_primary_lt` onto `scope_primary_align` equivalence-class roots.
         let mut class_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
@@ -2415,6 +2754,19 @@ fn apply_soft_layout_seed(
             }
         }
         let class_primary_lt = compute_transitive_lt(n_nodes, &class_adj);
+
+        // Lift `scope_perp_lt` onto `scope_perp_align` equivalence-class roots.
+        let mut perp_class_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for &(u, _, _, _) in &resolved {
+            let ru = scope_perp_align.find(u);
+            for &v in &scope_perp_lt[u] {
+                let rv = scope_perp_align.find(v);
+                if ru != rv {
+                    perp_class_adj[ru].push(rv);
+                }
+            }
+        }
+        let class_perp_lt = compute_transitive_lt(n_nodes, &perp_class_adj);
 
         // Step 1: Merge each hard primary-alignment class into its minimum seeded rank.
         let mut class_min_rank: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2436,6 +2788,77 @@ fn apply_soft_layout_seed(
                 (idx, class_min_rank[&root], orig_rank, orig_order, node_id)
             })
             .collect();
+
+        // Step 1b: Compute one scope-consistent global topological order over all
+        // `scope_perp_align` classes (reconciling both within-rank directional rules and
+        // cross-rank opposing alignments while preserving Sugiyama order when unconstrained).
+        let mut perp_class_pref: BTreeMap<usize, (usize, usize, usize, &str)> = BTreeMap::new();
+        for &(idx, merged_rank, orig_rank, orig_order, node_id) in &merged {
+            let root = scope_perp_align.find(idx);
+            let key = (merged_rank, orig_rank, orig_order, node_id);
+            perp_class_pref
+                .entry(root)
+                .and_modify(|existing| {
+                    if key < *existing {
+                        *existing = key;
+                    }
+                })
+                .or_insert(key);
+        }
+        let perp_roots: Vec<usize> = perp_class_pref.keys().copied().collect();
+        let perp_root_pos: BTreeMap<usize, usize> = perp_roots
+            .iter()
+            .enumerate()
+            .map(|(pos, &root)| (root, pos))
+            .collect();
+        let n_perp = perp_roots.len();
+        let mut p_adj: Vec<Vec<usize>> = vec![Vec::new(); n_perp];
+        let mut p_indeg: Vec<usize> = vec![0; n_perp];
+        for i in 0..n_perp {
+            for j in 0..n_perp {
+                if i == j {
+                    continue;
+                }
+                let ri = perp_roots[i];
+                let rj = perp_roots[j];
+                if class_perp_lt[ri].contains(&rj) && !class_perp_lt[rj].contains(&ri) {
+                    p_adj[i].push(j);
+                    p_indeg[j] += 1;
+                }
+            }
+        }
+        type PerpQueueEntry<'a> = ((usize, usize, usize, &'a str), usize);
+        let mut p_ready: BTreeSet<PerpQueueEntry<'_>> = p_indeg
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &deg)| (deg == 0).then_some((perp_class_pref[&perp_roots[i]], i)))
+            .collect();
+        let mut p_emitted = vec![false; n_perp];
+        let mut perp_class_order: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut next_order = 0usize;
+        while let Some((_pref, i)) = p_ready.pop_first() {
+            p_emitted[i] = true;
+            perp_class_order.insert(perp_roots[i], next_order);
+            next_order += 1;
+            for &next in &p_adj[i] {
+                p_indeg[next] -= 1;
+                if p_indeg[next] == 0 {
+                    p_ready.insert((perp_class_pref[&perp_roots[next]], next));
+                }
+            }
+        }
+        if next_order < n_perp {
+            let mut remaining: Vec<PerpQueueEntry<'_>> = (0..n_perp)
+                .filter(|&i| !p_emitted[i])
+                .map(|i| (perp_class_pref[&perp_roots[i]], i))
+                .collect();
+            remaining.sort();
+            for (_pref, i) in remaining {
+                let _ = perp_root_pos[&perp_roots[i]];
+                perp_class_order.insert(perp_roots[i], next_order);
+                next_order += 1;
+            }
+        }
 
         // Step 2: Identify alignment classes whose hard primary-axis constraints contradict
         // the merged rank direction, propagating omission to the whole equivalence class.
@@ -2491,6 +2914,7 @@ fn apply_soft_layout_seed(
             }
 
             let mut perp_rows = partition_by_uf(&node_indices, &mut scope_perp_align);
+            perp_rows.sort_by_key(|row| perp_class_order[&scope_perp_align.find(row[0])]);
             for row in &mut perp_rows {
                 topo_order_row_by_class(row, &mut scope_primary_align, &class_primary_lt);
             }
@@ -5971,5 +6395,504 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn soft_layout_seed_reconciles_mixed_cross_rank_and_directional_overrides() {
+        use std::collections::BTreeMap;
+
+        use super::{SoftLayoutSeed, SoftSeedDir, SolvedLayout, solve_layout_with_seed};
+
+        let make_seed = |dir: SoftSeedDir, pairs: &[(&str, usize, usize)]| SoftLayoutSeed {
+            dir,
+            rank_gap: 72.0,
+            node_gap: 28.0,
+            scopes: vec![(
+                None,
+                pairs
+                    .iter()
+                    .map(|&(id, r, o)| (String::from(id), (r, o)))
+                    .collect::<BTreeMap<_, _>>(),
+            )],
+        };
+
+        let assert_clean = |label: &str, input: &SolverInput, layout: &SolvedLayout| {
+            for i in 0..input.nodes.len() {
+                for j in (i + 1)..input.nodes.len() {
+                    let ni = &input.nodes[i];
+                    let nj = &input.nodes[j];
+                    if ni.parent_id == nj.parent_id {
+                        let ri = layout.rects[&ni.id];
+                        let rj = layout.rects[&nj.id];
+                        assert!(
+                            !rects_overlap(ri, rj),
+                            "{label}: `{}` {:?} overlaps `{}` {:?}",
+                            ni.id,
+                            ri,
+                            nj.id,
+                            rj
+                        );
+                    }
+                }
+            }
+        };
+
+        // Critic A (LR & TB): `b | north_of(a)`, `c | align_x(b)`, `a -> b`.
+        let critic_a_lr = SolverInput {
+            nodes: vec![
+                node("a", 48.0, 39.6, 1),
+                node("b", 48.0, 39.6, 2),
+                node("c", 48.0, 39.6, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "b",
+                    ConstraintKind::NorthOf {
+                        target: String::from("a"),
+                        gap: 30.0,
+                        flush: false,
+                    },
+                    "b north_of a",
+                    2,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::AlignX {
+                        target: String::from("b"),
+                    },
+                    "c align_x b",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let lr_a = solve_layout_with_seed(
+            &critic_a_lr,
+            Some(&make_seed(
+                SoftSeedDir::Lr,
+                &[("a", 0, 0), ("b", 1, 0), ("c", 0, 1)],
+            )),
+        )
+        .expect("critic A LR solves");
+        assert_clean("critic_a_lr", &critic_a_lr, &lr_a);
+
+        // Critic B: opposing cross-rank `align_y` overrides (`c | align_y(b)`, `d | align_y(a)`).
+        let critic_b = SolverInput {
+            nodes: vec![
+                node("a", 48.0, 39.6, 1),
+                node("b", 48.0, 39.6, 2),
+                node("c", 48.0, 39.6, 3),
+                node("d", 48.0, 39.6, 4),
+            ],
+            constraints: vec![
+                constraint(
+                    "c",
+                    ConstraintKind::AlignY {
+                        target: String::from("b"),
+                    },
+                    "c align_y b",
+                    3,
+                ),
+                constraint(
+                    "d",
+                    ConstraintKind::AlignY {
+                        target: String::from("a"),
+                    },
+                    "d align_y a",
+                    4,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let out_b = solve_layout_with_seed(
+            &critic_b,
+            Some(&make_seed(
+                SoftSeedDir::Lr,
+                &[("a", 0, 0), ("b", 0, 1), ("c", 1, 0), ("d", 1, 1)],
+            )),
+        )
+        .expect("critic B solves");
+        assert_clean("critic_b", &critic_b, &out_b);
+
+        // Critic C: `a -> b -> c` with `c | east_of(a, gap=20)` keeps exact 20 px gap and separates `b`.
+        let critic_c = SolverInput {
+            nodes: vec![
+                node("a", 48.0, 39.6, 1),
+                node("b", 48.0, 39.6, 2),
+                node("c", 48.0, 39.6, 3),
+            ],
+            constraints: vec![constraint(
+                "c",
+                ConstraintKind::EastOf {
+                    target: String::from("a"),
+                    gap: 20.0,
+                    flush: false,
+                },
+                "c east_of a",
+                3,
+            )],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let out_c = solve_layout_with_seed(
+            &critic_c,
+            Some(&make_seed(
+                SoftSeedDir::Lr,
+                &[("a", 0, 0), ("b", 1, 0), ("c", 2, 0)],
+            )),
+        )
+        .expect("critic C solves");
+        assert_clean("critic_c", &critic_c, &out_c);
+        assert!(
+            ((out_c.rects["c"].x0 - out_c.rects["a"].x1) - 20.0).abs() < 1e-2,
+            "critic C must preserve exact east_of gap=20: a={:?} c={:?}",
+            out_c.rects["a"],
+            out_c.rects["c"]
+        );
+
+        // Critic C-var1 / Challenger omitted-rank: `c -> a -> b`, `b | west_of(a)`.
+        let critic_c_var1 = SolverInput {
+            nodes: vec![
+                node("a", 48.0, 39.6, 1),
+                node("b", 48.0, 39.6, 2),
+                node("c", 48.0, 39.6, 3),
+            ],
+            constraints: vec![constraint(
+                "b",
+                ConstraintKind::WestOf {
+                    target: String::from("a"),
+                    gap: 30.0,
+                    flush: false,
+                },
+                "b west_of a",
+                2,
+            )],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let out_c1 = solve_layout_with_seed(
+            &critic_c_var1,
+            Some(&make_seed(
+                SoftSeedDir::Lr,
+                &[("c", 0, 0), ("a", 1, 0), ("b", 2, 0)],
+            )),
+        )
+        .expect("critic C-var1 solves");
+        assert_clean("critic_c_var1", &critic_c_var1, &out_c1);
+
+        // Challenger P2-B: 3-node 0-edge `c | north_of(a, gap=30)` (LR) and `west_of`/`east_of` (TB).
+        for (label, dir, kind) in [
+            (
+                "p2b_lr_north_of",
+                SoftSeedDir::Lr,
+                ConstraintKind::NorthOf {
+                    target: String::from("a"),
+                    gap: 30.0,
+                    flush: false,
+                },
+            ),
+            (
+                "p2b_tb_west_of",
+                SoftSeedDir::Tb,
+                ConstraintKind::WestOf {
+                    target: String::from("a"),
+                    gap: 30.0,
+                    flush: false,
+                },
+            ),
+            (
+                "p2b_tb_east_of",
+                SoftSeedDir::Tb,
+                ConstraintKind::EastOf {
+                    target: String::from("a"),
+                    gap: 30.0,
+                    flush: false,
+                },
+            ),
+        ] {
+            let inp = SolverInput {
+                nodes: vec![
+                    node("a", 48.0, 39.6, 1),
+                    node("b", 48.0, 39.6, 2),
+                    node("c", 48.0, 39.6, 3),
+                ],
+                constraints: vec![constraint("c", kind, label, 3)],
+                canvas_w: None,
+                canvas_h: None,
+                canvas_pad: 16.0,
+                default_gap: 28.0,
+            };
+            let out = solve_layout_with_seed(
+                &inp,
+                Some(&make_seed(dir, &[("a", 0, 0), ("b", 0, 1), ("c", 0, 2)])),
+            )
+            .unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert_clean(label, &inp, &out);
+        }
+
+        // Challenger P2-A': 5-node TB cross-rank `align_left` / `align_x`.
+        let p2a_prime = SolverInput {
+            nodes: vec![
+                node("a", 98.0, 40.0, 1),
+                node("b", 56.0, 40.0, 2),
+                node("c", 96.0, 40.0, 3),
+                node("d", 89.0, 40.0, 4),
+                node("e", 98.0, 40.0, 5),
+            ],
+            constraints: vec![
+                constraint(
+                    "c",
+                    ConstraintKind::AlignLeft {
+                        target: String::from("b"),
+                    },
+                    "c align_left b",
+                    3,
+                ),
+                constraint(
+                    "e",
+                    ConstraintKind::AlignX {
+                        target: String::from("a"),
+                    },
+                    "e align_x a",
+                    5,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 28.0,
+        };
+        let out_p2ap = solve_layout_with_seed(
+            &p2a_prime,
+            Some(&make_seed(
+                SoftSeedDir::Tb,
+                &[
+                    ("a", 0, 0),
+                    ("b", 0, 1),
+                    ("d", 0, 2),
+                    ("c", 1, 0),
+                    ("e", 1, 1),
+                ],
+            )),
+        )
+        .expect("p2a_prime solves");
+        assert_clean("p2a_prime", &p2a_prime, &out_p2ap);
+    }
+
+    #[test]
+    fn soft_layout_seed_differential_fuzz_never_worse_than_manual() {
+        use std::collections::BTreeMap;
+
+        use super::{SoftLayoutSeed, SoftSeedDir, find_sibling_overlaps, solve_layout_with_seed};
+
+        let mut rng: u64 = 0x5C01_7A22_2026_1221;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let random_align = |target: String, pick: u64| match pick % 6 {
+            0 => ConstraintKind::AlignX { target },
+            1 => ConstraintKind::AlignY { target },
+            2 => ConstraintKind::AlignLeft { target },
+            3 => ConstraintKind::AlignRight { target },
+            4 => ConstraintKind::AlignTop { target },
+            _ => ConstraintKind::AlignBottom { target },
+        };
+        let random_dir = |target: String, gap: f64, pick: u64| match pick % 4 {
+            0 => ConstraintKind::EastOf {
+                target,
+                gap,
+                flush: false,
+            },
+            1 => ConstraintKind::WestOf {
+                target,
+                gap,
+                flush: false,
+            },
+            2 => ConstraintKind::SouthOf {
+                target,
+                gap,
+                flush: false,
+            },
+            _ => ConstraintKind::NorthOf {
+                target,
+                gap,
+                flush: false,
+            },
+        };
+
+        let mut manual_clean_checked = 0usize;
+        // 4 categories x 160 cases = 640 cases across LR & TB.
+        for category in 0..4 {
+            for case_idx in 0..160 {
+                let n_total = 4 + (next_u64() as usize % 7); // 4..=10
+                let n_zones = if category == 3 { 1 } else { 0 };
+                let dir = if (case_idx % 2) == 0 {
+                    SoftSeedDir::Lr
+                } else {
+                    SoftSeedDir::Tb
+                };
+
+                let mut nodes = Vec::with_capacity(n_total);
+                let mut scope_members: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+                if n_zones == 1 {
+                    let mut z = node("z0", 40.0, 40.0, 1);
+                    z.is_container = true;
+                    z.header_reserve = 28.0;
+                    z.pad = 14.0;
+                    nodes.push(z);
+                    scope_members
+                        .entry(None)
+                        .or_default()
+                        .push(String::from("z0"));
+                }
+                for i in n_zones..n_total {
+                    let id = format!("n{i}");
+                    let w = 48.0 + (next_u64() % 56) as f64;
+                    let h = 36.0 + (next_u64() % 24) as f64;
+                    let mut spec = node(&id, w, h, (i + 1) as u32);
+                    let parent = if n_zones == 1 && next_u64().is_multiple_of(2) {
+                        Some(String::from("z0"))
+                    } else {
+                        None
+                    };
+                    spec.parent_id = parent.clone();
+                    scope_members.entry(parent).or_default().push(id);
+                    nodes.push(spec);
+                }
+
+                let mut scopes = Vec::new();
+                for (parent, members) in &scope_members {
+                    let max_ranks = members.len().clamp(1, 4);
+                    let mut layer_map = BTreeMap::new();
+                    let mut rank_orders = vec![0usize; max_ranks];
+                    for m in members {
+                        let r = next_u64() as usize % max_ranks;
+                        let o = rank_orders[r];
+                        rank_orders[r] += 1;
+                        layer_map.insert(m.clone(), (r, o));
+                    }
+                    scopes.push((parent.clone(), layer_map));
+                }
+
+                let solid_ids: Vec<String> = nodes
+                    .iter()
+                    .filter(|n| !n.is_container)
+                    .map(|n| n.id.clone())
+                    .collect();
+                let mut constraints = Vec::new();
+                let n_align = match category {
+                    0 | 3 => 1 + (next_u64() as usize % 3),
+                    1 => 0,
+                    _ => 1 + (next_u64() as usize % 2),
+                };
+                let n_dir = match category {
+                    1 | 2 => 1 + (next_u64() as usize % 2),
+                    _ => 0,
+                };
+                for k in 0..n_align {
+                    let a = next_u64() as usize % solid_ids.len();
+                    let mut b = next_u64() as usize % solid_ids.len();
+                    if b == a {
+                        b = (a + 1) % solid_ids.len();
+                    }
+                    constraints.push(constraint(
+                        &solid_ids[b],
+                        random_align(solid_ids[a].clone(), next_u64()),
+                        "fuzz align",
+                        (20 + k) as u32,
+                    ));
+                }
+                for k in 0..n_dir {
+                    let a = next_u64() as usize % solid_ids.len();
+                    let mut b = next_u64() as usize % solid_ids.len();
+                    if b == a {
+                        b = (a + 1) % solid_ids.len();
+                    }
+                    let gap = 16.0 + (next_u64() % 30) as f64;
+                    constraints.push(constraint(
+                        &solid_ids[b],
+                        random_dir(solid_ids[a].clone(), gap, next_u64()),
+                        "fuzz dir",
+                        (40 + k) as u32,
+                    ));
+                }
+
+                let id_to_idx: BTreeMap<String, usize> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.id.clone(), i))
+                    .collect();
+                let eff_parent: Vec<Option<usize>> = nodes
+                    .iter()
+                    .map(|n| n.parent_id.as_ref().map(|p| id_to_idx[p]))
+                    .collect();
+                let input = SolverInput {
+                    nodes,
+                    constraints,
+                    canvas_w: None,
+                    canvas_h: None,
+                    canvas_pad: 16.0,
+                    default_gap: 28.0,
+                };
+                let seed = SoftLayoutSeed {
+                    dir,
+                    rank_gap: 72.0,
+                    node_gap: 28.0,
+                    scopes,
+                };
+
+                let Ok(manual) = solve_layout_with_seed(&input, None) else {
+                    continue;
+                };
+                let manual_raw: Vec<[f64; 4]> = input
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let r = manual.rects[&n.id];
+                        [r.x0, r.y0, r.x1, r.y1]
+                    })
+                    .collect();
+                if !find_sibling_overlaps(&manual_raw, &eff_parent).is_empty() {
+                    continue;
+                }
+                manual_clean_checked += 1;
+
+                let layered = solve_layout_with_seed(&input, Some(&seed)).unwrap_or_else(|e| {
+                    panic!("cat={category} case={case_idx} manual ok but layered err: {e}")
+                });
+                let layered_raw: Vec<[f64; 4]> = input
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let r = layered.rects[&n.id];
+                        [r.x0, r.y0, r.x1, r.y1]
+                    })
+                    .collect();
+                let layered_ov = find_sibling_overlaps(&layered_raw, &eff_parent);
+                assert!(
+                    layered_ov.is_empty(),
+                    "cat={category} case={case_idx} ({dir:?}) manual clean but layered overlaps {layered_ov:?}: {:?}",
+                    input.constraints
+                );
+            }
+        }
+        assert!(
+            manual_clean_checked >= 350,
+            "expected >= 350 manual-clean differential cases, got {manual_clean_checked}"
+        );
     }
 }

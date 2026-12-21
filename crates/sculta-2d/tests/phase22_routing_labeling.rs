@@ -813,6 +813,190 @@ z = zone("Zone") {
     }
 }
 
+#[test]
+fn layered_layout_respects_mixed_directional_and_cross_rank_overrides() {
+    let fonts = test_fonts();
+    let cases: &[(&str, &str)] = &[
+        (
+            "critic_a_lr_north_align_x",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | north_of(a)
+c = box("C") | align_x(b)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "critic_a_lr_connected",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | north_of(a)
+c = box("C") | align_x(b)
+arrow(a -> b)
+arrow(c -> b)
+"#,
+        ),
+        (
+            "critic_a_tb_west_align_y",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A")
+b = box("B") | west_of(a)
+c = box("C") | align_y(b)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "critic_b_opposing_cross_rank_align_y",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B")
+c = box("C") | align_y(b)
+d = box("D") | align_y(a)
+arrow(a -> c)
+arrow(b -> d)
+"#,
+        ),
+        (
+            "critic_c_east_of_gap20_squeeze",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B")
+c = box("C") | east_of(a, gap=20)
+arrow(a -> b)
+arrow(b -> c)
+"#,
+        ),
+        (
+            "critic_c_var1_omitted_west_of_b",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B")
+c = box("C") | west_of(b)
+arrow(a -> b)
+arrow(b -> c)
+"#,
+        ),
+        (
+            "critic_c_var2_north_no_edges",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B")
+c = box("C") | north_of(a)
+"#,
+        ),
+        (
+            "challenger_p2b_tb_west_of",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A")
+b = box("B")
+c = box("C") | west_of(a, gap=30)
+"#,
+        ),
+        (
+            "challenger_p2b_tb_east_of",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A")
+b = box("B")
+c = box("C") | east_of(a, gap=30)
+"#,
+        ),
+        (
+            "challenger_p2b_omitted_c_a_b",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+a = box("A")
+b = box("B") | west_of(a, gap=30)
+c = box("C")
+arrow(c -> a)
+arrow(a -> b)
+"#,
+        ),
+        (
+            "challenger_p2a_prime_tb",
+            r#"
+pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="tb")
+a = box("A", w=98)
+b = box("B", w=56)
+c = box("C", w=96) | align_left(b)
+d = box("D", w=89)
+e = box("E", w=98) | align_x(a)
+arrow(a -> c)
+arrow(d -> e)
+"#,
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let out = compile_source(src, &fonts, CompileConfig::default())
+            .unwrap_or_else(|e| panic!("{name} failed to compile: {e}"));
+        assert_eq!(
+            out.exit_code(),
+            ExitCode::Success,
+            "{name}: expected exit 0, got errors={:?} warnings={:?}",
+            out.report.errors,
+            out.report.warnings
+        );
+        assert!(
+            out.report.errors.is_empty(),
+            "{name}: expected 0 errors, got {:?}",
+            out.report.errors
+        );
+        let scene = out.scene.expect("scene present");
+        if name == "critic_c_east_of_gap20_squeeze" {
+            let ra = node_rect(&scene, "a");
+            let rc = node_rect(&scene, "c");
+            assert!(
+                ((rc.x0 - ra.x1) - 20.0).abs() <= 1e-2,
+                "{name}: exact east_of gap=20 violated: a={ra:?} c={rc:?}"
+            );
+        }
+        assert_no_node_piercing_segments(&scene, name);
+        assert_no_label_collisions(&scene, name);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. `FU-008` End-to-End Tree-Chain Peer Staggering
 // ---------------------------------------------------------------------------

@@ -627,7 +627,9 @@ fn compare_points(a: &[[f64; 2]], b: &[[f64; 2]]) -> Ordering {
         for (pa, pb) in a.iter().zip(b.iter()) {
             let ord = sanitize_coord(pa[0])
                 .total_cmp(&sanitize_coord(pb[0]))
-                .then_with(|| sanitize_coord(pa[1]).total_cmp(&sanitize_coord(pb[1])));
+                .then_with(|| sanitize_coord(pa[1]).total_cmp(&sanitize_coord(pb[1])))
+                .then_with(|| clean_zero(pa[0]).total_cmp(&clean_zero(pb[0])))
+                .then_with(|| clean_zero(pa[1]).total_cmp(&clean_zero(pb[1])));
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -1555,5 +1557,29 @@ mod tests {
         let p1 = place_edge_labels(&[req_a.clone(), req_b.clone()], &[], &[], &cfg);
         let p2 = place_edge_labels(&[req_b, req_a], &[], &[], &cfg);
         assert_eq!(p1, p2);
+
+        // Residual P3: NaN coordinate vs 0.0 in duplicate-ID requests must be order-independent.
+        let nan_a = LabelCandidateRequest {
+            id: String::from("dup"),
+            edge_id: String::from("e1"),
+            points: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]],
+            anchor: [50.0, 0.0],
+            width: 30.0,
+            height: 12.0,
+        };
+        let nan_b = LabelCandidateRequest {
+            id: String::from("dup"),
+            edge_id: String::from("e1"),
+            points: vec![[f64::NAN, 0.0], [100.0, 0.0], [100.0, 100.0]],
+            anchor: [50.0, 0.0],
+            width: 30.0,
+            height: 12.0,
+        };
+        let n1 = place_edge_labels(&[nan_a.clone(), nan_b.clone()], &[], &[], &cfg);
+        let n2 = place_edge_labels(&[nan_b, nan_a], &[], &[], &cfg);
+        assert_eq!(n1["dup"].x0.to_bits(), n2["dup"].x0.to_bits());
+        assert_eq!(n1["dup"].y0.to_bits(), n2["dup"].y0.to_bits());
+        assert_eq!(n1["dup"].x1.to_bits(), n2["dup"].x1.to_bits());
+        assert_eq!(n1["dup"].y1.to_bits(), n2["dup"].y1.to_bits());
     }
 }
