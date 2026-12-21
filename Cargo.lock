@@ -694,6 +694,7 @@ dependencies = [
 [[package]]
 name = "sculta-core"
 version = "0.1.0"
+source = "git+https://github.com/sculta-variants/sculta-core.git?branch=main#5d025dfa384c5bc2cc0dee03ffee11081da94457"
 dependencies = [
  "libc",
  "sculta-lint",
@@ -706,6 +707,7 @@ dependencies = [
 [[package]]
 name = "sculta-lint"
 version = "0.1.0"
+source = "git+https://github.com/sculta-variants/sculta-core.git?branch=main#5d025dfa384c5bc2cc0dee03ffee11081da94457"
 dependencies = [
  "rstar",
  "serde",
@@ -715,6 +717,7 @@ dependencies = [
 [[package]]
 name = "sculta-mcp"
 version = "0.1.0"
+source = "git+https://github.com/sculta-variants/sculta-core.git?branch=main#5d025dfa384c5bc2cc0dee03ffee11081da94457"
 dependencies = [
  "sculta-proof",
  "serde",
@@ -724,6 +727,7 @@ dependencies = [
 [[package]]
 name = "sculta-meta"
 version = "0.1.0"
+source = "git+https://github.com/sculta-variants/sculta-core.git?branch=main#5d025dfa384c5bc2cc0dee03ffee11081da94457"
 dependencies = [
  "serde",
  "serde_json",
@@ -733,6 +737,7 @@ dependencies = [
 [[package]]
 name = "sculta-proof"
 version = "0.1.0"
+source = "git+https://github.com/sculta-variants/sculta-core.git?branch=main#5d025dfa384c5bc2cc0dee03ffee11081da94457"
 dependencies = [
  "png 0.17.16",
 ]
@@ -763,6 +768,7 @@ dependencies = [
 [[package]]
 name = "sculta-tx"
 version = "0.1.0"
+source = "git+https://github.com/sculta-variants/sculta-core.git?branch=main#5d025dfa384c5bc2cc0dee03ffee11081da94457"
 dependencies = [
  "serde",
 ]

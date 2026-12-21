@@ -31,10 +31,12 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p sculta-2d --no-default-features --features cli --all-targets -- -D warnings
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown --no-default-features -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
-
-      - name: Check WASM (no default features)
-        run: cargo check --workspace --target wasm32-unknown-unknown --no-default-features
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --no-default-features

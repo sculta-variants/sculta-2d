@@ -1162,7 +1162,7 @@ fn preflight_outputs(
             macos_fs::check_parent_stageable(parent_dir_for(path))?;
 
             let out_key = dedup_key(path);
-            if !seen_outputs.insert(out_key.clone()) {
+            if !seen_outputs.insert(out_key) {
                 return Err(format!("duplicate output path `{raw}`"));
             }
 
@@ -1170,7 +1170,7 @@ fn preflight_outputs(
                 let sc = sidecar_path_for(path);
                 check_target_path(&sc, "sidecar path", Some(&mut seen_inodes))?;
                 let sc_key = dedup_key(&sc);
-                if !seen_sidecars.insert(sc_key.clone()) || seen_outputs.contains(&sc_key) {
+                if seen_outputs.contains(&sc_key) || !seen_sidecars.insert(sc_key) {
                     return Err(format!(
                         "duplicate or conflicting sidecar path `{}`",
                         sc.display()
