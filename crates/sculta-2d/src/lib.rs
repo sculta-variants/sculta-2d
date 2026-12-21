@@ -1,21 +1,33 @@
 //! `Sculta-2D`: Sub-Turing constraint-driven 2D figures, plans, and diagrams.
 
+/// Canonical tool identifier used across lint envelopes, sidecars, and MCP `initialize`.
+pub const TOOL_NAME: &str = "sculta-2d";
+
 pub mod ast;
 pub mod compile;
 pub mod figure;
 pub mod lexer;
 pub mod lint;
+pub mod mcp;
 pub mod parser;
 pub mod sema;
+pub mod session;
 pub mod solver;
+pub mod topics;
 
 #[cfg(feature = "bundled-fonts")]
 pub use compile::compile_source_bundled;
 pub use compile::{CompileConfig, CompileError, CompileOutput, compile_source};
 pub use lint::{check_arrow_semantics, check_inventory_parity, lint_figure_scene};
+pub use mcp::Sculta2dMcp;
 pub use parser::{ParseError, parse};
 pub use sema::{ResolvedDiagram, SemaError, analyze};
+pub use session::{
+    EvalOutcome, EvalRequest, ExportError, ExportOutcome, ExportRequest, InspectRequest,
+    SceneSession, SceneState,
+};
 pub use solver::{SolvedLayout, SolverError, SolverInput, solve_layout};
+pub use topics::{AVAILABLE_TOPICS, grammar_text, topic_reference};
 
 #[cfg(test)]
 mod tests {
