@@ -33,50 +33,120 @@ const EMPTY_CANVAS_W: f64 = 320.0;
 /// Default canvas height returned when solving an empty node list without `canvas_h`.
 const EMPTY_CANVAS_H: f64 = 180.0;
 
-/// Soft constraint strength tiers (strictly below `Strength::REQUIRED`, scaled 100x above
-/// kasuari's `near_zero = 1e-8` so deterministic tie-breaking perturbations stay exact).
-const STRENGTH_LEAF_AUTOFIT: Strength = Strength::new(100_000.0);
-const STRENGTH_REPAIR_STRONG: Strength = Strength::new(90_000.0);
-const STRENGTH_PREFERRED_GAP: Strength = Strength::new(80_000.0);
-const STRENGTH_REPAIR_SOFT: Strength = Strength::new(65_000.0);
-const STRENGTH_BBOX_BOUND: Strength = Strength::new(50_000.0);
-const STRENGTH_SEED_SEP: Strength = Strength::new(35_000.0);
-const STRENGTH_STAGGER_MIN: Strength = Strength::new(20_000.0);
-const STRENGTH_SEED_EXACT: Strength = Strength::new(12_000.0);
-const STRENGTH_REPAIR_EXACT: Strength = Strength::new(8_000.0);
-const STRENGTH_SEED_ALIGN: Strength = Strength::new(6_000.0);
-const STRENGTH_STAGGER_EXACT: Strength = Strength::new(5_000.0);
-const STRENGTH_PERP_ALIGN: Strength = Strength::new(2_000.0);
-const STRENGTH_CONTAINER_SHRINK: Strength = Strength::new(200.0);
-const STRENGTH_BBOX_TIGHT: Strength = Strength::new(40.0);
-const STRENGTH_PARENT_PIN: Strength = Strength::new(10.0);
-const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(4.0);
-const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(0.05);
+/// Dyadic denominator (`2^16`) giving exact IEEE-754 `f64` strength steps of
+/// `2^-16 = 1.52587890625e-5` (1,525x above `kasuari`'s `near_zero = 1e-8`) with zero
+/// rounding drift in linear objective combinations.
+const DYADIC_SCALE: f64 = 65_536.0;
+
+/// Exact dyadic strength units (`units / 2^16`) for every soft tier.
+const UNITS_LEAF_AUTOFIT: u64 = 1024 * 65_536;
+const UNITS_REPAIR_STRONG: u64 = 896 * 65_536;
+const UNITS_PREFERRED_GAP: u64 = 768 * 65_536;
+const UNITS_REPAIR_SOFT: u64 = 640 * 65_536;
+const UNITS_BBOX_BOUND: u64 = 512 * 65_536;
+const UNITS_SEED_SEP: u64 = 352 * 65_536;
+const UNITS_STAGGER_MIN: u64 = 200 * 65_536;
+const UNITS_SEED_EXACT: u64 = 128 * 65_536;
+const UNITS_REPAIR_EXACT: u64 = 80 * 65_536;
+const UNITS_SEED_ALIGN: u64 = 64 * 65_536;
+const UNITS_STAGGER_EXACT: u64 = 48 * 65_536;
+const UNITS_PERP_ALIGN: u64 = 20 * 65_536;
+const UNITS_CONTAINER_SHRINK: u64 = 4 * 65_536;
+const UNITS_BBOX_TIGHT: u64 = 2 * 65_536;
+const UNITS_PARENT_PIN: u64 = 65_536;
+const UNITS_ORIGIN_ANCHOR: u64 = 32_768;
+const UNITS_FALLBACK_GRAVITY: u64 = 512; // 2^-7 = 0.0078125
+
+/// Soft constraint strength tiers (strictly below `Strength::REQUIRED`, exact dyadic
+/// multiples of `2^-16` to avoid `~1e-8` cancellation residuals in `kasuari::Solver::optimize`).
+const STRENGTH_LEAF_AUTOFIT: Strength = Strength::new(1024.0);
+const STRENGTH_REPAIR_STRONG: Strength = Strength::new(896.0);
+const STRENGTH_PREFERRED_GAP: Strength = Strength::new(768.0);
+const STRENGTH_REPAIR_SOFT: Strength = Strength::new(640.0);
+const STRENGTH_BBOX_BOUND: Strength = Strength::new(512.0);
+const STRENGTH_SEED_SEP: Strength = Strength::new(352.0);
+const STRENGTH_STAGGER_MIN: Strength = Strength::new(200.0);
+const STRENGTH_SEED_EXACT: Strength = Strength::new(128.0);
+const STRENGTH_REPAIR_EXACT: Strength = Strength::new(80.0);
+const STRENGTH_SEED_ALIGN: Strength = Strength::new(64.0);
+const STRENGTH_STAGGER_EXACT: Strength = Strength::new(48.0);
+const STRENGTH_PERP_ALIGN: Strength = Strength::new(20.0);
+const STRENGTH_CONTAINER_SHRINK: Strength = Strength::new(4.0);
+const STRENGTH_BBOX_TIGHT: Strength = Strength::new(2.0);
+const STRENGTH_PARENT_PIN: Strength = Strength::new(1.0);
+const STRENGTH_ORIGIN_ANCHOR: Strength = Strength::new(0.5);
+const STRENGTH_FALLBACK_GRAVITY: Strength = Strength::new(0.0078125);
 
 /// Returns deterministic `(max_initial_overlaps, max_iters, max_trials)` budgets for
-/// Layer 2 incremental repair, scaled by node count so dense 25–40+ node graphs avoid
+/// Layer 2 incremental repair, scaled by solid node count so dense 25–40+ node graphs avoid
 /// expensive multi-round `remove_constraint` cascades and fall back promptly to Layer 3a/3b.
-const fn layer2_repair_budget(n_nodes: usize) -> (usize, usize, usize) {
-    if n_nodes <= 16 {
+const fn layer2_repair_budget(n_solid_nodes: usize) -> (usize, usize, usize) {
+    if n_solid_nodes <= 16 {
         (12, 16, 64)
-    } else if n_nodes <= 24 {
+    } else if n_solid_nodes <= 24 {
         (8, 10, 32)
     } else {
         (4, 4, 12)
     }
 }
 
-/// Applies a strictly decreasing, strictly convex deterministic perturbation in `(0.995, 1.0]`
-/// as a tie-breaking heuristic well above `kasuari`'s `near_zero = 1e-8` while preserving
-/// separation between priority tiers. (Strict convexity alone does not guarantee unique
-/// multi-rule sums across all index pairs.)
-fn perturb_strength(base: Strength, seq: usize) -> Strength {
-    if base == Strength::REQUIRED {
-        return base;
+fn base_tier_units(strength: Strength) -> Option<u64> {
+    if strength == STRENGTH_LEAF_AUTOFIT {
+        Some(UNITS_LEAF_AUTOFIT)
+    } else if strength == STRENGTH_REPAIR_STRONG {
+        Some(UNITS_REPAIR_STRONG)
+    } else if strength == STRENGTH_PREFERRED_GAP {
+        Some(UNITS_PREFERRED_GAP)
+    } else if strength == STRENGTH_REPAIR_SOFT {
+        Some(UNITS_REPAIR_SOFT)
+    } else if strength == STRENGTH_BBOX_BOUND {
+        Some(UNITS_BBOX_BOUND)
+    } else if strength == STRENGTH_SEED_SEP {
+        Some(UNITS_SEED_SEP)
+    } else if strength == STRENGTH_STAGGER_MIN {
+        Some(UNITS_STAGGER_MIN)
+    } else if strength == STRENGTH_SEED_EXACT {
+        Some(UNITS_SEED_EXACT)
+    } else if strength == STRENGTH_REPAIR_EXACT {
+        Some(UNITS_REPAIR_EXACT)
+    } else if strength == STRENGTH_SEED_ALIGN {
+        Some(UNITS_SEED_ALIGN)
+    } else if strength == STRENGTH_STAGGER_EXACT {
+        Some(UNITS_STAGGER_EXACT)
+    } else if strength == STRENGTH_PERP_ALIGN {
+        Some(UNITS_PERP_ALIGN)
+    } else if strength == STRENGTH_CONTAINER_SHRINK {
+        Some(UNITS_CONTAINER_SHRINK)
+    } else if strength == STRENGTH_BBOX_TIGHT {
+        Some(UNITS_BBOX_TIGHT)
+    } else if strength == STRENGTH_PARENT_PIN {
+        Some(UNITS_PARENT_PIN)
+    } else if strength == STRENGTH_ORIGIN_ANCHOR {
+        Some(UNITS_ORIGIN_ANCHOR)
+    } else if strength == STRENGTH_FALLBACK_GRAVITY {
+        Some(UNITS_FALLBACK_GRAVITY)
+    } else {
+        None
     }
-    let k = seq as f64;
-    let factor = 1.0 - 0.005 * (k / (k + 512.0));
-    base * factor
+}
+
+fn strength_from_units(units: u64) -> Strength {
+    Strength::new((units as f64) / DYADIC_SCALE)
+}
+
+/// Applies an exact dyadic (`units / 2^16`) per-tier tie-breaking perturbation with zero
+/// binary-float rounding error against `kasuari`'s `near_zero = 1e-8`, preserving strict
+/// separation between every pair of priority tiers.
+fn perturb_dyadic(base_units: u64, tier_seq: usize) -> Strength {
+    let drop = if base_units <= UNITS_FALLBACK_GRAVITY {
+        (tier_seq as u64).min(base_units / 2)
+    } else {
+        let band = (base_units / 64).max(1);
+        let k = tier_seq as f64;
+        let raw = ((band as f64) * (k / (k + 256.0))).round() as u64;
+        raw.max((tier_seq as u64).min(band)).min(band)
+    };
+    strength_from_units(base_units - drop)
 }
 
 /// Side along which two nodes touch flush with zero gap.
@@ -723,7 +793,6 @@ pub fn solve_layout_with_seed(
             &mut solver,
             &node_vars,
             &aux_vars,
-            soft_rules.len(),
             layout_seed,
             raw_rects,
         )?;
@@ -2036,6 +2105,7 @@ fn build_soft_rules(
         apply_soft_layout_seed(
             layout_seed,
             n_nodes,
+            &input.nodes,
             id_to_idx,
             &input.constraints,
             effective_parent,
@@ -2178,7 +2248,12 @@ fn build_soft_rules(
         STRENGTH_ORIGIN_ANCHOR,
     ));
 
-    for idx in 1..n_nodes {
+    for (idx, parent_opt) in effective_parent.iter().enumerate().take(n_nodes).skip(1) {
+        // Children inside containers are already pinned to their parent's top-left by
+        // `STRENGTH_PARENT_PIN`; skip redundant origin gravity on contained nodes.
+        if parent_opt.is_some() {
+            continue;
+        }
         rules.push(LinearRule::single(
             VarRef::Node(idx, VarAxis::Left),
             RuleOp::Eq,
@@ -2193,8 +2268,13 @@ fn build_soft_rules(
         ));
     }
 
-    for (seq, rule) in rules.iter_mut().enumerate() {
-        rule.strength = perturb_strength(rule.strength, seq);
+    let mut tier_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for rule in &mut rules {
+        if let Some(units) = base_tier_units(rule.strength) {
+            let seq = tier_counts.entry(units).or_insert(0);
+            rule.strength = perturb_dyadic(units, *seq);
+            *seq += 1;
+        }
     }
 
     (rules, aux_count)
@@ -2429,12 +2509,12 @@ fn project_axis_relations_to_scope(
 }
 
 /// Layer 2 + Layer 3 overlap repair for seeded layouts:
-/// 1. When initial overlaps are `<= MAX_LAYER2_INITIAL_OVERLAPS`, reuses the active
+/// 1. When initial overlaps are within `layer2_repair_budget(n_solid_nodes)`, reuses the active
 ///    `kasuari::Solver` incrementally to test paired `(>= gap, == gap)` perpendicular-first
-///    separation rules at `STRENGTH_REPAIR_SOFT (65_000.0)` (preserving
-///    `STRENGTH_PREFERRED_GAP=80_000.0` where feasible), escalating to
-///    `STRENGTH_REPAIR_STRONG (90_000.0)` only when needed, capped at
-///    `MAX_SEED_REPAIR_ITERS` / `MAX_SEED_REPAIR_TRIALS`.
+///    separation rules at `STRENGTH_REPAIR_SOFT (640.0)` (preserving
+///    `STRENGTH_PREFERRED_GAP=768.0` where feasible), escalating to
+///    `STRENGTH_REPAIR_STRONG (896.0)` only when needed, capped by the budget returned from
+///    `layer2_repair_budget`.
 /// 2. If any overlap still remains (or Layer 2 was skipped for heavy tangling), falls back
 ///    selectively by dropping only the overlapping scope(s) from the seed, and finally to
 ///    the full manual Tier 3 solve.
@@ -2452,11 +2532,11 @@ fn repair_or_fallback_seeded_layout(
     solver: &mut Solver,
     node_vars: &[[Variable; 4]],
     aux_vars: &[Variable],
-    soft_rule_count: usize,
     seed: &SoftLayoutSeed,
     initial_rects: Vec<[f64; 4]>,
 ) -> Result<Vec<[f64; 4]>, SolverError> {
     let n_nodes = input.nodes.len();
+    let n_solid_nodes = input.nodes.iter().filter(|n| !n.is_container).count();
     let (global_x_lt, global_y_lt, mut global_x_align, mut global_y_align) =
         build_hard_axis_relations(n_nodes, id_to_idx, &input.constraints);
     let (primary_lo, primary_hi, perp_lo, perp_hi) = match seed.dir {
@@ -2486,11 +2566,11 @@ fn repair_or_fallback_seeded_layout(
     type RepairTrial = (Constraint, Constraint, Vec<[f64; 4]>, Vec<(usize, usize)>);
     let mut scope_cache: BTreeMap<Option<usize>, ScopeAxisRels> = BTreeMap::new();
 
-    let (max_layer2_overlaps, max_iters, max_trials) = layer2_repair_budget(n_nodes);
+    let (max_layer2_overlaps, max_iters, max_trials) = layer2_repair_budget(n_solid_nodes);
 
     if curr_overlaps.len() <= max_layer2_overlaps {
         let mut trials_used = 0usize;
-        let mut repair_seq = soft_rule_count;
+        let mut repair_iter = 0usize;
 
         for _ in 0..max_iters {
             if trials_used >= max_trials {
@@ -2526,12 +2606,12 @@ fn repair_or_fallback_seeded_layout(
             let same_primary = scope_primary_align.find(u) == scope_primary_align.find(v);
 
             let mut accepted: Option<RepairTrial> = None;
-            for strength in [STRENGTH_REPAIR_SOFT, STRENGTH_REPAIR_STRONG] {
+            for ge_units in [UNITS_REPAIR_SOFT, UNITS_REPAIR_STRONG] {
                 if trials_used >= max_trials {
                     break;
                 }
-                let ge_strength = perturb_strength(strength, repair_seq);
-                let eq_strength = perturb_strength(STRENGTH_REPAIR_EXACT, repair_seq + 1);
+                let ge_strength = perturb_dyadic(ge_units, repair_iter);
+                let eq_strength = perturb_dyadic(UNITS_REPAIR_EXACT, repair_iter);
                 let mut candidates: Vec<(LinearRule, LinearRule)> = Vec::with_capacity(4);
                 let push_pair = |out: &mut Vec<(LinearRule, LinearRule)>, a: VarRef, b: VarRef| {
                     out.push((
@@ -2618,7 +2698,7 @@ fn repair_or_fallback_seeded_layout(
             if let Some((c_ge, c_eq, next_rects, next_overlaps)) = accepted {
                 add_trial_constraint(solver, c_ge)?;
                 add_trial_constraint(solver, c_eq)?;
-                repair_seq += 2;
+                repair_iter += 1;
                 seen_states.insert(next_overlaps.clone());
                 curr_rects = next_rects;
                 curr_overlaps = next_overlaps;
@@ -2757,6 +2837,7 @@ fn topo_order_row_by_class(
 fn apply_soft_layout_seed(
     seed: &SoftLayoutSeed,
     n_nodes: usize,
+    nodes: &[SolverNodeSpec],
     id_to_idx: &BTreeMap<String, usize>,
     constraints: &[SolverConstraint],
     effective_parent: &[Option<usize>],
@@ -2771,7 +2852,6 @@ fn apply_soft_layout_seed(
 ) {
     let (x_lt, y_lt, mut global_x_align, mut global_y_align) =
         build_hard_axis_relations(n_nodes, id_to_idx, constraints);
-    let _ = directional_records;
 
     let (
         primary_lo,
@@ -2966,9 +3046,25 @@ fn apply_soft_layout_seed(
         }
 
         // Step 2: Identify alignment classes whose hard primary-axis constraints contradict
-        // the merged rank direction, propagating omission to the whole equivalence class.
+        // the merged rank direction OR squeeze across intervening ranks below their minimum
+        // primary extent, propagating omission to the whole equivalence class.
         let mut omitted_roots: BTreeSet<usize> = BTreeSet::new();
+        let mut merged_rank_by_node: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut min_rank_span: BTreeMap<usize, f64> = BTreeMap::new();
         for &(u, rank_u, _, _, _) in &merged {
+            merged_rank_by_node.insert(u, rank_u);
+            let ext = match seed.dir {
+                SoftSeedDir::Lr => nodes[u].fixed_w.unwrap_or(nodes[u].min_w),
+                SoftSeedDir::Tb => nodes[u].fixed_h.unwrap_or(nodes[u].min_h),
+            };
+            min_rank_span
+                .entry(rank_u)
+                .and_modify(|cur| {
+                    if ext < *cur {
+                        *cur = ext;
+                    }
+                })
+                .or_insert(ext);
             for &(v, rank_v, _, _, _) in &merged {
                 if rank_u < rank_v {
                     let ru = scope_primary_align.find(u);
@@ -2977,6 +3073,55 @@ fn apply_soft_layout_seed(
                         let omit_root = if has_primary_pos[v] && !has_primary_pos[u] {
                             rv
                         } else if has_primary_pos[u] && !has_primary_pos[v] {
+                            ru
+                        } else {
+                            rv
+                        };
+                        omitted_roots.insert(omit_root);
+                    }
+                }
+            }
+        }
+        for &(subj, target, side, gap_opt) in directional_records {
+            let ordered = match (seed.dir, side) {
+                (SoftSeedDir::Lr, PeerSide::East) | (SoftSeedDir::Tb, PeerSide::South) => {
+                    Some((target, subj))
+                }
+                (SoftSeedDir::Lr, PeerSide::West) | (SoftSeedDir::Tb, PeerSide::North) => {
+                    Some((subj, target))
+                }
+                _ => None,
+            };
+            let Some((lo_node, hi_node)) = ordered else {
+                continue;
+            };
+            let (Some(su), Some(sv)) = (
+                ancestor_under(lo_node, scope_parent_idx, effective_parent),
+                ancestor_under(hi_node, scope_parent_idx, effective_parent),
+            ) else {
+                continue;
+            };
+            if su == sv {
+                continue;
+            }
+            let (Some(&rank_u), Some(&rank_v)) =
+                (merged_rank_by_node.get(&su), merged_rank_by_node.get(&sv))
+            else {
+                continue;
+            };
+            if rank_u + 1 < rank_v {
+                let intervening_min: f64 = min_rank_span
+                    .range((rank_u + 1)..rank_v)
+                    .map(|(_, &ext)| ext)
+                    .sum();
+                let gap = gap_opt.unwrap_or(0.0);
+                if intervening_min > 0.0 && gap < intervening_min - HARD_BOUND_TOLERANCE {
+                    let ru = scope_primary_align.find(su);
+                    let rv = scope_primary_align.find(sv);
+                    if ru != rv {
+                        let omit_root = if has_primary_pos[sv] && !has_primary_pos[su] {
+                            rv
+                        } else if has_primary_pos[su] && !has_primary_pos[sv] {
                             ru
                         } else {
                             rv
