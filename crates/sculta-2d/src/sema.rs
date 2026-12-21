@@ -327,6 +327,15 @@ impl SemaState {
         }
     }
 
+    fn is_valid_edge_id(s: &str) -> bool {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
     fn precollect_claimed_ids(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
             match stmt {
@@ -338,7 +347,7 @@ impl SemaState {
                     for arg in &edge.named_args {
                         if arg.name.as_deref() == Some("id")
                             && let Value::Str(id) = &arg.value
-                            && !id.is_empty()
+                            && Self::is_valid_edge_id(id)
                         {
                             self.claimed_ids.insert(id.clone());
                         }
@@ -798,6 +807,14 @@ impl SemaState {
                         let s = expect_str(&arg.value, "id", arg.span)?;
                         if s.is_empty() {
                             return Err(SemaError::new("edge id must not be empty", arg.span));
+                        }
+                        if !Self::is_valid_edge_id(&s) {
+                            return Err(SemaError::new(
+                                format!(
+                                    "invalid edge id '{s}': must be a bare identifier matching [A-Za-z_][A-Za-z0-9_]* (no dots or whitespace)"
+                                ),
+                                arg.span,
+                            ));
                         }
                         if self.node_index.contains_key(&s) {
                             return Err(SemaError::new(
@@ -1694,6 +1711,37 @@ route(a -> b, id="callout_1")
             .find(|e| e.label.as_deref() == Some("X"))
             .expect("missing labeled arrow");
         assert_eq!(arrow.id, "edge_2", "synthetic edge should skip node edge_1");
+    }
+
+    #[test]
+    fn rejects_non_identifier_edge_ids() {
+        for bad_id in ["a.east", "a.extra", "a <-> b", "a -> b", "1bad", ""] {
+            let src = format!(
+                r#"
+a = box("A")
+b = box("B") | east_of(a)
+arrow(a.east -> b.west, id="{bad_id}")
+"#
+            );
+            let err = must_fail(&src);
+            assert!(
+                err.message.contains("invalid edge id")
+                    || err.message.contains("edge id must not be empty"),
+                "id={bad_id:?} returned unexpected error: {err}"
+            );
+        }
+
+        let ok = must_analyze(
+            r#"
+a = box("A")
+b = box("B") | east_of(a)
+c = box("C") | east_of(b)
+arrow(a.east -> b.west, id="e_1")
+route(b.east -> c.west, id="_edge2")
+"#,
+        );
+        assert_eq!(ok.edges[0].id, "e_1");
+        assert_eq!(ok.edges[1].id, "_edge2");
     }
 
     #[test]

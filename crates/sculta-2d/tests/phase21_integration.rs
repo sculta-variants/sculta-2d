@@ -1160,6 +1160,153 @@ sys.exit(p.returncode)
         );
 
         let _ = fs::set_permissions(&ro, fs::Permissions::from_mode(0o755));
+
+        // 5. Private 0600 SVG + 0640 sidecar preserve modes after CLI export.
+        let priv_svg = dir.path().join("priv.svg");
+        let priv_meta = dir.path().join("priv.svg.sculta-meta.json");
+        fs::write(&priv_svg, b"OLD_PRIV").expect("write priv svg");
+        fs::write(&priv_meta, b"OLD_META").expect("write priv meta");
+        fs::set_permissions(&priv_svg, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        fs::set_permissions(&priv_meta, fs::Permissions::from_mode(0o640)).expect("chmod 640");
+        let priv_res = run_cli(
+            &["export", &clean_s, "--out", &priv_svg.to_string_lossy()],
+            None,
+        );
+        assert_eq!(priv_res.status.code(), Some(0));
+        assert_eq!(
+            fs::symlink_metadata(&priv_svg)
+                .expect("meta svg")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&priv_meta)
+                .expect("meta sc")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        // 6. Dotted edge ID (Challenger P2-A) is rejected at sema (exit 1).
+        let dotted_src = dir.write_file(
+            "dotted.sp",
+            r#"
+pack("figure")
+a = box("Alpha", ports=[])
+b = box("Beta") | east_of(a, gap=80) | align_y(a)
+c = box("Gamma") | east_of(b, gap=80) | align_y(b)
+arrow(a.east -> b.west, role="flow", label="bad")
+arrow(b.east -> c.west, id="a.east", role="flow", label="ok")
+"#,
+        );
+        let dotted_res = run_cli(&["eval", &dotted_src.to_string_lossy()], None);
+        assert_eq!(dotted_res.status.code(), Some(1));
+
+        // 7. macOS ACL & APFS NFC/NFD regressions.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            struct AclGuard(PathBuf);
+            impl Drop for AclGuard {
+                fn drop(&mut self) {
+                    let _ = Command::new("/bin/chmod")
+                        .args(["-RN"])
+                        .arg(&self.0)
+                        .status();
+                }
+            }
+
+            let acl_root = dir.path().join("acl");
+            fs::create_dir_all(&acl_root).expect("mkdir acl");
+            let _acl_guard = AclGuard(acl_root.clone());
+            let user_out = Command::new("/usr/bin/id")
+                .arg("-un")
+                .output()
+                .expect("id -un");
+            let user = String::from_utf8_lossy(&user_out.stdout).trim().to_owned();
+
+            // 7a. deny delete_child with and without RLIMIT_FSIZE=128 leaves zero files.
+            let dc_dir = acl_root.join("dc");
+            fs::create_dir_all(&dc_dir).expect("mkdir dc");
+            assert!(
+                Command::new("/bin/chmod")
+                    .args(["+a", &format!("user:{user} deny delete_child")])
+                    .arg(&dc_dir)
+                    .status()
+                    .expect("/bin/chmod +a")
+                    .success()
+            );
+            let dc_out = dc_dir.join("fig.svg");
+            let dc_plain = run_cli(
+                &["export", &clean_s, "--out", &dc_out.to_string_lossy()],
+                None,
+            );
+            assert_eq!(dc_plain.status.code(), Some(2));
+            assert_eq!(fs::read_dir(&dc_dir).expect("read dc").count(), 0);
+
+            let dc_lim = Command::new("python3")
+                .args(["-c", py_script, bin(), &clean_s, &dc_out.to_string_lossy()])
+                .output()
+                .expect("run python3 acl rlimit");
+            assert_eq!(dc_lim.status.code(), Some(2));
+            assert_eq!(fs::read_dir(&dc_dir).expect("read dc").count(), 0);
+
+            // 7b. deny delete on b.svg leaves originals untouched and nlink==1.
+            let dd_dir = acl_root.join("dd");
+            fs::create_dir_all(&dd_dir).expect("mkdir dd");
+            let dd_a = dd_dir.join("a.svg");
+            let dd_meta = dd_dir.join("a.svg.sculta-meta.json");
+            let dd_b = dd_dir.join("b.svg");
+            fs::write(&dd_a, b"ORIG_A").expect("write dd_a");
+            fs::write(&dd_meta, b"ORIG_META").expect("write dd_meta");
+            fs::write(&dd_b, b"ORIG_B").expect("write dd_b");
+            assert!(
+                Command::new("/bin/chmod")
+                    .args(["+a", &format!("user:{user} deny delete")])
+                    .arg(&dd_b)
+                    .status()
+                    .expect("/bin/chmod +a deny delete")
+                    .success()
+            );
+            let dd_res = run_cli(
+                &[
+                    "export",
+                    &clean_s,
+                    "--out",
+                    &dd_a.to_string_lossy(),
+                    "--out",
+                    &dd_b.to_string_lossy(),
+                ],
+                None,
+            );
+            assert_eq!(dd_res.status.code(), Some(2));
+            assert_eq!(fs::read(&dd_a).expect("read dd_a"), b"ORIG_A");
+            assert_eq!(fs::read(&dd_meta).expect("read dd_meta"), b"ORIG_META");
+            assert_eq!(fs::read(&dd_b).expect("read dd_b"), b"ORIG_B");
+            assert_eq!(fs::symlink_metadata(&dd_b).expect("meta dd_b").nlink(), 1);
+            assert_eq!(fs::read_dir(&dd_dir).expect("read dd_dir").count(), 3);
+
+            // 7c. Fresh NFC/NFD Unicode alias returns exit 2 and leaves dir empty.
+            let nfc_dir = dir.path().join("nfc");
+            fs::create_dir_all(&nfc_dir).expect("mkdir nfc");
+            let nfc_res = run_cli(
+                &[
+                    "export",
+                    &clean_s,
+                    "--out",
+                    &nfc_dir.join("caf\u{00e9}.svg").to_string_lossy(),
+                    "--out",
+                    &nfc_dir.join("cafe\u{0301}.svg").to_string_lossy(),
+                ],
+                None,
+            );
+            assert_eq!(nfc_res.status.code(), Some(2));
+            assert_eq!(fs::read_dir(&nfc_dir).expect("read nfc").count(), 0);
+        }
     }
 
     #[test]
