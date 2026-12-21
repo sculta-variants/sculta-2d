@@ -12,8 +12,8 @@ use sculta_route::{
 };
 use sculta_scene2d::{
     EdgeSegmentObstacle, FontError, FontRegistry, LabelCandidateRequest, LabelObstacle,
-    LabelerConfig, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance,
-    SourceSpan, TextLayout, TextMeasurer, ThemeTokens, place_edge_labels,
+    LabelerConfig, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance, SourceSpan,
+    TextLayout, TextMeasurer, ThemeTokens, place_edge_labels,
 };
 
 use crate::sema::{self, ConstraintOp, LayoutDir, LayoutMode, ResolvedDiagram, ResolvedNode};
@@ -724,17 +724,9 @@ pub fn compile_figure(
             100 + depth
         };
 
-        let (fill, stroke, radius) = match node.kind {
-            NodeKind::Group | NodeKind::Zone => {
-                (tokens.zone_fill, tokens.zone_stroke, tokens.zone_radius)
-            }
-            NodeKind::Callout => (
-                tokens.callout_fill,
-                tokens.callout_stroke,
-                tokens.node_radius,
-            ),
-            NodeKind::Box | NodeKind::Node => (tokens.surface, tokens.border, tokens.node_radius),
-        };
+        let fill = node.kind.default_fill(tokens);
+        let stroke = node.kind.default_stroke(tokens);
+        let radius = node.kind.default_radius(tokens);
 
         if node.kind.is_container() {
             if let Some(header_rect) = container_header_obstacle(
@@ -1128,6 +1120,7 @@ pub fn compile_figure(
 
     let scene = Scene2D {
         units: diagram.units.clone(),
+        unit_scale: 1.0,
         width: canvas_w,
         height: canvas_h,
         canvas_pad,
@@ -1136,6 +1129,7 @@ pub fn compile_figure(
         nodes: scene_nodes,
         edges: scene_edges,
         labels: scene_labels,
+        graphics: Vec::new(),
     };
 
     Ok(FigureBuild {

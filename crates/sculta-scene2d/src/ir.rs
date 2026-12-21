@@ -6,7 +6,7 @@ use sculta_core::lint::Rect2D;
 use serde::{Deserialize, Serialize};
 
 use crate::provenance::SourceProvenance;
-use crate::theme::ThemeId;
+use crate::theme::{ThemeId, ThemeTokens};
 
 /// Semantic kind of a [`SceneNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,13 +22,125 @@ pub enum NodeKind {
     Zone,
     /// Annotation callout box.
     Callout,
+    /// Architectural service or compute component (`arch`).
+    Service,
+    /// Persistent data store or database (`arch`).
+    Store,
+    /// Message broker or queue (`arch`).
+    Queue,
+    /// External human or system actor (`arch`).
+    Actor,
+    /// Enclosed architectural room container (`plan`).
+    Room,
+    /// Circulation corridor container (`plan`).
+    Corridor,
+    /// Solid structural wall (`plan`).
+    Wall,
+    /// Architectural fixture footprint (`plan`).
+    Fixture,
+    /// Wireframe viewport screen container (`wire`).
+    Screen,
+    /// Wireframe header bar (`wire`).
+    Header,
+    /// Wireframe navigation strip (`wire`).
+    Nav,
+    /// Wireframe form input field (`wire`).
+    FormField,
+    /// Wireframe action button (`wire`).
+    Btn,
+    /// Wireframe modal dialog container (`wire`).
+    Modal,
+    /// Imported 3D-to-2D projection anchor container (`cad2d`).
+    Projection,
 }
 
 impl NodeKind {
-    /// Returns `true` for container kinds (`group`, `zone`) that may enclose child nodes.
+    /// Returns `true` for container kinds (`group`, `zone`, `room`, `corridor`, `screen`, `modal`)
+    /// that may enclose child nodes.
     #[must_use]
     pub const fn is_container(self) -> bool {
+        matches!(
+            self,
+            Self::Group | Self::Zone | Self::Room | Self::Corridor | Self::Screen | Self::Modal
+        )
+    }
+
+    /// Returns `true` when this node kind defaults to a dashed border (`group` and `zone`).
+    ///
+    /// Architectural (`room`, `corridor`) and wireframe (`screen`, `modal`) containers default to
+    /// crisp solid borders while still honoring explicit `dashed = true` overrides.
+    #[must_use]
+    pub const fn default_dashed(self) -> bool {
         matches!(self, Self::Group | Self::Zone)
+    }
+
+    /// Returns the default fill RGB color for this node kind under `tokens`.
+    #[must_use]
+    pub const fn default_fill(self, tokens: ThemeTokens) -> [u8; 3] {
+        match self {
+            Self::Group | Self::Zone | Self::Room | Self::Corridor | Self::Screen | Self::Modal => {
+                tokens.zone_fill
+            }
+            Self::Callout => tokens.callout_fill,
+            Self::Wall => tokens.primary_ink,
+            Self::Btn => tokens.accent_soft,
+            Self::Projection => tokens.background,
+            Self::Box
+            | Self::Node
+            | Self::Service
+            | Self::Store
+            | Self::Queue
+            | Self::Actor
+            | Self::Fixture
+            | Self::Header
+            | Self::Nav
+            | Self::FormField => tokens.surface,
+        }
+    }
+
+    /// Returns the default stroke RGB color for this node kind under `tokens`.
+    #[must_use]
+    pub const fn default_stroke(self, tokens: ThemeTokens) -> [u8; 3] {
+        match self {
+            Self::Group | Self::Zone | Self::Room | Self::Corridor | Self::Screen | Self::Modal => {
+                tokens.zone_stroke
+            }
+            Self::Callout => tokens.callout_stroke,
+            Self::Btn => tokens.accent,
+            Self::Box
+            | Self::Node
+            | Self::Service
+            | Self::Store
+            | Self::Queue
+            | Self::Actor
+            | Self::Wall
+            | Self::Fixture
+            | Self::Header
+            | Self::Nav
+            | Self::FormField
+            | Self::Projection => tokens.border,
+        }
+    }
+
+    /// Returns the default corner radius for this node kind under `tokens`.
+    #[must_use]
+    pub const fn default_radius(self, tokens: ThemeTokens) -> f64 {
+        match self {
+            Self::Room | Self::Corridor | Self::Wall | Self::Projection => 0.0,
+            Self::Group | Self::Zone | Self::Screen | Self::Modal => tokens.zone_radius,
+            Self::Box
+            | Self::Node
+            | Self::Callout
+            | Self::Service
+            | Self::Store
+            | Self::Queue
+            | Self::Actor
+            | Self::Fixture
+            | Self::Header
+            | Self::Nav
+            | Self::FormField
+            | Self::Btn => tokens.node_radius,
+        }
     }
 
     /// Returns the canonical snake_case name.
@@ -40,6 +152,68 @@ impl NodeKind {
             Self::Group => "group",
             Self::Zone => "zone",
             Self::Callout => "callout",
+            Self::Service => "service",
+            Self::Store => "store",
+            Self::Queue => "queue",
+            Self::Actor => "actor",
+            Self::Room => "room",
+            Self::Corridor => "corridor",
+            Self::Wall => "wall",
+            Self::Fixture => "fixture",
+            Self::Screen => "screen",
+            Self::Header => "header",
+            Self::Nav => "nav",
+            Self::FormField => "form_field",
+            Self::Btn => "btn",
+            Self::Modal => "modal",
+            Self::Projection => "projection",
+        }
+    }
+}
+
+/// Kind of CAD/architectural [`SceneGraphic::Dimension`] annotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionKind {
+    /// Linear point-to-point dimension with extension lines.
+    #[default]
+    Linear,
+    /// Radial or diameter dimension from center to circumference.
+    Radial,
+}
+
+impl DimensionKind {
+    /// Returns the canonical snake_case name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Radial => "radial",
+        }
+    }
+}
+
+/// Horizontal text alignment anchor for [`SceneGraphic::Text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnchor {
+    /// Left-aligned (`start`).
+    #[default]
+    Start,
+    /// Center-aligned (`middle`).
+    Middle,
+    /// Right-aligned (`end`).
+    End,
+}
+
+impl TextAnchor {
+    /// Returns the canonical SVG `text-anchor` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Middle => "middle",
+            Self::End => "end",
         }
     }
 }
@@ -189,16 +363,227 @@ pub struct SceneLabel {
     pub provenance: SourceProvenance,
 }
 
-/// Complete resolved 2D semantic scene ready for linting, SVG emission, and PNG proof rendering.
+/// Vector, architectural, and CAD graphic primitive in render space (`px`/`pt`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SceneGraphic {
+    /// Straight line segment between `p0` and `p1`.
+    Line {
+        /// Unique graphic identifier.
+        id: String,
+        /// Target CAD/export layer name (e.g., `"WALLS"`, `"CENTERLINE"`, `"PROJECTION"`).
+        layer: String,
+        /// Start point in render coordinates.
+        p0: [f64; 2],
+        /// End point in render coordinates.
+        p1: [f64; 2],
+        /// Stroke RGB color.
+        stroke: [u8; 3],
+        /// Stroke width in render units.
+        stroke_width: f64,
+        /// Stroke dash style.
+        #[serde(default)]
+        style: StrokeStyle,
+        /// Originating source provenance.
+        #[serde(default)]
+        provenance: SourceProvenance,
+    },
+    /// Open or closed multi-vertex polyline.
+    Polyline {
+        /// Unique graphic identifier.
+        id: String,
+        /// Target CAD/export layer name.
+        layer: String,
+        /// Ordered vertices in render coordinates.
+        points: Vec<[f64; 2]>,
+        /// Whether the final vertex closes back to the first vertex.
+        #[serde(default)]
+        closed: bool,
+        /// Stroke RGB color.
+        stroke: [u8; 3],
+        /// Optional interior fill RGB color.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<[u8; 3]>,
+        /// Stroke width in render units.
+        stroke_width: f64,
+        /// Stroke dash style.
+        #[serde(default)]
+        style: StrokeStyle,
+        /// Originating source provenance.
+        #[serde(default)]
+        provenance: SourceProvenance,
+    },
+    /// Circular arc centered at `center` with `radius` and degree angles in render space
+    /// (`0°` = +X, `90°` = +Y down).
+    Arc {
+        /// Unique graphic identifier.
+        id: String,
+        /// Target CAD/export layer name.
+        layer: String,
+        /// Center point in render coordinates.
+        center: [f64; 2],
+        /// Arc radius in render units.
+        radius: f64,
+        /// Start angle in degrees in render space (`0°` = +X, `90°` = +Y down).
+        start_deg: f64,
+        /// End angle in degrees in render space (`0°` = +X, `90°` = +Y down).
+        end_deg: f64,
+        /// Sweep direction in screen coordinates: `false` = clockwise (increasing render angle),
+        /// `true` = counter-clockwise (decreasing render angle).
+        #[serde(default)]
+        ccw: bool,
+        /// Stroke RGB color.
+        stroke: [u8; 3],
+        /// Stroke width in render units.
+        stroke_width: f64,
+        /// Stroke dash style.
+        #[serde(default)]
+        style: StrokeStyle,
+        /// Originating source provenance.
+        #[serde(default)]
+        provenance: SourceProvenance,
+    },
+    /// Full circle centered at `center` with `radius`.
+    Circle {
+        /// Unique graphic identifier.
+        id: String,
+        /// Target CAD/export layer name.
+        layer: String,
+        /// Center point in render coordinates.
+        center: [f64; 2],
+        /// Circle radius in render units.
+        radius: f64,
+        /// Stroke RGB color.
+        stroke: [u8; 3],
+        /// Optional interior fill RGB color.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<[u8; 3]>,
+        /// Stroke width in render units.
+        stroke_width: f64,
+        /// Stroke dash style.
+        #[serde(default)]
+        style: StrokeStyle,
+        /// Originating source provenance.
+        #[serde(default)]
+        provenance: SourceProvenance,
+    },
+    /// Linear or radial CAD/architectural dimension annotation.
+    Dimension {
+        /// Unique graphic identifier.
+        id: String,
+        /// Target CAD/export layer name.
+        layer: String,
+        /// Linear or radial dimension style.
+        kind: DimensionKind,
+        /// First measured point (`Linear`) or center (`Radial`) in render coordinates.
+        p0: [f64; 2],
+        /// Second measured point (`Linear`) or circumference point (`Radial`) in render coordinates.
+        p1: [f64; 2],
+        /// Perpendicular dimension-line offset (`Linear`) or leader extension (`Radial`) in render units.
+        offset: f64,
+        /// Formatted measurement text.
+        label: String,
+        /// Extension/dimension line stroke RGB color.
+        stroke: [u8; 3],
+        /// Label text RGB color.
+        text_color: [u8; 3],
+        /// Label font size in render units.
+        font_size: f64,
+        /// Stroke width in render units.
+        stroke_width: f64,
+        /// Originating source provenance.
+        #[serde(default)]
+        provenance: SourceProvenance,
+    },
+    /// Standalone single-line or multiline vector/CAD text annotation.
+    Text {
+        /// Unique graphic identifier.
+        id: String,
+        /// Target CAD/export layer name.
+        layer: String,
+        /// Anchor point in render coordinates.
+        pos: [f64; 2],
+        /// Display text (multiline when containing line breaks).
+        text: String,
+        /// Font size in render units.
+        font_size: f64,
+        /// Foreground text RGB color.
+        color: [u8; 3],
+        /// Horizontal text alignment anchor.
+        #[serde(default)]
+        anchor: TextAnchor,
+        /// Clockwise rotation angle in degrees in render space.
+        #[serde(default)]
+        rotation_deg: f64,
+        /// Whether to render using the monospace font stack.
+        #[serde(default)]
+        monospace: bool,
+        /// Originating source provenance.
+        #[serde(default)]
+        provenance: SourceProvenance,
+    },
+}
+
+impl SceneGraphic {
+    /// Returns the unique graphic identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Line { id, .. }
+            | Self::Polyline { id, .. }
+            | Self::Arc { id, .. }
+            | Self::Circle { id, .. }
+            | Self::Dimension { id, .. }
+            | Self::Text { id, .. } => id,
+        }
+    }
+
+    /// Returns the target CAD/export layer name.
+    #[must_use]
+    pub fn layer(&self) -> &str {
+        match self {
+            Self::Line { layer, .. }
+            | Self::Polyline { layer, .. }
+            | Self::Arc { layer, .. }
+            | Self::Circle { layer, .. }
+            | Self::Dimension { layer, .. }
+            | Self::Text { layer, .. } => layer,
+        }
+    }
+
+    /// Returns the originating source provenance.
+    #[must_use]
+    pub const fn provenance(&self) -> &SourceProvenance {
+        match self {
+            Self::Line { provenance, .. }
+            | Self::Polyline { provenance, .. }
+            | Self::Arc { provenance, .. }
+            | Self::Circle { provenance, .. }
+            | Self::Dimension { provenance, .. }
+            | Self::Text { provenance, .. } => provenance,
+        }
+    }
+}
+
+/// Default render-space-per-world-unit scale (`1.0` for `"px"` and `"pt"`).
+#[must_use]
+pub const fn default_unit_scale() -> f64 {
+    1.0
+}
+
+/// Complete resolved 2D semantic scene ready for linting, SVG/DXF emission, and PNG proof rendering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene2D {
-    /// Coordinate unit string (e.g., `"px"`, `"pt"`).
+    /// Coordinate unit string (`"px"`, `"pt"`, `"mm"`, `"m"`, or `"in"`).
     pub units: String,
-    /// Artboard width in `units`.
+    /// Render-space units per declared world unit (`1.0` for `"px"`/`"pt"`).
+    #[serde(default = "default_unit_scale")]
+    pub unit_scale: f64,
+    /// Artboard width in render space (`px` or `pt`).
     pub width: f64,
-    /// Artboard height in `units`.
+    /// Artboard height in render space (`px` or `pt`).
     pub height: f64,
-    /// Outer safe-zone margin inside the artboard.
+    /// Outer safe-zone margin inside the artboard in render space.
     pub canvas_pad: f64,
     /// Active Layer 3 theme identifier.
     pub theme: ThemeId,
@@ -214,9 +599,23 @@ pub struct Scene2D {
     /// All standalone placed labels.
     #[serde(default)]
     pub labels: Vec<SceneLabel>,
+    /// All vector, architectural, and CAD graphic primitives in render space.
+    #[serde(default)]
+    pub graphics: Vec<SceneGraphic>,
 }
 
 impl Scene2D {
+    /// Returns the effective positive finite world scale (`render_units / world_units`),
+    /// falling back to `1.0` if `unit_scale` is non-finite or non-positive.
+    #[must_use]
+    pub fn world_scale(&self) -> f64 {
+        if self.unit_scale.is_finite() && self.unit_scale > 0.0 {
+            self.unit_scale
+        } else {
+            1.0
+        }
+    }
+
     /// Returns `true` when `ancestor_id` is a strict parent/ancestor of `descendant_id`.
     ///
     /// Guards against malformed cyclic `parent_id` chains via a visited set.

@@ -1,16 +1,16 @@
-//! Lexer for Sculta-Pipe 2D v0.1.
+//! Lexer for Sculta-Pipe 2D v0.2.
 
 use std::error::Error;
 use std::fmt;
 
 use sculta_scene2d::SourceSpan;
 
-/// Exact set of Sub-Turing reserved control-flow/binding keywords rejected in v0.1.
+/// Exact set of Sub-Turing reserved control-flow/binding keywords rejected in v0.2.
 pub const RESERVED_KEYWORDS: &[&str] = &[
     "for", "while", "if", "else", "fn", "def", "let", "mut", "return",
 ];
 
-/// Lexical token kinds for Sculta-Pipe 2D v0.1.
+/// Lexical token kinds for Sculta-Pipe 2D v0.2.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     /// Identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -469,7 +469,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Tokenizes a Sculta-Pipe 2D v0.1 source document into a [`Token`] stream ending with [`TokenKind::Eof`].
+/// Tokenizes a Sculta-Pipe 2D v0.2 source document into a [`Token`] stream ending with [`TokenKind::Eof`].
 pub fn tokenize(source: &str) -> Result<Vec<Token>, LexError> {
     Lexer::new(source).tokenize()
 }
@@ -645,5 +645,37 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::Ident(String::from("x")));
         assert_eq!(tokens[0].span.line, 2);
         assert_eq!(tokens[0].span.col, 1);
+    }
+
+    #[test]
+    fn lexes_negative_numeric_literals_arrow_and_rejects_bare_minus() {
+        let src = "[-12.5, -0.5, -42, -0, -0.0] a -> b";
+        let tokens = must_lex(src);
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::LBracket,
+                TokenKind::Number(-12.5),
+                TokenKind::Comma,
+                TokenKind::Number(-0.5),
+                TokenKind::Comma,
+                TokenKind::Number(-42.0),
+                TokenKind::Comma,
+                TokenKind::Number(0.0),
+                TokenKind::Comma,
+                TokenKind::Number(0.0),
+                TokenKind::RBracket,
+                TokenKind::Ident(String::from("a")),
+                TokenKind::Arrow,
+                TokenKind::Ident(String::from("b")),
+                TokenKind::Eof,
+            ]
+        );
+
+        assert!(must_fail("-").message.contains("unexpected '-'"));
+        assert!(must_fail("- ").message.contains("unexpected '-'"));
+        assert!(must_fail("-.5").message.contains("unexpected '-'"));
+        assert!(must_fail("-a").message.contains("unexpected '-'"));
     }
 }

@@ -15,13 +15,19 @@ pub mod session;
 pub mod solver;
 pub mod topics;
 
+pub use ast::ItemStmt;
 #[cfg(feature = "bundled-fonts")]
 pub use compile::compile_source_bundled;
-pub use compile::{CompileConfig, CompileError, CompileOutput, compile_source};
+pub use compile::{
+    CompileConfig, CompileError, CompileOutput, compile_source, compile_source_with_assets,
+};
 pub use lint::{check_arrow_semantics, check_inventory_parity, lint_figure_scene};
 pub use mcp::Sculta2dMcp;
 pub use parser::{ParseError, parse};
-pub use sema::{LayoutDir, LayoutDirective, LayoutMode, ResolvedDiagram, SemaError, analyze};
+pub use sema::{
+    LayoutDir, LayoutDirective, LayoutMode, PackId, ResolvedDiagram, ResolvedItem, SemaError,
+    analyze,
+};
 pub use session::{
     EvalOutcome, EvalRequest, ExportError, ExportOutcome, ExportRequest, InspectRequest,
     SceneSession, SceneState,

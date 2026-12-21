@@ -7,9 +7,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight, Wrap, fontdb};
+use sculta_core::lint::Rect2D;
 use serde::{Deserialize, Serialize};
 
-use crate::render::escape_xml;
+use crate::ir::TextAnchor;
+use crate::render::{escape_xml, font_family_attrs, write_graphic_text_svg};
 
 /// Errors produced while validating or initializing an injected [`FontRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +108,119 @@ pub(crate) struct VerifiedFonts {
     pub slices: Vec<Vec<u8>>,
     pub sans_family: String,
     pub mono_family: String,
+}
+
+impl VerifiedFonts {
+    /// Builds an isolated `usvg::fontdb::Database` containing only the verified injected faces.
+    pub(crate) fn build_usvg_fontdb(&self) -> Arc<usvg::fontdb::Database> {
+        let mut db = usvg::fontdb::Database::new();
+        for font_bytes in &self.slices {
+            db.load_font_data(font_bytes.clone());
+        }
+        db.set_sans_serif_family(&self.sans_family);
+        db.set_monospace_family(&self.mono_family);
+        Arc::new(db)
+    }
+}
+
+/// Font-backed exact glyph ink-bounds measurer using `usvg` and injected fonts only.
+#[derive(Debug, Clone)]
+pub(crate) struct FontInkMeasurer {
+    fontdb: Arc<usvg::fontdb::Database>,
+    sans_family: String,
+    mono_family: String,
+}
+
+impl FontInkMeasurer {
+    /// Initializes an isolated `usvg` font database strictly from verified faces in `registry`.
+    pub(crate) fn new(registry: &FontRegistry) -> Result<Self, FontError> {
+        let verified = verify_font_registry(registry)?;
+        let fontdb = verified.build_usvg_fontdb();
+        Ok(Self {
+            fontdb,
+            sans_family: verified.sans_family,
+            mono_family: verified.mono_family,
+        })
+    }
+
+    /// Measures exact shaped glyph outline ink bounds for a graphic text or dimension label
+    /// using the same `<text>`/`<tspan>` markup emitted by `render_svg`.
+    ///
+    /// Returns `None` when text produces zero painted ink (e.g. whitespace-only) or exceeds
+    /// safe `f32` `usvg` coordinate bounds, signaling callers to use the deterministic fallback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exact SVG text ink probe requires position, text, typography, anchor, and rotation"
+    )]
+    pub(crate) fn measure_graphic_text_ink(
+        &self,
+        pos: [f64; 2],
+        text: &str,
+        font_size: f64,
+        font_weight: u16,
+        monospace: bool,
+        anchor: TextAnchor,
+        rotation_deg: f64,
+    ) -> Option<Rect2D> {
+        if !pos[0].is_finite()
+            || !pos[1].is_finite()
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || !rotation_deg.is_finite()
+            || pos[0].abs() > 1e7
+            || pos[1].abs() > 1e7
+            || font_size > 1e6
+        {
+            return None;
+        }
+        let (sans_attr, mono_attr) = font_family_attrs(&self.sans_family, &self.mono_family);
+        let font_family = if monospace { &mono_attr } else { &sans_attr };
+        let mut svg = String::with_capacity(256 + text.len());
+        svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\">\n");
+        let emitted = write_graphic_text_svg(
+            &mut svg,
+            "  ",
+            "",
+            pos,
+            text,
+            font_size,
+            font_weight,
+            anchor,
+            rotation_deg,
+            font_family,
+            "#000000",
+        );
+        if !emitted {
+            return None;
+        }
+        svg.push_str("</svg>\n");
+
+        let opt = usvg::Options {
+            font_family: self.sans_family.clone(),
+            fontdb: Arc::clone(&self.fontdb),
+            ..usvg::Options::default()
+        };
+        let tree = usvg::Tree::from_str(&svg, &opt).ok()?;
+        let bb = tree.root().abs_stroke_bounding_box();
+        if !(bb.width() > 0.0 || bb.height() > 0.0) {
+            return None;
+        }
+        let x0 = f64::from(bb.left());
+        let y0 = f64::from(bb.top());
+        let x1 = f64::from(bb.right());
+        let y1 = f64::from(bb.bottom());
+        if x0.is_finite()
+            && y0.is_finite()
+            && x1.is_finite()
+            && y1.is_finite()
+            && x0 <= x1
+            && y0 <= y1
+        {
+            Some(Rect2D::new(x0, y0, x1, y1))
+        } else {
+            None
+        }
+    }
 }
 
 fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {

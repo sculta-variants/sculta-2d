@@ -1,4 +1,4 @@
-//! LL(1) recursive-descent parser for Sculta-Pipe 2D v0.1.
+//! LL(1) recursive-descent parser for Sculta-Pipe 2D v0.2.
 
 use std::error::Error;
 use std::fmt;
@@ -6,11 +6,11 @@ use std::fmt;
 use sculta_scene2d::SourceSpan;
 
 use crate::ast::{
-    Arg, CalloutStmt, Decl, Directive, EdgeStmt, Endpoint, PipeCall, Program, Stmt, Value,
+    Arg, Decl, Directive, EdgeStmt, Endpoint, ItemStmt, PipeCall, Program, Stmt, Value,
 };
 use crate::lexer::{LexError, Token, TokenKind, tokenize};
 
-/// Maximum permitted nesting depth for `zone`/`group` `{ ... }` blocks.
+/// Maximum permitted nesting depth for `{ ... }` container blocks.
 const MAX_BLOCK_DEPTH: usize = 32;
 /// Maximum permitted nesting depth for `[ ... ]` list literals.
 const MAX_LIST_DEPTH: usize = 8;
@@ -57,7 +57,7 @@ fn span_union(start: SourceSpan, end: SourceSpan) -> SourceSpan {
 fn reserved_keyword_error(kw: &str, span: SourceSpan) -> ParseError {
     ParseError {
         message: format!(
-            "Sub-Turing violation: reserved keyword '{kw}' is not allowed in Sculta-Pipe 2D v0.1"
+            "Sub-Turing violation: reserved keyword '{kw}' is not allowed in Sculta-Pipe 2D v0.2"
         ),
         span,
     }
@@ -196,14 +196,10 @@ impl<'a> Parser<'a> {
                 "pack" | "units" | "theme" | "canvas" | "layout" => Ok(Stmt::Directive(
                     self.parse_directive_rest(head, start_span)?,
                 )),
-                "route" | "arrow" => Ok(Stmt::Edge(self.parse_edge_stmt_rest(head, start_span)?)),
-                "callout" => Ok(Stmt::Callout(self.parse_callout_stmt_rest(start_span)?)),
-                _ => Err(ParseError {
-                    message: format!(
-                        "unknown statement '{head}'; expected directive (pack, units, theme, canvas, layout), edge (route, arrow), callout, or declaration 'id = ...'"
-                    ),
-                    span: start_span,
-                }),
+                "route" | "arrow" | "flow" | "flow_link" => {
+                    Ok(Stmt::Edge(self.parse_edge_stmt_rest(head, start_span)?))
+                }
+                _ => Ok(Stmt::Item(self.parse_item_stmt_rest(head, start_span)?)),
             },
             _ => Err(ParseError {
                 message: format!(
@@ -244,21 +240,15 @@ impl<'a> Parser<'a> {
         }
 
         let mut children = Vec::new();
+        let mut has_body = false;
         if matches!(self.current().kind, TokenKind::LBrace) {
-            if !matches!(callee.as_str(), "zone" | "group") {
-                return Err(ParseError {
-                    message: format!(
-                        "only 'zone' and 'group' containers accept a '{{ ... }}' child block, not '{callee}'"
-                    ),
-                    span: self.current().span,
-                });
-            }
             if block_depth >= MAX_BLOCK_DEPTH {
                 return Err(ParseError {
                     message: format!("maximum block nesting depth of {MAX_BLOCK_DEPTH} exceeded"),
                     span: self.current().span,
                 });
             }
+            has_body = true;
             self.advance(); // '{'
             loop {
                 let tok = self.current().clone();
@@ -285,21 +275,24 @@ impl<'a> Parser<'a> {
             args,
             pipes,
             children,
+            has_body,
             span: span_union(start_span, end_span),
             statement: self.snippet(start_span, end_span),
         })
     }
 
-    fn parse_callout_stmt_rest(
+    fn parse_item_stmt_rest(
         &mut self,
+        callee: String,
         start_span: SourceSpan,
-    ) -> Result<CalloutStmt, ParseError> {
+    ) -> Result<ItemStmt, ParseError> {
         let (args, mut end_span) = self.parse_paren_arg_list()?;
         let pipes = self.parse_pipe_chain()?;
         if let Some(last) = pipes.last() {
             end_span = last.span;
         }
-        Ok(CalloutStmt {
+        Ok(ItemStmt {
+            callee,
             args,
             pipes,
             span: span_union(start_span, end_span),
@@ -400,6 +393,19 @@ impl<'a> Parser<'a> {
                         value,
                         span: span_union(start_span, arg_end),
                     }
+                } else if matches!(self.current().kind, TokenKind::Dot) {
+                    self.advance();
+                    let (port, port_span) = self.expect_ident("port name")?;
+                    let span = span_union(start_span, port_span);
+                    Arg {
+                        name: None,
+                        value: Value::PortRef(Endpoint {
+                            node_id: ident,
+                            port: Some(port),
+                            span,
+                        }),
+                        span,
+                    }
                 } else {
                     Arg {
                         name: None,
@@ -450,7 +456,21 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(id) => {
                 self.advance();
-                Ok((Value::Ident(id), tok.span))
+                if matches!(self.current().kind, TokenKind::Dot) {
+                    self.advance();
+                    let (port, port_span) = self.expect_ident("port name")?;
+                    let span = span_union(tok.span, port_span);
+                    Ok((
+                        Value::PortRef(Endpoint {
+                            node_id: id,
+                            port: Some(port),
+                            span,
+                        }),
+                        span,
+                    ))
+                } else {
+                    Ok((Value::Ident(id), tok.span))
+                }
             }
             TokenKind::LBracket => {
                 if list_depth >= MAX_LIST_DEPTH {
@@ -488,7 +508,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Lexes and parses a Sculta-Pipe 2D v0.1 source document into a [`Program`].
+/// Lexes and parses a Sculta-Pipe 2D v0.2 source document into a [`Program`].
 pub fn parse(source: &str) -> Result<Program, ParseError> {
     let tokens = tokenize(source)?;
     Parser::new(source, tokens).parse_program()
@@ -538,9 +558,10 @@ route(api.east -> worker.west, role="flow", label="jobs")
         assert_eq!(api.pipes.len(), 1);
         assert_eq!(api.pipes[0].statement, "| align_y(worker)");
 
-        let Stmt::Callout(co) = &prog.stmts[5] else {
-            panic!("expected callout stmt");
+        let Stmt::Item(co) = &prog.stmts[5] else {
+            panic!("expected item stmt for callout");
         };
+        assert_eq!(co.callee, "callout");
         assert_eq!(co.pipes.len(), 1);
         assert_eq!(
             co.statement,
@@ -585,12 +606,81 @@ route(api.east -> worker.west, role="flow", label="jobs")
     }
 
     #[test]
-    fn rejects_non_container_blocks_and_unknown_statement_heads() {
-        let err = must_fail("a = box(\"A\") { b = box(\"B\") }");
-        assert!(err.message.contains("only 'zone' and 'group'"));
+    fn parses_generalized_v02_items_containers_edges_port_refs_and_negatives() {
+        let src = r#"
+pack("plan")
+lab = room("Lab", w=4.5, h=3.2) {
+    desk = fixture("Bench", x=0.5, y=-0.25)
+}
+door(between=[lab, hall], width=0.9)
+dim(lab.north_wall, label="4.50 m", offset=-12.5)
+dim_linear(from=p.bore_a, to=p.bore_b, offset=-8)
+flow(api.east -> db.west, protocol="tls", encrypted=true)
+flow_link(login.south -> home.north, label="submit")
+"#;
+        let prog = parse(src).expect("v0.2 generalized constructs should parse");
+        assert_eq!(prog.stmts.len(), 7);
 
-        let err = must_fail("unknown(\"x\")");
-        assert!(err.message.contains("unknown statement 'unknown'"));
+        let Stmt::Decl(lab) = &prog.stmts[1] else {
+            panic!("expected room decl");
+        };
+        assert_eq!(lab.callee, "room");
+        assert!(lab.has_body);
+        assert_eq!(lab.children.len(), 1);
+
+        let Stmt::Item(door) = &prog.stmts[2] else {
+            panic!("expected door item");
+        };
+        assert_eq!(door.callee, "door");
+
+        let Stmt::Item(dim) = &prog.stmts[3] else {
+            panic!("expected dim item");
+        };
+        assert_eq!(dim.callee, "dim");
+        match &dim.args[0].value {
+            Value::PortRef(ep) => {
+                assert_eq!(ep.node_id, "lab");
+                assert_eq!(ep.port.as_deref(), Some("north_wall"));
+            }
+            other => panic!("expected PortRef, got {other:?}"),
+        }
+        assert_eq!(dim.args[2].value, Value::Number(-12.5));
+
+        let Stmt::Item(dim_lin) = &prog.stmts[4] else {
+            panic!("expected dim_linear item");
+        };
+        assert!(matches!(
+            &dim_lin.args[0].value,
+            Value::PortRef(ep) if ep.node_id == "p" && ep.port.as_deref() == Some("bore_a")
+        ));
+        assert!(matches!(
+            &dim_lin.args[1].value,
+            Value::PortRef(ep) if ep.node_id == "p" && ep.port.as_deref() == Some("bore_b")
+        ));
+
+        let Stmt::Edge(flow) = &prog.stmts[5] else {
+            panic!("expected flow edge");
+        };
+        assert_eq!(flow.callee, "flow");
+
+        let Stmt::Edge(link) = &prog.stmts[6] else {
+            panic!("expected flow_link edge");
+        };
+        assert_eq!(link.callee, "flow_link");
+
+        // Booleans and reserved keywords remain guarded even with dot syntax.
+        assert!(must_fail("dim(true.port)").message.contains("expected"));
+        assert!(must_fail("dim(a.for)").message.contains("Sub-Turing"));
+        assert!(
+            must_fail("flow(a->b,)")
+                .message
+                .contains("named edge argument")
+        );
+        assert!(
+            must_fail("flow_link(a->b,)")
+                .message
+                .contains("named edge argument")
+        );
     }
 
     #[test]
@@ -666,7 +756,7 @@ callout("Note", dashed=true)
         .expect("left-factored LL(1) constructs should parse");
         assert_eq!(prog.stmts.len(), 2);
         assert!(matches!(&prog.stmts[0], Stmt::Decl(d) if d.id == "callout"));
-        assert!(matches!(&prog.stmts[1], Stmt::Callout(_)));
+        assert!(matches!(&prog.stmts[1], Stmt::Item(it) if it.callee == "callout"));
         if let Stmt::Decl(d) = &prog.stmts[0] {
             assert_eq!(d.args.len(), 1);
             assert!(d.args[0].name.is_none());

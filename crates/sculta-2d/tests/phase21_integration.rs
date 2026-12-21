@@ -173,7 +173,12 @@ fn mcp_schema_and_lazy_topic_budgets() {
             "primitives",
             "themes",
             "lints",
-            "sidecars"
+            "sidecars",
+            "pack:figure",
+            "pack:arch",
+            "pack:plan",
+            "pack:cad2d",
+            "pack:wire"
         ]
     );
     for topic in AVAILABLE_TOPICS {

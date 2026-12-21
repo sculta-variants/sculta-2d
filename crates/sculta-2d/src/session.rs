@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "native")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sculta_core::host::Clock;
 #[cfg(not(feature = "native"))]
 use sculta_core::host::FixedClock;
 #[cfg(feature = "native")]
 use sculta_core::host::SystemClock;
+use sculta_core::host::{AssetStore, Clock, MemoryAssetStore};
 use sculta_core::lint::{Diagnostic, LintReport};
 use sculta_core::mcp::ExitCode;
 use sculta_core::meta::sha256_hex;
@@ -24,13 +24,13 @@ use sculta_core::meta::sha256_hex;
 use sculta_core::meta::sidecar_path_for;
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_core::tx::{TxAction, TxError, TxStack, TxStatus};
-use sculta_scene2d::{FontRegistry, render_png_proof, render_svg};
+use sculta_scene2d::{FontRegistry, render_dxf, render_png_proof, render_svg};
 #[cfg(feature = "native")]
 use sculta_scene2d::{Scene2D, build_sculta_meta};
 use serde_json::{Value, json};
 
 use crate::TOOL_NAME;
-use crate::compile::{CompileConfig, CompileOutput, compile_source};
+use crate::compile::{CompileConfig, CompileOutput, compile_source_with_assets};
 use crate::topics;
 
 /// Maximum permitted longest-edge PNG proof dimension in pixels.
@@ -163,6 +163,7 @@ pub struct ExportError {
 enum ExportFormat {
     Svg,
     Png,
+    Dxf,
 }
 
 #[cfg(feature = "native")]
@@ -173,6 +174,8 @@ impl ExportFormat {
             Some(Self::Svg)
         } else if ext.eq_ignore_ascii_case("png") {
             Some(Self::Png)
+        } else if ext.eq_ignore_ascii_case("dxf") {
+            Some(Self::Dxf)
         } else {
             None
         }
@@ -182,6 +185,7 @@ impl ExportFormat {
         match self {
             Self::Svg => "svg",
             Self::Png => "png",
+            Self::Dxf => "dxf",
         }
     }
 }
@@ -214,11 +218,12 @@ struct WrittenArtifacts {
     inline_pngs: Vec<Vec<u8>>,
 }
 
-/// Stateful `Sculta-2D` session holding CoW source history, fonts, clock, and compile cache.
+/// Stateful `Sculta-2D` session holding CoW source history, fonts, clock, sandboxed assets, and compile cache.
 pub struct SceneSession {
     tx: TxStack<SceneState>,
     fonts: FontRegistry,
     clock: Box<dyn Clock>,
+    assets: Box<dyn AssetStore>,
     cache: Option<(String, CompileOutput)>,
 }
 
@@ -229,31 +234,62 @@ impl Default for SceneSession {
     }
 }
 
+fn default_clock() -> Box<dyn Clock> {
+    #[cfg(feature = "native")]
+    {
+        Box::new(SystemClock::new())
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        Box::new(FixedClock::new("1970-01-01"))
+    }
+}
+
 impl SceneSession {
-    /// Creates a new session using the bundled OFL font subset.
+    /// Creates a new session using the bundled OFL font subset and empty in-memory asset store.
     #[cfg(feature = "bundled-fonts")]
     #[must_use]
     pub fn new() -> Self {
         Self::with_fonts(FontRegistry::bundled())
     }
 
-    /// Creates a new session with caller-supplied fonts and the platform default clock.
+    /// Creates a new session using the bundled OFL font subset and a sandboxed [`AssetStore`].
+    #[cfg(feature = "bundled-fonts")]
     #[must_use]
-    pub fn with_fonts(fonts: FontRegistry) -> Self {
-        #[cfg(feature = "native")]
-        let clock: Box<dyn Clock> = Box::new(SystemClock::new());
-        #[cfg(not(feature = "native"))]
-        let clock: Box<dyn Clock> = Box::new(FixedClock::new("1970-01-01"));
-        Self::with_fonts_and_clock(fonts, clock)
+    pub fn with_assets(assets: Box<dyn AssetStore>) -> Self {
+        Self::with_fonts_and_assets(FontRegistry::bundled(), assets)
     }
 
-    /// Creates a new session with explicit fonts and clock (useful for deterministic hosts/tests).
+    /// Creates a new session with caller-supplied fonts, platform default clock, and empty asset store.
+    #[must_use]
+    pub fn with_fonts(fonts: FontRegistry) -> Self {
+        Self::with_fonts_clock_and_assets(fonts, default_clock(), Box::new(MemoryAssetStore::new()))
+    }
+
+    /// Creates a new session with caller-supplied fonts and a sandboxed [`AssetStore`].
+    #[must_use]
+    pub fn with_fonts_and_assets(fonts: FontRegistry, assets: Box<dyn AssetStore>) -> Self {
+        Self::with_fonts_clock_and_assets(fonts, default_clock(), assets)
+    }
+
+    /// Creates a new session with explicit fonts and clock (empty in-memory asset store).
     #[must_use]
     pub fn with_fonts_and_clock(fonts: FontRegistry, clock: Box<dyn Clock>) -> Self {
+        Self::with_fonts_clock_and_assets(fonts, clock, Box::new(MemoryAssetStore::new()))
+    }
+
+    /// Creates a new session with explicit fonts, clock, and sandboxed [`AssetStore`].
+    #[must_use]
+    pub fn with_fonts_clock_and_assets(
+        fonts: FontRegistry,
+        clock: Box<dyn Clock>,
+        assets: Box<dyn AssetStore>,
+    ) -> Self {
         Self {
             tx: TxStack::new(SceneState::default()),
             fonts,
             clock,
+            assets,
             cache: None,
         }
     }
@@ -284,9 +320,10 @@ impl SceneSession {
         };
 
         let t0 = self.clock.elapsed_ms();
-        let compiled = compile_source(
+        let compiled = compile_source_with_assets(
             &req.code,
             &self.fonts,
+            self.assets.as_ref(),
             CompileConfig {
                 strict: req.strict,
                 elapsed_ms: None,
@@ -333,7 +370,11 @@ impl SceneSession {
                 Err(())
             });
             if retained {
-                self.cache = Some((req.code, output.clone()));
+                if output.diagram.imported_assets.is_empty() {
+                    self.cache = Some((req.code, output.clone()));
+                } else {
+                    self.cache = None;
+                }
             }
             return EvalOutcome {
                 exit_code: ExitCode::StrictLintFailure,
@@ -421,9 +462,13 @@ impl SceneSession {
             clean.to_compact_json()
         };
 
-        // Keep cache report fresh for subsequent inspect() calls.
+        // Keep cache report fresh for subsequent inspect() calls, bypassing cache when external assets are imported.
         output.report.summary.elapsed_ms = elapsed_ms;
-        self.cache = Some((code_for_cache, output));
+        if output.diagram.imported_assets.is_empty() {
+            self.cache = Some((code_for_cache, output));
+        } else {
+            self.cache = None;
+        }
 
         if !exported.is_empty()
             && let Some(obj) = payload.as_object_mut()
@@ -685,6 +730,21 @@ impl SceneSession {
         Ok(png)
     }
 
+    /// Exports the active clean scene to an in-memory R2010 (`AC1024`) ASCII DXF string (WASM-friendly).
+    pub fn export_dxf_memory(&mut self) -> Result<String, ExportError> {
+        let output = self.require_clean_scene()?;
+        let Some(scene) = output.scene.as_ref() else {
+            return Err(ExportError {
+                exit_code: ExitCode::StrictLintFailure,
+                json: strict_failure_report_json(&output.report),
+            });
+        };
+        render_dxf(scene).map_err(|err| ExportError {
+            exit_code: ExitCode::EvalError,
+            json: error_envelope(err.to_string(), self.tx.revision()),
+        })
+    }
+
     fn require_clean_scene(&mut self) -> Result<CompileOutput, ExportError> {
         if !self.tx.state().active {
             return Err(ExportError {
@@ -714,19 +774,25 @@ impl SceneSession {
         let active = self.tx.state().source.clone();
         if let Some((cached_src, cached_out)) = &self.cache
             && cached_src == &active
+            && cached_out.diagram.imported_assets.is_empty()
         {
             return Ok(cached_out.clone());
         }
-        let output = compile_source(
+        let output = compile_source_with_assets(
             &active,
             &self.fonts,
+            self.assets.as_ref(),
             CompileConfig {
                 strict: self.tx.state().strict,
                 elapsed_ms: None,
             },
         )
         .map_err(|e| e.to_string())?;
-        self.cache = Some((active, output.clone()));
+        if output.diagram.imported_assets.is_empty() {
+            self.cache = Some((active, output.clone()));
+        } else {
+            self.cache = None;
+        }
         Ok(output)
     }
 }
@@ -1146,7 +1212,7 @@ fn preflight_outputs(
             let path = Path::new(raw);
             let Some(format) = ExportFormat::from_path(path) else {
                 return Err(format!(
-                    "unsupported output extension for `{raw}`; expected .svg or .png"
+                    "unsupported output extension for `{raw}`; expected .svg, .png, or .dxf"
                 ));
             };
             if format == ExportFormat::Png {
@@ -1225,6 +1291,7 @@ fn prepare_artifacts(
     let mut prepared = Vec::with_capacity(planned.len());
     let mut cached_svg: Option<String> = None;
     let mut cached_png: Option<(Vec<u8>, [u32; 2])> = None;
+    let mut cached_dxf: Option<String> = None;
 
     for item in planned {
         let (bytes, intrinsic_px, inline_png) = match item.format {
@@ -1243,6 +1310,18 @@ fn prepare_artifacts(
                     }
                 };
                 (png.clone(), Some([w, h]), Some(png))
+            }
+            ExportFormat::Dxf => {
+                let dxf = match &cached_dxf {
+                    Some(existing) => existing.as_bytes().to_vec(),
+                    None => {
+                        let rendered = render_dxf(scene).map_err(|e| e.to_string())?;
+                        let out_bytes = rendered.as_bytes().to_vec();
+                        cached_dxf = Some(rendered);
+                        out_bytes
+                    }
+                };
+                (dxf, None, None)
             }
         };
 
@@ -2792,5 +2871,89 @@ arrow(a.east -> b.west, role="flow", label="bad")
         session.tx(TxAction::Reset, None).expect("reset");
         assert!(session.inspect(InspectRequest::default()).is_err());
         assert!(session.export_svg_memory().is_err());
+        assert!(session.export_dxf_memory().is_err());
+    }
+
+    #[test]
+    fn export_dxf_memory_and_native_sidecar_roundtrip() {
+        let mut session = SceneSession::with_fonts(test_fonts());
+        let eval = session.eval(EvalRequest {
+            code: String::from(CLEAN_SRC),
+            ..EvalRequest::default()
+        });
+        assert_eq!(eval.exit_code, ExitCode::Success);
+
+        let dxf = session
+            .export_dxf_memory()
+            .expect("clean scene should export DXF in memory");
+        let summary = sculta_scene2d::parse_dxf_summary(&dxf).expect("valid R2010 DXF");
+        assert_eq!(summary.acad_version, "AC1024");
+        assert!(summary.layers.contains("NODES"));
+
+        #[cfg(feature = "native")]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("sculta-2d-dxf-export-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir dxf temp");
+            let dxf_path = dir.join("diagram.dxf");
+            let meta_path = dir.join("diagram.dxf.sculta-meta.json");
+
+            let out = session
+                .export_current(ExportRequest {
+                    paths: vec![dxf_path.to_string_lossy().into_owned()],
+                    ..ExportRequest::default()
+                })
+                .expect("native DXF export should succeed");
+            assert_eq!(out.json["ok"], true);
+            assert!(dxf_path.is_file());
+            assert!(meta_path.is_file());
+
+            let written = std::fs::read_to_string(&dxf_path).expect("read dxf");
+            assert_eq!(written, dxf);
+            let meta_raw = std::fs::read_to_string(&meta_path).expect("read dxf sidecar");
+            let meta: serde_json::Value =
+                serde_json::from_str(&meta_raw).expect("parse dxf sidecar");
+            assert_eq!(meta["format"], "dxf");
+            assert_eq!(meta["artifact_path"], "diagram.dxf");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn custom_asset_store_and_clock_constructors_work_and_bypass_cache_on_imports() {
+        use sculta_core::host::{FixedClock, MemoryAssetStore};
+
+        let mut store = MemoryAssetStore::new();
+        store
+            .insert("part.svg", b"<svg></svg>".to_vec())
+            .expect("insert virtual asset");
+        let mut session = SceneSession::with_fonts_clock_and_assets(
+            test_fonts(),
+            Box::new(FixedClock::new("2026-01-01")),
+            Box::new(store),
+        );
+        let ok = session.eval(EvalRequest {
+            code: String::from(CLEAN_SRC),
+            ..EvalRequest::default()
+        });
+        assert_eq!(ok.exit_code, ExitCode::Success);
+        assert!(
+            session.cache.is_some(),
+            "non-importing figure caches cleanly"
+        );
+
+        // Verify simulated imported_assets bypasses cache in ensure_compiled.
+        if let Some((_, cached)) = session.cache.as_mut() {
+            cached
+                .diagram
+                .imported_assets
+                .push(String::from("part.svg"));
+        }
+        let recompiled = session
+            .inspect(InspectRequest::default())
+            .expect("inspect recompiles when cached diagram has imported_assets");
+        assert_eq!(recompiled["nodes"].as_array().expect("nodes").len(), 2);
     }
 }

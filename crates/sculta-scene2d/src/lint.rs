@@ -1,6 +1,8 @@
 //! Deterministic `rstar` spatial, contrast, legibility, and CVD lint checks over [`Scene2D`].
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "bundled-fonts")]
+use std::sync::OnceLock;
 
 use rstar::{AABB, RTree, RTreeObject};
 use sculta_core::lint::{
@@ -8,10 +10,12 @@ use sculta_core::lint::{
     WCAG_AA_NORMAL, contrast_ratio, find_overlaps, min_cvd_contrast_ratio,
 };
 
-use crate::ir::{Scene2D, SceneEdge, SceneNode};
-use crate::render::{effective_sublabel_size, split_lines};
+use crate::fonts::{FontInkMeasurer, FontRegistry};
+use crate::ir::{NodeKind, Scene2D, SceneEdge, SceneGraphic, SceneNode, TextAnchor};
+use crate::render::{compute_dimension_geometry, effective_sublabel_size, split_lines};
 use crate::theme::ThemeTokens;
 
+pub(crate) const FULL_CIRCLE_EPS: f64 = 1e-6;
 const OVERLAP_EPS_AREA: f64 = 0.5;
 const CLIPPING_EPS: f64 = 0.5;
 const NEAR_GAP_MIN: f64 = 0.1;
@@ -22,11 +26,164 @@ const LARGE_TEXT_BOLD_PT: f64 = 14.0;
 const NODE_TITLE_WEIGHT: u16 = 600;
 const SUBLABEL_WEIGHT: u16 = 400;
 const SCENE_LABEL_WEIGHT: u16 = 400;
+const GRAPHIC_TEXT_WEIGHT: u16 = 400;
+const DIMENSION_LABEL_WEIGHT: u16 = 500;
+const TEXT_ASCENT_RATIO: f64 = 0.80;
+const TEXT_DESCENT_RATIO: f64 = 0.22;
 
-/// Returns `true` when `units` is a supported scene coordinate unit (`"px"` or `"pt"`).
+/// Returns `true` when `units` is a supported scene coordinate unit
+/// (`"px"`, `"pt"`, `"mm"`, `"m"`, or `"in"`).
 #[must_use]
 pub fn is_supported_units(units: &str) -> bool {
-    matches!(units, "px" | "pt")
+    matches!(units, "px" | "pt" | "mm" | "m" | "in")
+}
+
+/// Validates that `unit_scale` is finite, strictly positive, and coherent with `units`
+/// (`"px"` and `"pt"` require `unit_scale == 1.0`).
+#[must_use]
+pub(crate) fn unit_scale_is_valid(units: &str, unit_scale: f64) -> bool {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return false;
+    }
+    if matches!(units, "px" | "pt") && (unit_scale - 1.0).abs() > 1e-9 {
+        return false;
+    }
+    true
+}
+
+/// Computes the positive angular sweep in degrees `(0, 360]` for an arc in render space.
+#[must_use]
+pub(crate) fn arc_sweep_deg(start_deg: f64, end_deg: f64, ccw: bool) -> f64 {
+    if (end_deg - start_deg).abs() >= 360.0 - FULL_CIRCLE_EPS {
+        360.0
+    } else if ccw {
+        (start_deg - end_deg).rem_euclid(360.0)
+    } else {
+        (end_deg - start_deg).rem_euclid(360.0)
+    }
+}
+
+/// Returns `true` when an arc sweeps a full circle within [`FULL_CIRCLE_EPS`].
+#[must_use]
+pub(crate) fn is_full_circle_arc(start_deg: f64, end_deg: f64, ccw: bool) -> bool {
+    arc_sweep_deg(start_deg, end_deg, ccw) >= 360.0 - FULL_CIRCLE_EPS
+}
+
+/// Single shared structural/numeric validator for [`SceneGraphic`] primitives, called by
+/// `lint_scene_with_fonts`, `render_svg`, `render_png_proof`, and `render_dxf`.
+pub(crate) fn validate_graphic(g: &SceneGraphic) -> Result<(), &'static str> {
+    match g {
+        SceneGraphic::Line {
+            p0,
+            p1,
+            stroke_width,
+            ..
+        } => {
+            if !point_is_finite(*p0) || !point_is_finite(*p1) {
+                return Err("non-finite line coordinates");
+            }
+            if !stroke_width.is_finite() || *stroke_width <= 0.0 {
+                return Err("non-finite or non-positive line stroke_width");
+            }
+            Ok(())
+        }
+        SceneGraphic::Polyline {
+            points,
+            stroke_width,
+            ..
+        } => {
+            if points.len() < 2 {
+                return Err("polyline with fewer than 2 points");
+            }
+            if points.iter().any(|&pt| !point_is_finite(pt)) {
+                return Err("non-finite polyline coordinates");
+            }
+            if !stroke_width.is_finite() || *stroke_width <= 0.0 {
+                return Err("non-finite or non-positive polyline stroke_width");
+            }
+            Ok(())
+        }
+        SceneGraphic::Arc {
+            center,
+            radius,
+            start_deg,
+            end_deg,
+            ccw,
+            stroke_width,
+            ..
+        } => {
+            if !point_is_finite(*center) {
+                return Err("non-finite arc center");
+            }
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err("non-finite or non-positive arc radius");
+            }
+            if !start_deg.is_finite() || !end_deg.is_finite() {
+                return Err("non-finite arc angles");
+            }
+            if !stroke_width.is_finite() || *stroke_width <= 0.0 {
+                return Err("non-finite or non-positive arc stroke_width");
+            }
+            if arc_sweep_deg(*start_deg, *end_deg, *ccw) <= FULL_CIRCLE_EPS {
+                return Err("degenerate zero-sweep arc");
+            }
+            Ok(())
+        }
+        SceneGraphic::Circle {
+            center,
+            radius,
+            stroke_width,
+            ..
+        } => {
+            if !point_is_finite(*center) {
+                return Err("non-finite circle center");
+            }
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err("non-finite or non-positive circle radius");
+            }
+            if !stroke_width.is_finite() || *stroke_width <= 0.0 {
+                return Err("non-finite or non-positive circle stroke_width");
+            }
+            Ok(())
+        }
+        SceneGraphic::Dimension {
+            kind,
+            p0,
+            p1,
+            offset,
+            font_size,
+            stroke_width,
+            ..
+        } => {
+            if !point_is_finite(*p0) || !point_is_finite(*p1) || !offset.is_finite() {
+                return Err("non-finite dimension coordinates");
+            }
+            if !font_size.is_finite() || *font_size <= 0.0 {
+                return Err("non-finite or non-positive dimension font_size");
+            }
+            if !stroke_width.is_finite() || *stroke_width <= 0.0 {
+                return Err("non-finite or non-positive dimension stroke_width");
+            }
+            if compute_dimension_geometry(*kind, *p0, *p1, *offset).is_none() {
+                return Err("degenerate or overflowing dimension geometry");
+            }
+            Ok(())
+        }
+        SceneGraphic::Text {
+            pos,
+            font_size,
+            rotation_deg,
+            ..
+        } => {
+            if !point_is_finite(*pos) || !rotation_deg.is_finite() {
+                return Err("non-finite text coordinates or rotation");
+            }
+            if !font_size.is_finite() || *font_size <= 0.0 {
+                return Err("non-finite or non-positive text font_size");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Returns the hard inner safe-zone rectangle `[pad, pad, width - pad, height - pad]`
@@ -285,9 +442,54 @@ fn check_text_accessibility(
     }
 }
 
+fn scene_has_graphic_text(scene: &Scene2D) -> bool {
+    scene.graphics.iter().any(|g| match g {
+        SceneGraphic::Text { text, .. } => !text.is_empty(),
+        SceneGraphic::Dimension { label, .. } => !label.is_empty(),
+        SceneGraphic::Line { .. }
+        | SceneGraphic::Polyline { .. }
+        | SceneGraphic::Arc { .. }
+        | SceneGraphic::Circle { .. } => false,
+    })
+}
+
 /// Runs universal spatial, clipping, contrast, legibility, near-gap, and CVD checks on `scene`.
+///
+/// When `scene.graphics` contains text or labeled dimensions and the `bundled-fonts` feature is
+/// enabled, lazily uses the bundled OFL font registry for exact glyph ink bounds; otherwise falls
+/// back to deterministic conservative font metrics.
 #[must_use]
 pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
+    #[cfg(feature = "bundled-fonts")]
+    {
+        if scene_has_graphic_text(scene) {
+            static BUNDLED_INK_MEASURER: OnceLock<Option<FontInkMeasurer>> = OnceLock::new();
+            let measurer = BUNDLED_INK_MEASURER
+                .get_or_init(|| FontInkMeasurer::new(&FontRegistry::bundled()).ok())
+                .as_ref();
+            return lint_scene_with_ink_measurer(scene, measurer);
+        }
+    }
+    lint_scene_with_ink_measurer(scene, None)
+}
+
+/// Runs universal spatial, clipping, contrast, legibility, near-gap, and CVD checks on `scene`,
+/// using optional injected `fonts` to measure [`SceneGraphic::Text`] and labeled
+/// [`SceneGraphic::Dimension`] exact glyph ink extents accurately.
+#[must_use]
+pub fn lint_scene_with_fonts(scene: &Scene2D, fonts: Option<&FontRegistry>) -> Vec<Diagnostic> {
+    let ink_measurer = if scene_has_graphic_text(scene) {
+        fonts.and_then(|f| FontInkMeasurer::new(f).ok())
+    } else {
+        None
+    };
+    lint_scene_with_ink_measurer(scene, ink_measurer.as_ref())
+}
+
+fn lint_scene_with_ink_measurer(
+    scene: &Scene2D,
+    ink_measurer: Option<&FontInkMeasurer>,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let tokens = ThemeTokens::for_theme(scene.theme);
 
@@ -298,12 +500,45 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
             target: Some(String::from("canvas")),
             location: None,
             message: format!(
-                "Unsupported scene units `{}`; expected \"px\" or \"pt\".",
+                "Unsupported scene units `{}`; expected one of \"px\", \"pt\", \"mm\", \"m\", or \"in\".",
                 scene.units
             ),
             measured: None,
             limit: None,
-            hint: Some(String::from("Set scene.units to \"px\" or \"pt\".")),
+            hint: Some(String::from(
+                "Set scene.units to \"px\", \"pt\", \"mm\", \"m\", or \"in\".",
+            )),
+        });
+    }
+
+    let scale_valid = unit_scale_is_valid(&scene.units, scene.unit_scale);
+    if !scale_valid {
+        let msg = if !scene.unit_scale.is_finite() || scene.unit_scale <= 0.0 {
+            format!(
+                "Scene unit_scale must be finite and positive (got {}).",
+                scene.unit_scale
+            )
+        } else {
+            format!(
+                "Scene unit_scale {} is incoherent for units `{}` (must be 1.0).",
+                scene.unit_scale, scene.units
+            )
+        };
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Clipping,
+            severity: Severity::Error,
+            target: Some(String::from("canvas")),
+            location: None,
+            message: msg,
+            measured: scene.unit_scale.is_finite().then_some(scene.unit_scale),
+            limit: Some(if matches!(scene.units.as_str(), "px" | "pt") {
+                1.0
+            } else {
+                0.0
+            }),
+            hint: Some(String::from(
+                "Set scene.unit_scale to 1.0 for \"px\"/\"pt\" or a finite positive scale factor for physical units.",
+            )),
         });
     }
 
@@ -331,6 +566,25 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                 "Set finite positive canvas width/height and non-negative finite canvas_pad < half of width and height.",
             )),
         });
+    } else if scale_valid {
+        let scale = scene.world_scale();
+        if !(scene.width / scale).is_finite() || !(scene.height / scale).is_finite() {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Clipping,
+                severity: Severity::Error,
+                target: Some(String::from("canvas")),
+                location: None,
+                message: format!(
+                    "Projected canvas dimensions ({}/{} x {}/{}) overflow finite range.",
+                    scene.width, scale, scene.height, scale
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Use a larger unit_scale or smaller canvas dimensions so physical bounds remain finite.",
+                )),
+            });
+        }
     }
 
     let mut nodes_sorted: Vec<&SceneNode> = scene.nodes.iter().collect();
@@ -562,21 +816,45 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
             }
         }
 
-        check_text_accessibility(
-            &mut diagnostics,
-            &node.id,
-            &format!("Node `{}`", node.id),
-            line,
-            bbox,
-            node.text_color,
-            node.fill,
-            node.font_size,
-            NODE_TITLE_WEIGHT,
-            &scene.units,
-            "Use a theme palette token pair with higher luminance contrast.",
-            "Increase lightness separation rather than relying on hue alone.",
-            "Increase font size to at least 9.0px.",
-        );
+        let exempt_empty_title = matches!(node.kind, NodeKind::Wall | NodeKind::Projection)
+            && node.label.trim().is_empty();
+        if exempt_empty_title {
+            if !node.font_size.is_finite() || node.font_size <= 0.0 {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Legibility,
+                    severity: Severity::Error,
+                    target: Some(node.id.clone()),
+                    location: Some(Location {
+                        page: None,
+                        line,
+                        bbox,
+                    }),
+                    message: format!(
+                        "Node `{}`: Font size must be finite and positive (got {}).",
+                        node.id, node.font_size
+                    ),
+                    measured: node.font_size.is_finite().then_some(node.font_size),
+                    limit: Some(0.0),
+                    hint: Some(String::from("Set a finite positive font_size.")),
+                });
+            }
+        } else {
+            check_text_accessibility(
+                &mut diagnostics,
+                &node.id,
+                &format!("Node `{}`", node.id),
+                line,
+                bbox,
+                node.text_color,
+                node.fill,
+                node.font_size,
+                NODE_TITLE_WEIGHT,
+                &scene.units,
+                "Use a theme palette token pair with higher luminance contrast.",
+                "Increase lightness separation rather than relying on hue alone.",
+                "Increase font size to at least 9.0px.",
+            );
+        }
 
         if node.sublabel.as_deref().is_some_and(|s| !s.is_empty()) {
             let sub_size = effective_sublabel_size(node.font_size);
@@ -660,6 +938,143 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
                     "Expand canvas dimensions or adjust node placement/routing.",
                 )),
             });
+        }
+    }
+
+    // Graphics: unified geometry validation, full visual AABB CLIPPING, and text accessibility.
+    let mut graphics_sorted: Vec<&SceneGraphic> = scene.graphics.iter().collect();
+    graphics_sorted.sort_by(|a, b| a.id().cmp(b.id()));
+    for graphic in graphics_sorted {
+        let line = (graphic.provenance().span.line > 0).then_some(graphic.provenance().span.line);
+        if let Err(reason) = validate_graphic(graphic) {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Clipping,
+                severity: Severity::Error,
+                target: Some(graphic.id().to_owned()),
+                location: Some(Location {
+                    page: None,
+                    line,
+                    bbox: None,
+                }),
+                message: format!("Graphic `{}` has {reason}.", graphic.id()),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Ensure all graphic coordinates, radii, sweeps, stroke widths, and font sizes are finite and positive.",
+                )),
+            });
+            continue;
+        }
+
+        let rect = match graphic_bounds(graphic, ink_measurer) {
+            Ok(rect) => rect,
+            Err(reason) => {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Clipping,
+                    severity: Severity::Error,
+                    target: Some(graphic.id().to_owned()),
+                    location: Some(Location {
+                        page: None,
+                        line,
+                        bbox: None,
+                    }),
+                    message: format!("Graphic `{}` has {reason}.", graphic.id()),
+                    measured: None,
+                    limit: None,
+                    hint: Some(String::from(
+                        "Ensure all derived graphic coordinates remain finite.",
+                    )),
+                });
+                continue;
+            }
+        };
+
+        let g_bbox = Some(bbox_of(rect));
+        if let Some(inner) = inner_bounds {
+            let overflow = Rect2D::overflow_amount(rect, inner);
+            if overflow > CLIPPING_EPS {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Clipping,
+                    severity: Severity::Error,
+                    target: Some(graphic.id().to_owned()),
+                    location: Some(Location {
+                        page: None,
+                        line,
+                        bbox: g_bbox,
+                    }),
+                    message: format!(
+                        "Graphic `{}` extends {overflow:.1} units outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}]).",
+                        graphic.id(),
+                        inner.x0,
+                        inner.y0,
+                        inner.x1,
+                        inner.y1
+                    ),
+                    measured: Some(overflow),
+                    limit: Some(CLIPPING_EPS),
+                    hint: Some(String::from(
+                        "Expand canvas dimensions, reduce canvas_pad, or move graphic inward.",
+                    )),
+                });
+            }
+        }
+
+        match graphic {
+            SceneGraphic::Text {
+                id,
+                pos,
+                font_size,
+                color,
+                ..
+            } => {
+                let bg = containing_node_fill(&nodes_sorted, *pos, tokens.background);
+                check_text_accessibility(
+                    &mut diagnostics,
+                    id,
+                    &format!("Graphic text `{id}`"),
+                    line,
+                    g_bbox,
+                    *color,
+                    bg,
+                    *font_size,
+                    GRAPHIC_TEXT_WEIGHT,
+                    &scene.units,
+                    "Use a darker ink or contrasting background for graphic text.",
+                    "Increase lightness separation for graphic text under CVD.",
+                    "Increase graphic text font size to at least 9.0px.",
+                );
+            }
+            SceneGraphic::Dimension {
+                id,
+                kind,
+                p0,
+                p1,
+                offset,
+                label,
+                text_color,
+                font_size,
+                ..
+            } if !label.trim().is_empty() => {
+                let anchor_pt = compute_dimension_geometry(*kind, *p0, *p1, *offset)
+                    .map_or(*p0, |g| g.text_pos);
+                let bg = containing_node_fill(&nodes_sorted, anchor_pt, tokens.background);
+                check_text_accessibility(
+                    &mut diagnostics,
+                    id,
+                    &format!("Dimension `{id}` label"),
+                    line,
+                    g_bbox,
+                    *text_color,
+                    bg,
+                    *font_size,
+                    DIMENSION_LABEL_WEIGHT,
+                    &scene.units,
+                    "Use a darker ink or contrasting background for the dimension label.",
+                    "Increase lightness separation for the dimension label under CVD.",
+                    "Increase dimension label font size to at least 9.0px.",
+                );
+            }
+            _ => {}
         }
     }
 
@@ -790,6 +1205,374 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     }
 
     diagnostics
+}
+
+fn containing_node_fill(nodes: &[&SceneNode], pt: [f64; 2], default_bg: [u8; 3]) -> [u8; 3] {
+    nodes
+        .iter()
+        .filter(|n| {
+            n.kind != NodeKind::Projection
+                && rect_is_valid(n.rect)
+                && pt[0] >= n.rect.x0
+                && pt[0] <= n.rect.x1
+                && pt[1] >= n.rect.y0
+                && pt[1] <= n.rect.y1
+        })
+        .max_by(|a, b| {
+            (!a.kind.is_container())
+                .cmp(&(!b.kind.is_container()))
+                .then_with(|| a.z_order.cmp(&b.z_order))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map_or(default_bg, |n| n.fill)
+}
+
+fn point_is_finite(pt: [f64; 2]) -> bool {
+    pt[0].is_finite() && pt[1].is_finite()
+}
+
+fn expand_rect(rect: Rect2D, margin: f64) -> Option<Rect2D> {
+    let out = Rect2D::new(
+        rect.x0 - margin,
+        rect.y0 - margin,
+        rect.x1 + margin,
+        rect.y1 + margin,
+    );
+    rect_is_valid(out).then_some(out)
+}
+
+fn union_rect(a: Option<Rect2D>, b: Rect2D) -> Rect2D {
+    match a {
+        Some(prev) => Rect2D::new(
+            prev.x0.min(b.x0),
+            prev.y0.min(b.y0),
+            prev.x1.max(b.x1),
+            prev.y1.max(b.y1),
+        ),
+        None => b,
+    }
+}
+
+fn bounds_from_points(points: &[[f64; 2]]) -> Option<Rect2D> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &pt in points {
+        if !point_is_finite(pt) {
+            return None;
+        }
+        min_x = min_x.min(pt[0]);
+        min_y = min_y.min(pt[1]);
+        max_x = max_x.max(pt[0]);
+        max_y = max_y.max(pt[1]);
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    Some(Rect2D::new(min_x, min_y, max_x, max_y))
+}
+
+fn fallback_line_width(line: &str, font_size: f64, monospace: bool) -> f64 {
+    if monospace {
+        (line.chars().count() as f64) * font_size * 0.62
+    } else {
+        line.chars()
+            .map(|ch| {
+                let factor = if !ch.is_ascii() {
+                    0.85
+                } else if matches!(
+                    ch,
+                    'i' | 'l' | 'I' | '1' | '.' | ',' | ':' | ';' | '!' | '|'
+                ) {
+                    0.35
+                } else if matches!(
+                    ch,
+                    'M' | 'W'
+                        | 'G'
+                        | 'O'
+                        | 'Q'
+                        | 'D'
+                        | 'H'
+                        | 'N'
+                        | 'U'
+                        | 'B'
+                        | 'R'
+                        | 'A'
+                        | 'C'
+                        | 'E'
+                ) {
+                    0.75
+                } else if ch.is_ascii_uppercase() {
+                    0.68
+                } else if ch == ' ' {
+                    0.32
+                } else {
+                    0.58
+                };
+                font_size * factor
+            })
+            .sum()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "text bounding box calculation requires anchor, typography, rotation, and optional ink measurer"
+)]
+fn measure_text_bounds(
+    pos: [f64; 2],
+    text: &str,
+    font_size: f64,
+    weight: u16,
+    monospace: bool,
+    anchor: TextAnchor,
+    rotation_deg: f64,
+    ink_measurer: Option<&FontInkMeasurer>,
+) -> Option<Rect2D> {
+    let lines = split_lines(text);
+    if lines.is_empty() || lines.iter().all(|l| l.is_empty()) {
+        return Some(Rect2D::new(pos[0], pos[1], pos[0], pos[1]));
+    }
+    if let Some(ink) = ink_measurer.and_then(|m| {
+        m.measure_graphic_text_ink(
+            pos,
+            text,
+            font_size,
+            weight,
+            monospace,
+            anchor,
+            rotation_deg,
+        )
+    }) {
+        return Some(ink);
+    }
+
+    let line_height = font_size * 1.3;
+    let ascent = font_size * TEXT_ASCENT_RATIO;
+    let descent = font_size * TEXT_DESCENT_RATIO;
+    let rotate = rotation_deg.abs() > 1e-6;
+    let (sin_t, cos_t) = if rotate {
+        rotation_deg.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+
+    let mut acc: Option<Rect2D> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let width = fallback_line_width(line, font_size, monospace);
+        let baseline_y = pos[1] + (idx as f64) * line_height;
+        let (lx0, lx1) = match anchor {
+            TextAnchor::Start => (pos[0], pos[0] + width),
+            TextAnchor::Middle => (pos[0] - width * 0.5, pos[0] + width * 0.5),
+            TextAnchor::End => (pos[0] - width, pos[0]),
+        };
+        let ly0 = baseline_y - ascent;
+        let ly1 = baseline_y + descent;
+        let line_rect = if rotate {
+            let corners = [[lx0, ly0], [lx1, ly0], [lx1, ly1], [lx0, ly1]].map(|[cx, cy]| {
+                let dx = cx - pos[0];
+                let dy = cy - pos[1];
+                [
+                    pos[0] + dx * cos_t - dy * sin_t,
+                    pos[1] + dx * sin_t + dy * cos_t,
+                ]
+            });
+            bounds_from_points(&corners)?
+        } else {
+            let r = Rect2D::new(lx0, ly0, lx1, ly1);
+            if !rect_is_valid(r) {
+                return None;
+            }
+            r
+        };
+        acc = Some(union_rect(acc, line_rect));
+    }
+    acc.or_else(|| Some(Rect2D::new(pos[0], pos[1], pos[0], pos[1])))
+}
+
+fn arc_bounds(center: [f64; 2], radius: f64, start_deg: f64, end_deg: f64, ccw: bool) -> Rect2D {
+    if is_full_circle_arc(start_deg, end_deg, ccw) {
+        return Rect2D::new(
+            center[0] - radius,
+            center[1] - radius,
+            center[0] + radius,
+            center[1] + radius,
+        );
+    }
+    let s_rad = start_deg.to_radians();
+    let e_rad = end_deg.to_radians();
+    let mut pts = Vec::with_capacity(6);
+    pts.push([
+        center[0] + radius * s_rad.cos(),
+        center[1] + radius * s_rad.sin(),
+    ]);
+    pts.push([
+        center[0] + radius * e_rad.cos(),
+        center[1] + radius * e_rad.sin(),
+    ]);
+    let sweep = arc_sweep_deg(start_deg, end_deg, ccw);
+    for cardinal in [0.0_f64, 90.0, 180.0, 270.0] {
+        let dist = if ccw {
+            (start_deg - cardinal).rem_euclid(360.0)
+        } else {
+            (cardinal - start_deg).rem_euclid(360.0)
+        };
+        if dist <= sweep + 1e-9 {
+            let rad = cardinal.to_radians();
+            pts.push([
+                center[0] + radius * rad.cos(),
+                center[1] + radius * rad.sin(),
+            ]);
+        }
+    }
+    bounds_from_points(&pts).unwrap_or_else(|| {
+        Rect2D::new(
+            center[0] - radius,
+            center[1] - radius,
+            center[0] + radius,
+            center[1] + radius,
+        )
+    })
+}
+
+fn graphic_bounds(
+    graphic: &SceneGraphic,
+    ink_measurer: Option<&FontInkMeasurer>,
+) -> Result<Rect2D, &'static str> {
+    match graphic {
+        SceneGraphic::Line {
+            p0,
+            p1,
+            stroke_width,
+            ..
+        } => {
+            let base = Rect2D::new(
+                p0[0].min(p1[0]),
+                p0[1].min(p1[1]),
+                p0[0].max(p1[0]),
+                p0[1].max(p1[1]),
+            );
+            expand_rect(base, *stroke_width * 0.5).ok_or("overflowing line bounds")
+        }
+        SceneGraphic::Polyline {
+            points,
+            stroke_width,
+            ..
+        } => {
+            let base = bounds_from_points(points).ok_or("invalid polyline bounds")?;
+            expand_rect(base, *stroke_width * 0.5).ok_or("overflowing polyline bounds")
+        }
+        SceneGraphic::Arc {
+            center,
+            radius,
+            start_deg,
+            end_deg,
+            ccw,
+            stroke_width,
+            ..
+        } => {
+            let base = arc_bounds(*center, *radius, *start_deg, *end_deg, *ccw);
+            expand_rect(base, *stroke_width * 0.5).ok_or("overflowing arc bounds")
+        }
+        SceneGraphic::Circle {
+            center,
+            radius,
+            stroke_width,
+            ..
+        } => {
+            let extent = *radius + *stroke_width * 0.5;
+            let rect = Rect2D::new(
+                center[0] - extent,
+                center[1] - extent,
+                center[0] + extent,
+                center[1] + extent,
+            );
+            if rect_is_valid(rect) {
+                Ok(rect)
+            } else {
+                Err("overflowing circle bounds")
+            }
+        }
+        SceneGraphic::Dimension {
+            kind,
+            p0,
+            p1,
+            offset,
+            label,
+            font_size,
+            stroke_width,
+            ..
+        } => {
+            let geom = compute_dimension_geometry(*kind, *p0, *p1, *offset)
+                .ok_or("degenerate or overflowing dimension geometry")?;
+            let ext_half = (*stroke_width * 0.75).max(0.75) * 0.5;
+            let main_half = *stroke_width * 0.5;
+
+            let mut acc =
+                Some(bounds_from_points(&[*p0, *p1]).ok_or("non-finite dimension endpoints")?);
+            for &(a, b) in &geom.extension_lines {
+                let r = bounds_from_points(&[a, b])
+                    .and_then(|base| expand_rect(base, ext_half))
+                    .ok_or("overflowing extension line bounds")?;
+                acc = Some(union_rect(acc, r));
+            }
+            for &(a, b) in &geom.center_marks {
+                let r = bounds_from_points(&[a, b])
+                    .and_then(|base| expand_rect(base, ext_half))
+                    .ok_or("overflowing center mark bounds")?;
+                acc = Some(union_rect(acc, r));
+            }
+            let main_r = bounds_from_points(&[geom.main_line.0, geom.main_line.1])
+                .and_then(|base| expand_rect(base, main_half))
+                .ok_or("overflowing dimension line bounds")?;
+            acc = Some(union_rect(acc, main_r));
+
+            for wedge in &geom.wedges {
+                let wr = bounds_from_points(wedge).ok_or("overflowing dimension wedge bounds")?;
+                acc = Some(union_rect(acc, wr));
+            }
+
+            if !label.is_empty() {
+                let text_r = measure_text_bounds(
+                    geom.text_pos,
+                    label,
+                    *font_size,
+                    DIMENSION_LABEL_WEIGHT,
+                    true,
+                    TextAnchor::Middle,
+                    0.0,
+                    ink_measurer,
+                )
+                .ok_or("overflowing dimension label bounds")?;
+                acc = Some(union_rect(acc, text_r));
+            }
+
+            acc.ok_or("empty dimension bounds")
+        }
+        SceneGraphic::Text {
+            pos,
+            text,
+            font_size,
+            anchor,
+            rotation_deg,
+            monospace,
+            ..
+        } => measure_text_bounds(
+            *pos,
+            text,
+            *font_size,
+            GRAPHIC_TEXT_WEIGHT,
+            *monospace,
+            *anchor,
+            *rotation_deg,
+            ink_measurer,
+        )
+        .ok_or("overflowing text bounds"),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

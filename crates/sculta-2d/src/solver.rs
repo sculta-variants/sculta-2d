@@ -3109,9 +3109,10 @@ fn apply_soft_layout_seed(
             else {
                 continue;
             };
-            if rank_u + 1 < rank_v {
+            let next_rank = rank_u.saturating_add(1);
+            if next_rank < rank_v {
                 let intervening_min: f64 = min_rank_span
-                    .range((rank_u + 1)..rank_v)
+                    .range(next_rank..rank_v)
                     .map(|(_, &ext)| ext)
                     .sum();
                 let gap = gap_opt.unwrap_or(0.0);
@@ -7264,5 +7265,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn soft_layout_seed_handles_usize_max_ranks_without_overflow_or_panic() {
+        use std::collections::BTreeMap;
+
+        use super::{SoftLayoutSeed, SoftSeedDir, solve_layout_with_seed};
+
+        let input = SolverInput {
+            nodes: vec![
+                node("a", 80.0, 40.0, 1),
+                node("b", 80.0, 40.0, 2),
+                node("c", 80.0, 40.0, 3),
+            ],
+            constraints: vec![
+                constraint(
+                    "b",
+                    ConstraintKind::EastOf {
+                        target: String::from("a"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "b east_of a",
+                    2,
+                ),
+                constraint(
+                    "c",
+                    ConstraintKind::EastOf {
+                        target: String::from("b"),
+                        gap: 24.0,
+                        flush: false,
+                    },
+                    "c east_of b",
+                    3,
+                ),
+            ],
+            canvas_w: None,
+            canvas_h: None,
+            canvas_pad: 16.0,
+            default_gap: 24.0,
+        };
+
+        // Case 1: rank_u == usize::MAX with rank_v == 0 (would overflow rank_u + 1).
+        let seed_max_first = SoftLayoutSeed {
+            dir: SoftSeedDir::Lr,
+            rank_gap: 64.0,
+            node_gap: 24.0,
+            scopes: vec![(
+                None,
+                BTreeMap::from([
+                    (String::from("a"), (usize::MAX, 0)),
+                    (String::from("b"), (0, 0)),
+                    (String::from("c"), (usize::MAX, 1)),
+                ]),
+            )],
+        };
+        let solved1 = solve_layout_with_seed(&input, Some(&seed_max_first))
+            .expect("usize::MAX rank must not panic or wrap");
+        assert!(solved1.rects["b"].x0 >= solved1.rects["a"].x1 + 24.0 - 1e-6);
+        assert!(solved1.rects["c"].x0 >= solved1.rects["b"].x1 + 24.0 - 1e-6);
+
+        // Case 2: rank_u == usize::MAX - 2, rank_v == usize::MAX (valid intervening range).
+        let seed_near_max = SoftLayoutSeed {
+            dir: SoftSeedDir::Lr,
+            rank_gap: 64.0,
+            node_gap: 24.0,
+            scopes: vec![(
+                None,
+                BTreeMap::from([
+                    (String::from("a"), (usize::MAX - 2, 0)),
+                    (String::from("b"), (usize::MAX - 1, 0)),
+                    (String::from("c"), (usize::MAX, 0)),
+                ]),
+            )],
+        };
+        let solved2 = solve_layout_with_seed(&input, Some(&seed_near_max))
+            .expect("near-usize::MAX ranks must solve cleanly");
+        assert!(solved2.rects["b"].x0 >= solved2.rects["a"].x1 + 24.0 - 1e-6);
+        assert!(solved2.rects["c"].x0 >= solved2.rects["b"].x1 + 24.0 - 1e-6);
     }
 }

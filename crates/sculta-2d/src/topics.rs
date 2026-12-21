@@ -13,23 +13,28 @@ pub const AVAILABLE_TOPICS: &[&str] = &[
     "themes",
     "lints",
     "sidecars",
+    "pack:figure",
+    "pack:arch",
+    "pack:plan",
+    "pack:cad2d",
+    "pack:wire",
 ];
 
 const GRAMMAR_EBNF: &str = "\
 program = stmt* EOF
-stmt = directive | decl | edge | callout
+stmt = directive | decl | edge | item
 directive = (pack|units|theme|canvas|layout)(args?)
-decl = ID = expr pipe* | ID = (zone|group)(args?) pipe* { stmt* }
+decl = ID = expr pipe* ({ stmt* })?
+item = expr pipe*
 pipe = | ID(args?)
-edge = (route|arrow)(endpoint -> endpoint (, named)*)
-callout = callout(args?) pipe*
+edge = (route|arrow|flow|flow_link)(endpoint -> endpoint (, named)*)
 expr = ID(args?)
 endpoint = ID(.ID)?
 args = arg (, arg)* ,?
 arg = (ID=)? val
 named = ID=val
-val = STR | NUM | BOOL | ID | [(val (, val)* ,?)?]
-# comment: #..EOL; escapes: \\\" \\n \\t \\\\ (no \\r); no trailing comma in route/arrow
+val = STR | NUM | BOOL | endpoint | [(val (, val)* ,?)?]
+# comment: #..EOL; escapes: \\\" \\n \\t \\\\ (no \\r); no trailing comma in edge
 # rejected: for while if else fn def let mut return";
 
 const RECIPE_CLEAN_LIGHT_ZONE: &str = r#"pack("figure")
@@ -87,6 +92,62 @@ arrow(api -> worker, role="flow", label="enqueue")
 arrow(api -> db, role="flow", label="read")
 arrow(worker -> db, role="flow", label="write")"#;
 
+const RECIPE_PACK_ARCH: &str = r#"pack("arch")
+units("px")
+theme("clean-light")
+
+user = actor("Web Client", external=true)
+dmz = zone("DMZ", trust="dmz") | east_of(user, gap=72) {
+    gw = service("API Gateway", replicas=2, ha=true, spof=false)
+}
+core = zone("Core", trust="private") | east_of(dmz, gap=72) {
+    jobs = queue("Events", replicas=3, ha=true)
+    db = store("Primary DB", engine="pg17", encrypted=true) | south_of(jobs, gap=48) | align_x(jobs)
+}
+
+flow(user.east -> gw.west, protocol="https", encrypted=true, label="HTTPS")
+flow(gw.east -> jobs.west, protocol="grpc", encrypted=true, label="publish")
+flow(jobs.south -> db.north, protocol="sql", encrypted=true, label="persist")"#;
+
+const RECIPE_PACK_PLAN: &str = r#"pack("plan")
+units("m")
+theme("blueprint")
+
+hall = corridor("Entry Hall", w=1.4, h=5.0, min_width=1.0)
+lab = room("Bench Lab", w=4.5, h=3.6, min_area=14.0, target_area=16.2) | east_of(hall, flush=true) | align_top(hall) {
+    bench = fixture("Workbench", x=1.2, y=0.6, w=2.0, h=0.8)
+}
+
+door(on=hall, side="west", at=1.0, width=0.95, swing="out", egress=true)
+door(between=[hall, lab], side="east", at=1.2, width=0.90, swing="in", egress=false)
+window(on=lab, side="north", at=1.5, width=1.6)
+dim(lab.north_wall, label="4.50 m", offset=-0.4)"#;
+
+const RECIPE_PACK_CAD2D: &str = r#"pack("cad2d")
+units("mm")
+theme("blueprint")
+canvas(sheet="A4", scale="1:1")
+
+plate = poly(points=[[0, 0], [100, 0], [100, 60], [0, 60]], closed=true, fillet=4, layer="OUTLINE")
+bore = hole(cx=25, cy=30, d=12, min_wall=4.0)
+centerline(bore)
+hatch(target=plate, pattern="ansi31", spacing=6)
+dim_linear(from=[0, 0], to=[100, 0], offset=-12, label="100.0")
+dim_rad(bore, offset=10, label="R6.0")"#;
+
+const RECIPE_PACK_WIRE: &str = r#"pack("wire")
+units("px")
+theme("clean-light")
+
+login = screen("Sign In", device="mobile", w=360, h=640) {
+    hdr = header("Welcome", level=1)
+    email = form_field("Email", placeholder="name@example.com", required=true, w=280, h=48, focus_order=1) | south_of(hdr, gap=24) | align_left(hdr)
+    go = btn("Continue", variant="primary", w=280, h=48, focus_order=2) | south_of(email, gap=16) | align_left(email)
+}
+home = screen("Dashboard", device="mobile", w=360, h=640) | east_of(login, gap=72) | align_top(login)
+
+flow_link(go.east -> home.west, label="authenticate")"#;
+
 /// Counts lexical tokens using the same estimator as `sculta-mcp`.
 ///
 /// Contiguous ASCII alphanumeric/`_` runs count as 1 token; each non-whitespace
@@ -111,7 +172,7 @@ pub fn count_lexical_tokens(s: &str) -> usize {
     count
 }
 
-/// Returns the authoritative `Sculta-Pipe` 2D v0.1 EBNF grammar and lexical notes.
+/// Returns the authoritative `Sculta-Pipe` 2D v0.2 EBNF grammar and lexical notes.
 #[must_use]
 pub const fn grammar_text() -> &'static str {
     GRAMMAR_EBNF
@@ -196,16 +257,20 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
         "primitives" => Ok(json!({
             "topic": "primitives",
             "directives": {
-                "pack": "pack(\"figure\") (arch/plan/cad2d/wire deferred to Phase 2.3)",
-                "units": "units(\"px\" | \"pt\")",
+                "pack": "pack(\"figure\" | \"arch\" | \"plan\" | \"cad2d\" | \"wire\")",
+                "units": "units(\"px\" | \"pt\" | \"mm\" | \"m\" | \"in\") (pack-scoped; see pack:<name>)",
                 "theme": "theme(\"clean-light\" | \"clean-dark\" | \"blueprint\")",
-                "canvas": "canvas(w=NUM, h=NUM, pad=NUM)",
+                "canvas": "canvas(w=NUM, h=NUM, pad=NUM, sheet=\"A4\"|\"A3\"|\"Letter\", scale=\"1:1\"|\"1:2\"|\"1:5\"|\"2:1\")",
                 "layout": "layout(\"manual\"|\"layered\", dir=\"lr\"|\"tb\", rank_gap=NUM, node_gap=NUM)"
             },
             "entities": {
-                "kinds": ["box", "node", "group", "zone", "callout"],
-                "args": ["label (positional or named)", "sublabel", "w", "h", "pad", "ports", "dashed", "font_size"],
-                "containers": "zone(...) { ... } and group(...) { ... } enclose nested statements"
+                "figure": ["box", "node", "group", "zone", "callout"],
+                "arch": ["zone", "group", "service", "store", "queue", "actor", "callout"],
+                "wire": ["screen", "modal", "group", "header", "nav", "form_field", "btn", "callout"],
+                "plan": ["room", "corridor", "wall", "fixture", "door", "window", "dim", "callout"],
+                "cad2d": ["import_proj", "poly", "arc", "hole", "fillet", "centerline", "hatch", "dim_linear", "dim_rad", "callout"],
+                "common_args": ["label (positional or named)", "sublabel", "w", "h", "pad", "ports", "dashed", "font_size"],
+                "containers": "zone, group, room, corridor, screen, and modal accept { stmt* } blocks"
             },
             "ports": ["north", "south", "east", "west", "center"],
             "pipe_constraints": {
@@ -215,9 +280,10 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "containment": "inside(target, pad=NUM)"
             },
             "edges": {
-                "forms": ["route(src -> dst, ...)", "arrow(src -> dst, ...)"],
+                "forms": ["route(src -> dst, ...)", "arrow(src -> dst, ...)", "flow(src -> dst, ...) [arch]", "flow_link(src -> dst, ...) [wire]"],
                 "args": ["id", "label", "role=\"assoc\"|\"flow\"|\"causal\"", "style=\"solid\"|\"dashed\"|\"dotted\"", "bidirectional=BOOL"]
-            }
+            },
+            "pack_topics": ["pack:figure", "pack:arch", "pack:plan", "pack:cad2d", "pack:wire"]
         })),
         "themes" => Ok(json!({
             "topic": "themes",
@@ -255,13 +321,14 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
             "topic": "sidecars",
             "suffix": ".sculta-meta.json",
             "schema_version": "1.0",
+            "coordinate_frame": "semantic_anchors and safe_zones are always in the SVG/render frame (Y-down, top-left origin) in declared units regardless of export format (including dxf, whose model-space geometry is Y-up)",
             "fields": {
                 "producer": "{ tool: \"sculta-2d\", version, source_sha256 }",
-                "artifact_path": "Paired artifact file name (.svg or .png)",
-                "format": "\"svg\" or \"png\"",
-                "units": "\"px\" or \"pt\"",
-                "bounds": "{ width, height, intrinsic_px? }",
-                "semantic_anchors": "Map of node_id -> { bbox: [x0,y0,x1,y1], center: [cx,cy], ports }",
+                "artifact_path": "Paired artifact file name (.svg, .png, or .dxf)",
+                "format": "\"svg\", \"png\", or \"dxf\"",
+                "units": "\"px\", \"pt\", \"mm\", \"m\", or \"in\"",
+                "bounds": "{ width, height, intrinsic_px? } (physical world units)",
+                "semantic_anchors": "Map of node_id -> { bbox: [x0,y0,x1,y1], center: [cx,cy], ports } (always in SVG/render frame: Y-down, top-left origin, regardless of format)",
                 "palette_tokens": "Theme hex colors (background, surface, primary_ink, muted_ink, accent, border)",
                 "safe_zones": "[{ name: \"canvas_inner\", bbox: [x0,y0,x1,y1] }]"
             },
@@ -269,6 +336,143 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "producer_cmd": "sculta-2d export fig.sp --out fig.svg",
                 "consumer_typst": "#figure-ref(\"fig.svg\")"
             }
+        })),
+        "pack:figure" => Ok(json!({
+            "topic": "pack:figure",
+            "pack": "figure",
+            "units": ["px", "pt"],
+            "default_units": "px",
+            "entities": ["box", "node", "group", "zone", "callout"],
+            "containers": ["group", "zone"],
+            "edges": ["route", "arrow"],
+            "layer_1_lints": ["OVERCONSTRAINED", "COLLISION", "CLIPPING", "OVERFLOW", "UNCONNECTED", "CONTRAST", "EVIDENCE_COMPLETENESS"],
+            "layer_2_lints": ["NEAR_GAP", "CROSSING", "LEGIBILITY", "PERCEPTUAL_ENCODING", "EVIDENCE_COMPLETENESS"],
+            "recipe": RECIPE_CLEAN_LIGHT_ZONE
+        })),
+        "pack:arch" => Ok(json!({
+            "topic": "pack:arch",
+            "pack": "arch",
+            "units": ["px", "pt"],
+            "default_units": "px",
+            "entities": {
+                "zone": "trust=STR { ... }",
+                "group": "label=STR { ... }",
+                "service": "replicas=NUM, ha=BOOL, spof=BOOL, tier=STR, protocol=STR",
+                "store": "replicas=NUM, ha=BOOL, spof=BOOL, engine=STR, encrypted=BOOL",
+                "queue": "replicas=NUM, ha=BOOL, spof=BOOL, protocol=STR",
+                "actor": "trust=STR, external=BOOL",
+                "callout": "label=STR"
+            },
+            "edges": {
+                "verbs": ["flow", "route", "arrow"],
+                "extra_args": ["protocol=STR", "encrypted=BOOL"]
+            },
+            "layer_1_lints": [
+                "Cross-trust-boundary flow with encrypted=false or undeclared (EVIDENCE_COMPLETENESS)",
+                "Declared spof=false or ha=true with replicas <= 1 (EVIDENCE_COMPLETENESS)",
+                "Universal OVERCONSTRAINED / COLLISION / UNCONNECTED / CLIPPING / CONTRAST"
+            ],
+            "layer_2_lints": [
+                "Cyclic service dependency (EVIDENCE_COMPLETENESS)",
+                "Port fan-out > 4 (CLEARANCE)",
+                "Orphan empty zone (DATA_INK_HYGIENE)",
+                "Unlabeled flow (EVIDENCE_COMPLETENESS)"
+            ],
+            "recipe": RECIPE_PACK_ARCH
+        })),
+        "pack:plan" => Ok(json!({
+            "topic": "pack:plan",
+            "pack": "plan",
+            "units": ["m", "mm", "px"],
+            "default_units": "m",
+            "entities": {
+                "room": "min_area=NUM, max_area=NUM, target_area=NUM, x=NUM, y=NUM, w=NUM, h=NUM { ... }",
+                "corridor": "min_width=NUM, x=NUM, y=NUM, w=NUM, h=NUM { ... }",
+                "wall": "thickness=NUM, x=NUM, y=NUM, w=NUM, h=NUM",
+                "fixture": "x=NUM, y=NUM, w=NUM, h=NUM, clearance=NUM"
+            },
+            "items": {
+                "door": "between=[a,b]|on=a, side=north|south|east|west, at=NUM, width=NUM, swing=STR, egress=BOOL",
+                "window": "on=a, side=north|south|east|west, at=NUM, width=NUM",
+                "dim": "endpoint(s), label=STR, offset=NUM"
+            },
+            "layer_1_lints": [
+                "Non-adjacent or undersized shared wall for door (UNCONNECTED)",
+                "door < 0.81 m or corridor < min_width (default 0.91 m) (CLEARANCE)",
+                "Quarter-circle hinged door-swing occlusion (COLLISION)",
+                "Inflated-radius (0.38 m) BFS egress reachability from egress=true doors (UNCONNECTED/CLEARANCE)",
+                "min_area / max_area breach (EVIDENCE_COMPLETENESS)"
+            ],
+            "layer_2_lints": [
+                "Missing egress=true exterior door (EVIDENCE_COMPLETENESS)",
+                "Soft target_area drift > 10% (EVIDENCE_COMPLETENESS)"
+            ],
+            "recipe": RECIPE_PACK_PLAN
+        })),
+        "pack:cad2d" => Ok(json!({
+            "topic": "pack:cad2d",
+            "pack": "cad2d",
+            "units": ["mm", "in", "px"],
+            "default_units": "mm",
+            "coordinate_frame": "Cartesian Y-up physical authoring frame (origin bottom-left of sheet working area + margin), lowered to Y-down render space for SVG/PNG and round-tripped back to Y-up physical coordinates in DXF",
+            "canvas": "canvas(sheet=\"A4\"|\"A3\"|\"Letter\", scale=\"1:1\"|\"1:2\"|\"1:5\"|\"2:1\", w=NUM, h=NUM, pad=NUM)",
+            "items": {
+                "poly": "points=[[x,y],...], closed=BOOL, fillet=NUM, layer=STR",
+                "arc": "cx=NUM, cy=NUM, r=NUM (alias radius=), start=NUM (alias start_deg=), end=NUM (alias end_deg=), ccw=BOOL, layer=STR",
+                "hole": "cx=NUM, cy=NUM, d=NUM|r=NUM, min_wall=NUM, layer=STR",
+                "fillet": "target=ID, r=NUM (alias radius=), vertex=NUM|at=[x,y]",
+                "centerline": "target=ID|from=PT, to=PT, extend=NUM",
+                "hatch": "target=ID, pattern=\"ansi31\"|\"cross\", spacing=NUM",
+                "dim_linear": "from=EP|PT, to=EP|PT, offset=NUM, label=STR, value=NUM",
+                "dim_rad": "target=ID, offset=NUM, label=STR, value=NUM",
+                "import_proj": "import_proj(\"part.svg\", role=\"elevation\"|\"plan\"|\"section\", x=NUM, y=NUM) (sandboxed AssetStore)"
+            },
+            "exports": [".svg", ".png", ".dxf (R2010 AC1024) + .sculta-meta.json"],
+            "layer_1_lints": [
+                "Open contour when closed=true (UNCONNECTED)",
+                "Self-intersecting profile (COLLISION)",
+                "Hole outside profile or < min_wall (default 1.5 mm) (CLIPPING/CLEARANCE)",
+                "Invalid/escaped/malformed import_proj asset (ASSET_INTEGRITY)",
+                "Sheet margin overflow (CLIPPING)",
+                "Contradictory explicit dimension value (EVIDENCE_COMPLETENESS)",
+                "Fillet radius > 0.5 * min adjacent edge (OVERCONSTRAINED/CLEARANCE)"
+            ],
+            "layer_2_lints": [
+                "Duplicate redundant dimension (DATA_INK_HYGIENE)",
+                "Circular hole lacking centerline (EVIDENCE_COMPLETENESS)"
+            ],
+            "recipe": RECIPE_PACK_CAD2D
+        })),
+        "pack:wire" => Ok(json!({
+            "topic": "pack:wire",
+            "pack": "wire",
+            "units": ["px", "pt"],
+            "default_units": "px",
+            "entities": {
+                "screen": "device=\"desktop\"|\"tablet\"|\"mobile\", w=NUM, h=NUM { ... }",
+                "modal": "dismissible=BOOL, w=NUM, h=NUM { ... }",
+                "header": "level=NUM",
+                "nav": "items=[STR,...], orientation=\"horizontal\"|\"vertical\", focus_order=NUM",
+                "form_field": "placeholder=STR, required=BOOL, focus_order=NUM",
+                "btn": "variant=STR, disabled=BOOL, focus_order=NUM",
+                "callout": "label=STR"
+            },
+            "edges": {
+                "verbs": ["flow_link", "route", "arrow"],
+                "extra_args": ["trigger=STR"]
+            },
+            "layer_1_lints": [
+                "Interactive target (btn/form_field) < 44x44 px or 33x33 pt (CLEARANCE)",
+                "Text truncation (OVERFLOW)",
+                "Child outside screen/modal (CLIPPING)",
+                "Sibling overlap (COLLISION)",
+                "WCAG contrast (CONTRAST)"
+            ],
+            "layer_2_lints": [
+                "focus_order reading-order inversion (ALIGNMENT)",
+                "Adjacent interactive target gap < 8 px (NEAR_GAP)"
+            ],
+            "recipe": RECIPE_PACK_WIRE
         })),
         other => Err(format!(
             "unknown topic `{other}`; valid topics: {}",
@@ -368,5 +572,71 @@ mod tests {
             .expect("OVERCONSTRAINED detail");
         assert!(overconstrained_detail.contains("Exact QuickXplain MUS"));
         assert!(!overconstrained_detail.contains("deletion-based"));
+    }
+
+    #[test]
+    fn all_pack_topic_starter_recipes_parse_and_validate() {
+        let fonts = test_fonts();
+        for topic in [
+            "pack:figure",
+            "pack:arch",
+            "pack:plan",
+            "pack:cad2d",
+            "pack:wire",
+        ] {
+            let val = topic_reference(topic).expect("pack topic exists");
+            let code = val["recipe"].as_str().expect("pack recipe string");
+            let prog = crate::parse(code)
+                .unwrap_or_else(|e| panic!("recipe for `{topic}` failed parse: {e}"));
+            let diag = crate::analyze(&prog)
+                .unwrap_or_else(|e| panic!("recipe for `{topic}` failed sema: {e}"));
+            assert_eq!(diag.pack, val["pack"].as_str().expect("pack field"));
+            if topic == "pack:figure" {
+                let out = compile_source(code, &fonts, CompileConfig::default())
+                    .expect("pack:figure recipe compiles");
+                assert!(out.report.is_clean(), "pack:figure recipe must be clean");
+            }
+        }
+    }
+
+    #[test]
+    fn sidecars_plan_and_cad2d_topics_document_frames_and_aliases() {
+        let sidecars = topic_reference("sidecars").expect("sidecars topic");
+        let frame = sidecars["coordinate_frame"]
+            .as_str()
+            .expect("sidecars coordinate_frame");
+        assert!(frame.contains("Y-down") && frame.contains("top-left"));
+        let anchors_doc = sidecars["fields"]["semantic_anchors"]
+            .as_str()
+            .expect("semantic_anchors doc");
+        assert!(anchors_doc.contains("Y-down") && anchors_doc.contains("SVG/render"));
+
+        let plan = topic_reference("pack:plan").expect("pack:plan topic");
+        for entity in ["room", "corridor", "wall", "fixture"] {
+            let doc = plan["entities"][entity]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing pack:plan entity doc for {entity}"));
+            assert!(
+                doc.contains("x=NUM") && doc.contains("y=NUM"),
+                "pack:plan.{entity} must document x=/y=: {doc}"
+            );
+        }
+
+        let cad = topic_reference("pack:cad2d").expect("pack:cad2d topic");
+        let cad_frame = cad["coordinate_frame"]
+            .as_str()
+            .expect("pack:cad2d coordinate_frame");
+        assert!(
+            cad_frame.contains("Y-up") && cad_frame.contains("Y-down") && cad_frame.contains("DXF"),
+            "pack:cad2d coordinate_frame missing D-006 round-trip note: {cad_frame}"
+        );
+        let arc_doc = cad["items"]["arc"].as_str().expect("pack:cad2d arc doc");
+        assert!(
+            arc_doc.contains("start=NUM")
+                && arc_doc.contains("start_deg=")
+                && arc_doc.contains("end=NUM")
+                && arc_doc.contains("end_deg="),
+            "pack:cad2d.arc must document canonical start/end and start_deg/end_deg aliases: {arc_doc}"
+        );
     }
 }

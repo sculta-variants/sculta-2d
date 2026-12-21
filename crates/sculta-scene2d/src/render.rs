@@ -11,8 +11,13 @@ use sculta_core::meta::{
 use sculta_core::proof::{RgbaImage, encode_png};
 
 use crate::fonts::{FontRegistry, verify_font_registry};
-use crate::ir::{NodeKind, Scene2D, SceneEdge, SceneNode, StrokeStyle};
-use crate::lint::{hard_inner_bounds, is_supported_units, rect_is_valid};
+use crate::ir::{
+    DimensionKind, NodeKind, Scene2D, SceneEdge, SceneGraphic, SceneNode, StrokeStyle, TextAnchor,
+};
+use crate::lint::{
+    arc_sweep_deg, hard_inner_bounds, is_full_circle_arc, is_supported_units, rect_is_valid,
+    unit_scale_is_valid, validate_graphic,
+};
 use crate::theme::{ThemeId, ThemeTokens, hex_rgb};
 
 /// Errors produced during SVG parsing, raster allocation, font validation, or PNG encoding.
@@ -107,12 +112,241 @@ fn format_num(val: f64) -> String {
     }
 }
 
+fn format_scale(val: f64) -> String {
+    if !val.is_finite() {
+        return String::from("1");
+    }
+    let clean = if val.abs() < 1e-9 { 0.0 } else { val };
+    let formatted = format!("{clean:.6}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        String::from("0")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Shared derived geometry for linear and radial [`SceneGraphic::Dimension`] annotations,
+/// consumed uniformly by `lint.rs`, `render.rs`, and `dxf.rs`.
+#[derive(Debug, Clone)]
+pub(crate) struct DimensionGeometry {
+    /// Extension lines (linear dimensions when `offset.abs() > 1e-6`).
+    pub extension_lines: Vec<([f64; 2], [f64; 2])>,
+    /// Main dimension line (`Linear`: `d0 -> d1`) or radial leader (`Radial`: `p0 -> end`).
+    pub main_line: ([f64; 2], [f64; 2]),
+    /// Filled triangular arrowhead wedges (`[tip, base_left, base_right]`).
+    pub wedges: Vec<[[f64; 2]; 3]>,
+    /// Center-mark cross segments (`Radial`: horizontal + vertical cross at `p0`).
+    pub center_marks: Vec<([f64; 2], [f64; 2])>,
+    /// Label anchor position (horizontal `Middle`, baseline `text_pos[1]`).
+    pub text_pos: [f64; 2],
+    /// DXF `DIMENSION` definition point (`Linear`: `d1`, `Radial`: `p0`).
+    pub def_point: [f64; 2],
+    /// Measured physical distance in render units (`|p1 - p0|`).
+    pub measurement_render: f64,
+    /// Radial leader extension length in render units (`0.0` for linear).
+    pub leader_len_render: f64,
+}
+
+fn pt_is_finite(pt: [f64; 2]) -> bool {
+    pt[0].is_finite() && pt[1].is_finite()
+}
+
+fn dim_arrow_wedge(tip: [f64; 2], dir_x: f64, dir_y: f64) -> [[f64; 2]; 3] {
+    let len = 6.0;
+    let half_w = 2.4;
+    let bx = tip[0] - dir_x * len;
+    let by = tip[1] - dir_y * len;
+    let px = -dir_y * half_w;
+    let py = dir_x * half_w;
+    [tip, [bx + px, by + py], [bx - px, by - py]]
+}
+
+pub(crate) fn compute_dimension_geometry(
+    kind: DimensionKind,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    offset: f64,
+) -> Option<DimensionGeometry> {
+    if !pt_is_finite(p0) || !pt_is_finite(p1) || !offset.is_finite() {
+        return None;
+    }
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-9 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+
+    let geom = match kind {
+        DimensionKind::Linear => {
+            let nx = -uy;
+            let ny = ux;
+            let d0 = [p0[0] + nx * offset, p0[1] + ny * offset];
+            let d1 = [p1[0] + nx * offset, p1[1] + ny * offset];
+            let mid = [(d0[0] + d1[0]) * 0.5, (d0[1] + d1[1]) * 0.5];
+            let label_shift = if offset > 0.0 { 4.0 } else { -4.0 };
+            let text_pos = if uy.abs() <= ux.abs() {
+                [mid[0], mid[1] - 4.0]
+            } else {
+                [mid[0] + nx * label_shift, mid[1] + ny * label_shift]
+            };
+            let extension_lines = if offset.abs() > 1e-6 {
+                vec![(p0, d0), (p1, d1)]
+            } else {
+                Vec::new()
+            };
+            DimensionGeometry {
+                extension_lines,
+                main_line: (d0, d1),
+                wedges: vec![dim_arrow_wedge(d0, -ux, -uy), dim_arrow_wedge(d1, ux, uy)],
+                center_marks: Vec::new(),
+                text_pos,
+                def_point: d1,
+                measurement_render: len,
+                leader_len_render: 0.0,
+            }
+        }
+        DimensionKind::Radial => {
+            let end = if offset.abs() > 1e-6 {
+                [p1[0] + ux * offset.abs(), p1[1] + uy * offset.abs()]
+            } else {
+                p1
+            };
+            let text_pos = if offset.abs() > 1e-6 {
+                [end[0] + ux * 4.0, end[1] - 4.0]
+            } else {
+                [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5 - 4.0]
+            };
+            let cross = 3.0;
+            DimensionGeometry {
+                extension_lines: Vec::new(),
+                main_line: (p0, end),
+                wedges: vec![dim_arrow_wedge(p1, ux, uy)],
+                center_marks: vec![
+                    ([p0[0] - cross, p0[1]], [p0[0] + cross, p0[1]]),
+                    ([p0[0], p0[1] - cross], [p0[0], p0[1] + cross]),
+                ],
+                text_pos,
+                def_point: p0,
+                measurement_render: len,
+                leader_len_render: offset.abs(),
+            }
+        }
+    };
+
+    let all_finite = geom
+        .extension_lines
+        .iter()
+        .all(|&(a, b)| pt_is_finite(a) && pt_is_finite(b))
+        && pt_is_finite(geom.main_line.0)
+        && pt_is_finite(geom.main_line.1)
+        && geom
+            .wedges
+            .iter()
+            .all(|w| pt_is_finite(w[0]) && pt_is_finite(w[1]) && pt_is_finite(w[2]))
+        && geom
+            .center_marks
+            .iter()
+            .all(|&(a, b)| pt_is_finite(a) && pt_is_finite(b))
+        && pt_is_finite(geom.text_pos)
+        && pt_is_finite(geom.def_point)
+        && geom.measurement_render.is_finite()
+        && geom.leader_len_render.is_finite();
+
+    all_finite.then_some(geom)
+}
+
 fn dash_attr(style: StrokeStyle) -> &'static str {
     match style {
         StrokeStyle::Solid => "",
         StrokeStyle::Dashed => " stroke-dasharray=\"6 4\"",
         StrokeStyle::Dotted => " stroke-dasharray=\"2 3\"",
     }
+}
+
+pub(crate) fn font_family_attrs(sans_family: &str, mono_family: &str) -> (String, String) {
+    let sans_attr = format!("{}, sans-serif", escape_xml(sans_family));
+    let mono_attr = if mono_family == sans_family {
+        format!("{}, monospace", escape_xml(mono_family))
+    } else {
+        format!(
+            "{}, {}, monospace",
+            escape_xml(mono_family),
+            escape_xml(sans_family)
+        )
+    };
+    (sans_attr, mono_attr)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared graphic text SVG emission ensures render and lint produce identical markup"
+)]
+pub(crate) fn write_graphic_text_svg(
+    out: &mut String,
+    indent: &str,
+    group_attrs: &str,
+    pos: [f64; 2],
+    text: &str,
+    font_size: f64,
+    font_weight: u16,
+    anchor: TextAnchor,
+    rotation_deg: f64,
+    font_family: &str,
+    fill: &str,
+) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let lines = split_lines(text);
+    if lines.is_empty() || lines.iter().all(|l| l.is_empty()) {
+        return false;
+    }
+    let x_str = format_num(pos[0]);
+    let transform = if rotation_deg.abs() > 1e-6 {
+        format!(
+            " transform=\"rotate({} {} {})\"",
+            format_num(rotation_deg),
+            x_str,
+            format_num(pos[1])
+        )
+    } else {
+        String::new()
+    };
+    if !group_attrs.is_empty() || !transform.is_empty() {
+        let _ = writeln!(out, "{indent}<g{group_attrs}{transform}>");
+        let inner_indent = format!("{indent}  ");
+        write_multiline_text(
+            out,
+            &inner_indent,
+            &x_str,
+            pos[1],
+            Some(anchor.as_str()),
+            font_family,
+            font_size,
+            font_weight,
+            fill,
+            &lines,
+        );
+        let _ = writeln!(out, "{indent}</g>");
+    } else {
+        write_multiline_text(
+            out,
+            indent,
+            &x_str,
+            pos[1],
+            Some(anchor.as_str()),
+            font_family,
+            font_size,
+            font_weight,
+            fill,
+            &lines,
+        );
+    }
+    true
 }
 
 #[expect(
@@ -232,17 +466,87 @@ fn render_container_svg(
     } else {
         ""
     };
+    let stroke_width = match node.kind {
+        NodeKind::Room => tokens.stroke_width.max(1.5),
+        NodeKind::Corridor => tokens.stroke_width.max(1.25),
+        NodeKind::Modal => (tokens.stroke_width * 1.25).max(1.75),
+        NodeKind::Screen => tokens.stroke_width,
+        _ => tokens.zone_stroke_width,
+    };
     let _ = writeln!(
         out,
         "    <g data-sculta-id=\"{}\" data-role=\"{}\">",
         escape_xml(&node.id),
         node.kind.as_str(),
     );
-    let _ = writeln!(
-        out,
-        "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{}\"{dash}/>",
-        format_num(tokens.zone_stroke_width),
-    );
+    if node.kind == NodeKind::Corridor {
+        let sw = format_num(stroke_width);
+        let _ = writeln!(
+            out,
+            "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+        );
+        if node.rect.width() >= 24.0 && node.rect.height() >= 24.0 {
+            let inset = 3.0;
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"0.75\" opacity=\"0.35\"/>",
+                format_num(node.rect.x0 + inset),
+                format_num(node.rect.y0 + inset),
+                format_num(node.rect.width() - 2.0 * inset),
+                format_num(node.rect.height() - 2.0 * inset),
+            );
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{}\"{dash}/>",
+            format_num(stroke_width),
+        );
+    }
+    if matches!(node.kind, NodeKind::Screen | NodeKind::Modal) {
+        let bar_y = (node.rect.y0 + node.font_size + 14.0).min(node.rect.y1);
+        if bar_y > node.rect.y0 + 4.0 && bar_y < node.rect.y1 {
+            let _ = writeln!(
+                out,
+                "      <line x1=\"{x}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{stroke}\" stroke-width=\"1\"/>",
+                format_num(bar_y),
+                format_num(node.rect.x1),
+                format_num(bar_y),
+            );
+            let ctrl_cy = (node.rect.y0 + bar_y) * 0.5;
+            if node.kind == NodeKind::Screen
+                && node.rect.width() >= 80.0
+                && node.rect.height() >= 36.0
+            {
+                for offset in [28.0_f64, 20.0, 12.0] {
+                    let _ = writeln!(
+                        out,
+                        "      <circle cx=\"{}\" cy=\"{}\" r=\"2.2\" fill=\"{stroke}\" opacity=\"0.45\"/>",
+                        format_num(node.rect.x1 - offset),
+                        format_num(ctrl_cy),
+                    );
+                }
+            } else if node.kind == NodeKind::Modal
+                && node.rect.width() >= 60.0
+                && node.rect.height() >= 36.0
+            {
+                let cx = node.rect.x1 - 14.0;
+                let d = 3.5;
+                let _ = writeln!(
+                    out,
+                    "      <path d=\"M {} {} L {} {} M {} {} L {} {}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>",
+                    format_num(cx - d),
+                    format_num(ctrl_cy - d),
+                    format_num(cx + d),
+                    format_num(ctrl_cy + d),
+                    format_num(cx + d),
+                    format_num(ctrl_cy - d),
+                    format_num(cx - d),
+                    format_num(ctrl_cy + d),
+                );
+            }
+        }
+    }
 
     let tx = format_num(node.rect.x0 + 12.0);
     let label_y0 = node.rect.y0 + node.font_size + 7.0;
@@ -297,22 +601,25 @@ fn render_solid_node_svg(
     sans_attr: &str,
     mono_attr: &str,
 ) {
+    let rect_w = node.rect.width();
+    let rect_h = node.rect.height();
     let x = format_num(node.rect.x0);
     let y = format_num(node.rect.y0);
-    let w = format_num(node.rect.width());
-    let h = format_num(node.rect.height());
+    let w = format_num(rect_w);
+    let h = format_num(rect_h);
     let r = format_num(node.radius);
     let fill = hex_rgb(node.fill);
     let stroke = hex_rgb(node.stroke);
     let text_color = hex_rgb(node.text_color);
     let muted_color = hex_rgb(tokens.muted_ink);
+    let accent_color = hex_rgb(tokens.accent);
     let dash = if node.dashed {
         " stroke-dasharray=\"5 3\""
     } else {
         ""
     };
     let cx = format_num((node.rect.x0 + node.rect.x1) * 0.5);
-    let cy = (node.rect.y0 + node.rect.y1) * 0.5;
+    let mut cy = (node.rect.y0 + node.rect.y1) * 0.5;
 
     let _ = writeln!(
         out,
@@ -320,11 +627,181 @@ fn render_solid_node_svg(
         escape_xml(&node.id),
         node.kind.as_str(),
     );
-    let _ = writeln!(
-        out,
-        "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{}\"{dash}/>",
-        format_num(tokens.stroke_width),
-    );
+
+    match node.kind {
+        NodeKind::Projection => {
+            // Borderless anchor container so flattened projection graphics remain unobstructed.
+        }
+        NodeKind::Store if rect_w >= 20.0 && rect_h >= 24.0 => {
+            let rx = rect_w * 0.5;
+            let ry = (rect_h * 0.14).clamp(4.0, 10.0);
+            let top_cy = node.rect.y0 + ry;
+            let bot_cy = node.rect.y1 - ry;
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <path d=\"M {x} {} L {x} {} A {} {} 0 0 0 {} {} L {} {} Z\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+                format_num(top_cy),
+                format_num(bot_cy),
+                format_num(rx),
+                format_num(ry),
+                format_num(node.rect.x1),
+                format_num(bot_cy),
+                format_num(node.rect.x1),
+                format_num(top_cy),
+            );
+            let _ = writeln!(
+                out,
+                "      <ellipse cx=\"{cx}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+                format_num(top_cy),
+                format_num(rx),
+                format_num(ry),
+            );
+            cy += ry * 0.5;
+        }
+        NodeKind::Queue => {
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+            );
+            if rect_w >= 28.0 {
+                let inset = (rect_w * 0.12).clamp(6.0, 12.0);
+                let lx = format_num(node.rect.x0 + inset);
+                let rx1 = format_num(node.rect.x1 - inset);
+                let y1 = format_num(node.rect.y1);
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{lx}\" y1=\"{y}\" x2=\"{lx}\" y2=\"{y1}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>",
+                );
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{rx1}\" y1=\"{y}\" x2=\"{rx1}\" y2=\"{y1}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>",
+                );
+                if rect_w >= 48.0 {
+                    let rx2 = format_num(node.rect.x1 - inset * 1.65);
+                    let _ = writeln!(
+                        out,
+                        "      <line x1=\"{rx2}\" y1=\"{y}\" x2=\"{rx2}\" y2=\"{y1}\" stroke=\"{stroke}\" stroke-width=\"{sw}\" opacity=\"0.65\"/>",
+                    );
+                }
+            }
+        }
+        NodeKind::Actor => {
+            let actor_r = node.radius.max(8.0).min(rect_h * 0.4);
+            let ar = format_num(actor_r);
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{ar}\" ry=\"{ar}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+            );
+            if rect_w >= 20.0 && rect_h >= 20.0 {
+                let stripe_h = (rect_h * 0.16).clamp(4.0, 7.0);
+                let pad_x = (actor_r * 0.6).min(rect_w * 0.2);
+                let _ = writeln!(
+                    out,
+                    "      <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"2\" ry=\"2\" fill=\"{accent_color}\" opacity=\"0.3\"/>",
+                    format_num(node.rect.x0 + pad_x),
+                    format_num(node.rect.y0 + 2.0),
+                    format_num((rect_w - 2.0 * pad_x).max(4.0)),
+                    format_num(stripe_h),
+                );
+            }
+        }
+        NodeKind::Service => {
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+            );
+            if rect_w >= 24.0 && rect_h >= 16.0 {
+                let inset_y = (node.radius * 0.6).min(rect_h * 0.25);
+                let _ = writeln!(
+                    out,
+                    "      <rect x=\"{}\" y=\"{}\" width=\"3\" height=\"{}\" rx=\"1.5\" ry=\"1.5\" fill=\"{accent_color}\"/>",
+                    format_num(node.rect.x0 + 2.0),
+                    format_num(node.rect.y0 + inset_y),
+                    format_num((rect_h - 2.0 * inset_y).max(4.0)),
+                );
+            }
+        }
+        NodeKind::Wall => {
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>",
+            );
+        }
+        NodeKind::Fixture => {
+            let sw = format_num((tokens.stroke_width * 0.85).max(1.0));
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\" stroke-dasharray=\"4 3\"/>",
+            );
+        }
+        NodeKind::Header => {
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"2\" ry=\"2\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+            );
+            let y1 = format_num(node.rect.y1);
+            let _ = writeln!(
+                out,
+                "      <line x1=\"{x}\" y1=\"{y1}\" x2=\"{}\" y2=\"{y1}\" stroke=\"{accent_color}\" stroke-width=\"1.5\"/>",
+                format_num(node.rect.x1),
+            );
+        }
+        NodeKind::Nav => {
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"2\" ry=\"2\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+            );
+            if rect_h >= 12.0 {
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{accent_color}\" stroke-width=\"2\"/>",
+                    format_num(node.rect.x0 + 2.0),
+                    format_num(node.rect.y0 + 3.0),
+                    format_num(node.rect.x0 + 2.0),
+                    format_num(node.rect.y1 - 3.0),
+                );
+            }
+        }
+        NodeKind::FormField => {
+            let sw = format_num(tokens.stroke_width);
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"3\" ry=\"3\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}/>",
+            );
+            if rect_w >= 12.0 && rect_h >= 10.0 {
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{stroke}\" stroke-width=\"1\" opacity=\"0.35\"/>",
+                    format_num(node.rect.x0 + 3.0),
+                    format_num(node.rect.y0 + 2.0),
+                    format_num(node.rect.x1 - 3.0),
+                    format_num(node.rect.y0 + 2.0),
+                );
+            }
+        }
+        NodeKind::Btn => {
+            let btn_sw = format_num((tokens.stroke_width * 1.25).max(1.75));
+            let btn_r = format_num(node.radius.max(5.0));
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{btn_r}\" ry=\"{btn_r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{btn_sw}\"{dash}/>",
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{r}\" ry=\"{r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{}\"{dash}/>",
+                format_num(tokens.stroke_width),
+            );
+        }
+    }
 
     let label_lines = split_lines(&node.label);
     let sub_lines = node
@@ -380,6 +857,286 @@ fn render_solid_node_svg(
     let _ = writeln!(out, "    </g>");
 }
 
+fn write_dim_wedge_polygon(out: &mut String, wedge: &[[f64; 2]; 3], color: &str) {
+    let _ = writeln!(
+        out,
+        "      <polygon points=\"{},{} {},{} {},{}\" fill=\"{color}\"/>",
+        format_num(wedge[0][0]),
+        format_num(wedge[0][1]),
+        format_num(wedge[1][0]),
+        format_num(wedge[1][1]),
+        format_num(wedge[2][0]),
+        format_num(wedge[2][1]),
+    );
+}
+
+fn render_graphic_svg(out: &mut String, graphic: &SceneGraphic, sans_attr: &str, mono_attr: &str) {
+    if validate_graphic(graphic).is_err() {
+        return;
+    }
+    match graphic {
+        SceneGraphic::Line {
+            id,
+            layer,
+            p0,
+            p1,
+            stroke,
+            stroke_width,
+            style,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "    <line data-sculta-id=\"{}\" data-layer=\"{}\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\"{}/>",
+                escape_xml(id),
+                escape_xml(layer),
+                format_num(p0[0]),
+                format_num(p0[1]),
+                format_num(p1[0]),
+                format_num(p1[1]),
+                hex_rgb(*stroke),
+                format_num(*stroke_width),
+                dash_attr(*style),
+            );
+        }
+        SceneGraphic::Polyline {
+            id,
+            layer,
+            points,
+            closed,
+            stroke,
+            fill,
+            stroke_width,
+            style,
+            ..
+        } => {
+            let mut path_data = String::new();
+            for (idx, pt) in points.iter().enumerate() {
+                let cmd = if idx == 0 { 'M' } else { 'L' };
+                let _ = write!(
+                    path_data,
+                    "{cmd} {} {} ",
+                    format_num(pt[0]),
+                    format_num(pt[1])
+                );
+            }
+            if *closed {
+                path_data.push('Z');
+            }
+            let path_data = path_data.trim_end();
+            let fill_attr = fill.map_or_else(|| String::from("none"), hex_rgb);
+            let _ = writeln!(
+                out,
+                "    <path data-sculta-id=\"{}\" data-layer=\"{}\" d=\"{path_data}\" fill=\"{fill_attr}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"{}/>",
+                escape_xml(id),
+                escape_xml(layer),
+                hex_rgb(*stroke),
+                format_num(*stroke_width),
+                dash_attr(*style),
+            );
+        }
+        SceneGraphic::Arc {
+            id,
+            layer,
+            center,
+            radius,
+            start_deg,
+            end_deg,
+            ccw,
+            stroke,
+            stroke_width,
+            style,
+            ..
+        } => {
+            if is_full_circle_arc(*start_deg, *end_deg, *ccw) {
+                let _ = writeln!(
+                    out,
+                    "    <circle data-sculta-id=\"{}\" data-layer=\"{}\" cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"{}/>",
+                    escape_xml(id),
+                    escape_xml(layer),
+                    format_num(center[0]),
+                    format_num(center[1]),
+                    format_num(*radius),
+                    hex_rgb(*stroke),
+                    format_num(*stroke_width),
+                    dash_attr(*style),
+                );
+                return;
+            }
+            let s_rad = start_deg.to_radians();
+            let e_rad = end_deg.to_radians();
+            let sx = center[0] + radius * s_rad.cos();
+            let sy = center[1] + radius * s_rad.sin();
+            let ex = center[0] + radius * e_rad.cos();
+            let ey = center[1] + radius * e_rad.sin();
+            let span = arc_sweep_deg(*start_deg, *end_deg, *ccw);
+            let sweep_flag = u8::from(!*ccw);
+            let large_arc = u8::from(span > 180.0);
+            let r_str = format_num(*radius);
+            let d = format!(
+                "M {} {} A {r_str} {r_str} 0 {large_arc} {sweep_flag} {} {}",
+                format_num(sx),
+                format_num(sy),
+                format_num(ex),
+                format_num(ey),
+            );
+            let _ = writeln!(
+                out,
+                "    <path data-sculta-id=\"{}\" data-layer=\"{}\" d=\"{d}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\"{}/>",
+                escape_xml(id),
+                escape_xml(layer),
+                hex_rgb(*stroke),
+                format_num(*stroke_width),
+                dash_attr(*style),
+            );
+        }
+        SceneGraphic::Circle {
+            id,
+            layer,
+            center,
+            radius,
+            stroke,
+            fill,
+            stroke_width,
+            style,
+            ..
+        } => {
+            let fill_attr = fill.map_or_else(|| String::from("none"), hex_rgb);
+            let _ = writeln!(
+                out,
+                "    <circle data-sculta-id=\"{}\" data-layer=\"{}\" cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{fill_attr}\" stroke=\"{}\" stroke-width=\"{}\"{}/>",
+                escape_xml(id),
+                escape_xml(layer),
+                format_num(center[0]),
+                format_num(center[1]),
+                format_num(*radius),
+                hex_rgb(*stroke),
+                format_num(*stroke_width),
+                dash_attr(*style),
+            );
+        }
+        SceneGraphic::Dimension {
+            id,
+            layer,
+            kind,
+            p0,
+            p1,
+            offset,
+            label,
+            stroke,
+            text_color,
+            font_size,
+            stroke_width,
+            ..
+        } => {
+            let Some(geom) = compute_dimension_geometry(*kind, *p0, *p1, *offset) else {
+                return;
+            };
+            let stroke_hex = hex_rgb(*stroke);
+            let text_hex = hex_rgb(*text_color);
+            let ext_sw = format_num((*stroke_width * 0.75).max(0.75));
+            let main_sw = format_num(*stroke_width);
+            let _ = writeln!(
+                out,
+                "    <g data-sculta-id=\"{}\" data-layer=\"{}\" data-role=\"dimension-{}\">",
+                escape_xml(id),
+                escape_xml(layer),
+                kind.as_str(),
+            );
+            if !geom.center_marks.is_empty() {
+                let mut d = String::new();
+                for &(a, b) in &geom.center_marks {
+                    if !d.is_empty() {
+                        d.push(' ');
+                    }
+                    let _ = write!(
+                        d,
+                        "M {} {} L {} {}",
+                        format_num(a[0]),
+                        format_num(a[1]),
+                        format_num(b[0]),
+                        format_num(b[1]),
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "      <path d=\"{d}\" fill=\"none\" stroke=\"{stroke_hex}\" stroke-width=\"{ext_sw}\"/>",
+                );
+            }
+            for &(a, b) in &geom.extension_lines {
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{stroke_hex}\" stroke-width=\"{ext_sw}\"/>",
+                    format_num(a[0]),
+                    format_num(a[1]),
+                    format_num(b[0]),
+                    format_num(b[1]),
+                );
+            }
+            let _ = writeln!(
+                out,
+                "      <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{stroke_hex}\" stroke-width=\"{main_sw}\"/>",
+                format_num(geom.main_line.0[0]),
+                format_num(geom.main_line.0[1]),
+                format_num(geom.main_line.1[0]),
+                format_num(geom.main_line.1[1]),
+            );
+            for wedge in &geom.wedges {
+                write_dim_wedge_polygon(out, wedge, &stroke_hex);
+            }
+            if !label.is_empty() {
+                write_graphic_text_svg(
+                    out,
+                    "      ",
+                    "",
+                    geom.text_pos,
+                    label,
+                    *font_size,
+                    500,
+                    TextAnchor::Middle,
+                    0.0,
+                    mono_attr,
+                    &text_hex,
+                );
+            }
+            let _ = writeln!(out, "    </g>");
+        }
+        SceneGraphic::Text {
+            id,
+            layer,
+            pos,
+            text,
+            font_size,
+            color,
+            anchor,
+            rotation_deg,
+            monospace,
+            ..
+        } => {
+            let family = if *monospace { mono_attr } else { sans_attr };
+            let fill = hex_rgb(*color);
+            let group_attrs = format!(
+                " data-sculta-id=\"{}\" data-layer=\"{}\"",
+                escape_xml(id),
+                escape_xml(layer),
+            );
+            write_graphic_text_svg(
+                out,
+                "    ",
+                &group_attrs,
+                *pos,
+                text,
+                *font_size,
+                400,
+                *anchor,
+                *rotation_deg,
+                family,
+                &fill,
+            );
+        }
+    }
+}
+
 /// Emits a deterministic, self-contained SVG 1.1 representation of `scene` using the
 /// default `IBM Plex Sans` / `JetBrains Mono` family stacks.
 #[must_use]
@@ -392,16 +1149,7 @@ pub(crate) fn render_svg_with_families(
     sans_family: &str,
     mono_family: &str,
 ) -> String {
-    let sans_attr = format!("{}, sans-serif", escape_xml(sans_family));
-    let mono_attr = if mono_family == sans_family {
-        format!("{}, monospace", escape_xml(mono_family))
-    } else {
-        format!(
-            "{}, {}, monospace",
-            escape_xml(mono_family),
-            escape_xml(sans_family)
-        )
-    };
+    let (sans_attr, mono_attr) = font_family_attrs(sans_family, mono_family);
     let tokens = ThemeTokens::for_theme(scene.theme);
     let unit = if scene.units == "pt" { "pt" } else { "px" };
     let safe_w = if scene.width.is_finite() && scene.width > 0.0 {
@@ -421,10 +1169,19 @@ pub(crate) fn render_svg_with_families(
     let arrow_hex = hex_rgb(tokens.edge_stroke);
 
     let mut out = String::with_capacity(2048);
-    let _ = writeln!(
-        out,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_str}{unit}\" height=\"{h_str}{unit}\" viewBox=\"0 0 {w_str} {h_str}\">"
-    );
+    if matches!(scene.units.as_str(), "mm" | "m" | "in") {
+        let _ = writeln!(
+            out,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_str}px\" height=\"{h_str}px\" viewBox=\"0 0 {w_str} {h_str}\" data-sculta-units=\"{}\" data-sculta-unit-scale=\"{}\">",
+            escape_xml(&scene.units),
+            format_scale(scene.world_scale()),
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_str}{unit}\" height=\"{h_str}{unit}\" viewBox=\"0 0 {w_str} {h_str}\">"
+        );
+    }
     let _ = writeln!(out, "  <title>{}</title>", escape_xml(title));
     let _ = writeln!(
         out,
@@ -498,13 +1255,21 @@ pub(crate) fn render_svg_with_families(
 
     // Layer 3: solid nodes & callouts.
     let _ = writeln!(out, "  <g id=\"sculta-layer-nodes\">");
-    for node in nodes_ordered
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Box | NodeKind::Node | NodeKind::Callout))
-    {
+    for node in nodes_ordered.iter().filter(|n| !n.kind.is_container()) {
         render_solid_node_svg(&mut out, node, tokens, &sans_attr, &mono_attr);
     }
     let _ = writeln!(out, "  </g>");
+
+    // Layer 3.5: vector/CAD/architectural graphics (omitted when empty for byte-identical Phase 2.2 SVG).
+    if !scene.graphics.is_empty() {
+        let mut graphics_ordered: Vec<&SceneGraphic> = scene.graphics.iter().collect();
+        graphics_ordered.sort_by(|a, b| a.id().cmp(b.id()));
+        let _ = writeln!(out, "  <g id=\"sculta-layer-graphics\">");
+        for graphic in graphics_ordered {
+            render_graphic_svg(&mut out, graphic, &sans_attr, &mono_attr);
+        }
+        let _ = writeln!(out, "  </g>");
+    }
 
     // Layer 4: labels on top.
     let mut labels_ordered: Vec<_> = scene.labels.iter().collect();
@@ -553,20 +1318,23 @@ pub(crate) fn render_svg_with_families(
     out
 }
 
+fn has_visible_xml_text(s: &str) -> bool {
+    s.chars()
+        .any(|c| is_valid_xml_char(c) && !c.is_whitespace())
+}
+
 fn scene_has_rendered_text(scene: &Scene2D) -> bool {
     scene.nodes.iter().any(|n| {
-        n.label
-            .chars()
-            .any(|c| is_valid_xml_char(c) && !c.is_whitespace())
-            || n.sublabel.as_deref().is_some_and(|s| {
-                s.chars()
-                    .any(|c| is_valid_xml_char(c) && !c.is_whitespace())
-            })
-    }) || scene.labels.iter().any(|l| {
-        l.text
-            .chars()
-            .any(|c| is_valid_xml_char(c) && !c.is_whitespace())
-    })
+        has_visible_xml_text(&n.label) || n.sublabel.as_deref().is_some_and(has_visible_xml_text)
+    }) || scene.labels.iter().any(|l| has_visible_xml_text(&l.text))
+        || scene.graphics.iter().any(|g| match g {
+            SceneGraphic::Dimension { label, .. } => has_visible_xml_text(label),
+            SceneGraphic::Text { text, .. } => has_visible_xml_text(text),
+            SceneGraphic::Line { .. }
+            | SceneGraphic::Polyline { .. }
+            | SceneGraphic::Arc { .. }
+            | SceneGraphic::Circle { .. } => false,
+        })
 }
 
 /// Rasterizes `scene` into an RGBA PNG proof image using only injected `fonts`.
@@ -579,8 +1347,14 @@ pub fn render_png_proof(
 ) -> Result<(Vec<u8>, u32, u32), RenderError> {
     if !is_supported_units(&scene.units) {
         return Err(RenderError::InvalidScene(format!(
-            "unsupported scene units `{}`; expected \"px\" or \"pt\"",
+            "unsupported scene units `{}`; expected one of \"px\", \"pt\", \"mm\", \"m\", or \"in\"",
             scene.units
+        )));
+    }
+    if !unit_scale_is_valid(&scene.units, scene.unit_scale) {
+        return Err(RenderError::InvalidScene(format!(
+            "scene unit_scale {} is invalid for units `{}`",
+            scene.unit_scale, scene.units
         )));
     }
     if !scene.width.is_finite()
@@ -593,20 +1367,46 @@ pub fn render_png_proof(
             scene.width, scene.height
         )));
     }
+    let scale = scene.world_scale();
+    if !(scene.width / scale).is_finite() || !(scene.height / scale).is_finite() {
+        return Err(RenderError::InvalidScene(format!(
+            "projected canvas bounds overflow finite range for {}x{} at unit_scale={}",
+            scene.width, scene.height, scale
+        )));
+    }
+    for node in &scene.nodes {
+        if !node.font_size.is_finite() || node.font_size <= 0.0 {
+            return Err(RenderError::InvalidScene(format!(
+                "invalid font_size on node `{}`",
+                node.id
+            )));
+        }
+    }
+    for label in &scene.labels {
+        if !label.font_size.is_finite() || label.font_size <= 0.0 {
+            return Err(RenderError::InvalidScene(format!(
+                "invalid font_size on label `{}`",
+                label.id
+            )));
+        }
+    }
+    for graphic in &scene.graphics {
+        if let Err(reason) = validate_graphic(graphic) {
+            return Err(RenderError::InvalidScene(format!(
+                "graphic `{}` has {reason}",
+                graphic.id()
+            )));
+        }
+    }
 
     let (opt, svg) = if scene_has_rendered_text(scene) {
         let verified =
             verify_font_registry(fonts).map_err(|e| RenderError::NoUsableFonts(e.to_string()))?;
-        let mut db = usvg::fontdb::Database::new();
-        for font_bytes in verified.slices {
-            db.load_font_data(font_bytes);
-        }
-        db.set_sans_serif_family(&verified.sans_family);
-        db.set_monospace_family(&verified.mono_family);
+        let fontdb = verified.build_usvg_fontdb();
         let svg = render_svg_with_families(scene, &verified.sans_family, &verified.mono_family);
         let opt = usvg::Options {
             font_family: verified.sans_family,
-            fontdb: Arc::new(db),
+            fontdb,
             ..usvg::Options::default()
         };
         (opt, svg)
@@ -659,16 +1459,37 @@ pub fn build_sculta_meta(
 ) -> Result<ScultaMeta, RenderError> {
     if !is_supported_units(&scene.units) {
         return Err(RenderError::InvalidScene(format!(
-            "unsupported scene units `{}`; expected \"px\" or \"pt\"",
+            "unsupported scene units `{}`; expected one of \"px\", \"pt\", \"mm\", \"m\", or \"in\"",
             scene.units
         )));
     }
+    if !unit_scale_is_valid(&scene.units, scene.unit_scale) {
+        return Err(RenderError::InvalidScene(format!(
+            "scene unit_scale {} is invalid for units `{}`",
+            scene.unit_scale, scene.units
+        )));
+    }
+    let scale = scene.world_scale();
     let inner = hard_inner_bounds(scene).ok_or_else(|| {
         RenderError::InvalidScene(format!(
             "canvas dimensions/padding must be finite and leave positive interior area (width={}, height={}, canvas_pad={})",
             scene.width, scene.height, scene.canvas_pad
         ))
     })?;
+
+    let world_w = scene.width / scale;
+    let world_h = scene.height / scale;
+    let safe_bbox = [
+        inner.x0 / scale,
+        inner.y0 / scale,
+        inner.x1 / scale,
+        inner.y1 / scale,
+    ];
+    if !world_w.is_finite() || !world_h.is_finite() || safe_bbox.iter().any(|v| !v.is_finite()) {
+        return Err(RenderError::InvalidScene(format!(
+            "projected canvas or safe-zone bounds overflow finite range at unit_scale={scale}"
+        )));
+    }
 
     for node in &scene.nodes {
         if !rect_is_valid(node.rect) {
@@ -690,15 +1511,39 @@ pub fn build_sculta_meta(
     let tokens = ThemeTokens::for_theme(scene.theme);
     let mut semantic_anchors = BTreeMap::new();
     for node in &scene.nodes {
+        let bbox = [
+            node.rect.x0 / scale,
+            node.rect.y0 / scale,
+            node.rect.x1 / scale,
+            node.rect.y1 / scale,
+        ];
+        let center = [
+            ((node.rect.x0 + node.rect.x1) * 0.5) / scale,
+            ((node.rect.y0 + node.rect.y1) * 0.5) / scale,
+        ];
+        if bbox.iter().any(|v| !v.is_finite()) || center.iter().any(|v| !v.is_finite()) {
+            return Err(RenderError::InvalidScene(format!(
+                "projected anchor bounds overflow finite range on node `{}`",
+                node.id
+            )));
+        }
+        let mut scaled_ports = BTreeMap::new();
+        for (k, &[px, py]) in &node.ports {
+            let sp = [px / scale, py / scale];
+            if !sp[0].is_finite() || !sp[1].is_finite() {
+                return Err(RenderError::InvalidScene(format!(
+                    "projected port `{}.{k}` overflows finite range",
+                    node.id
+                )));
+            }
+            scaled_ports.insert(k.clone(), sp);
+        }
         semantic_anchors.insert(
             node.id.clone(),
             SemanticAnchor {
-                bbox: [node.rect.x0, node.rect.y0, node.rect.x1, node.rect.y1],
-                center: Some([
-                    (node.rect.x0 + node.rect.x1) * 0.5,
-                    (node.rect.y0 + node.rect.y1) * 0.5,
-                ]),
-                ports: node.ports.clone(),
+                bbox,
+                center: Some(center),
+                ports: scaled_ports,
             },
         );
     }
@@ -714,7 +1559,7 @@ pub fn build_sculta_meta(
 
     let safe_zones = vec![SafeZone {
         name: String::from("canvas_inner"),
-        bbox: [inner.x0, inner.y0, inner.x1, inner.y1],
+        bbox: safe_bbox,
     }];
 
     Ok(ScultaMeta {
@@ -728,8 +1573,8 @@ pub fn build_sculta_meta(
         format: format.to_owned(),
         units: scene.units.clone(),
         bounds: Some(BoundsMeta {
-            width: scene.width,
-            height: scene.height,
+            width: world_w,
+            height: world_h,
             intrinsic_px,
         }),
         semantic_anchors,

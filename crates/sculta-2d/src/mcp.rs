@@ -109,9 +109,7 @@ impl McpBackend for Sculta2dMcp {
         vec![
             ToolDef {
                 name: "eval",
-                description: String::from(
-                    "Compile Sculta-Pipe 2D, lint, optionally export (.png returns inline proof).",
-                ),
+                description: String::from("Eval lint .svg/.png/.dxf png inline"),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -127,7 +125,7 @@ impl McpBackend for Sculta2dMcp {
             },
             ToolDef {
                 name: "inspect",
-                description: String::from("Query active scene/lints or lazy topic reference."),
+                description: String::from("Scene or topic"),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -135,14 +133,26 @@ impl McpBackend for Sculta2dMcp {
                         "target": { "type": "string" },
                         "topic": {
                             "type": "string",
-                            "enum": ["grammar", "recipes", "primitives", "themes", "lints", "sidecars"]
+                            "enum": [
+                                "grammar",
+                                "recipes",
+                                "primitives",
+                                "themes",
+                                "lints",
+                                "sidecars",
+                                "pack:figure",
+                                "pack:arch",
+                                "pack:plan",
+                                "pack:cad2d",
+                                "pack:wire"
+                            ]
                         }
                     }
                 }),
             },
             ToolDef {
                 name: "tx",
-                description: String::from("CoW snapshot checkpoint, rollback, undo, or reset."),
+                description: String::from("CoW state"),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -157,9 +167,7 @@ impl McpBackend for Sculta2dMcp {
             },
             ToolDef {
                 name: "export",
-                description: String::from(
-                    "Export clean active scene to .svg/.png + .sculta-meta.json.",
-                ),
+                description: String::from("Export .svg/.png/.dxf"),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -354,6 +362,46 @@ arrow(a.east -> b.west, role="flow", label="send")
             estimated <= SCHEMA_TOKEN_BUDGET,
             "expected <= {SCHEMA_TOKEN_BUDGET}, got {estimated}"
         );
+        assert!(
+            estimated <= 516,
+            "expected <= 516 MCP schema tokens, got {estimated}"
+        );
+
+        let eval_tool = tools
+            .iter()
+            .find(|t| t.name == "eval")
+            .expect("eval tool present");
+        let export_tool = tools
+            .iter()
+            .find(|t| t.name == "export")
+            .expect("export tool present");
+        for (name, desc) in [
+            ("eval", eval_tool.description.as_str()),
+            ("export", export_tool.description.as_str()),
+        ] {
+            assert!(
+                desc.contains(".svg") && desc.contains(".png") && desc.contains(".dxf"),
+                "{name} description must list .svg/.png/.dxf: {desc:?}"
+            );
+        }
+        assert!(
+            eval_tool.description.contains("png inline"),
+            "eval description must preserve PNG inline guidance: {:?}",
+            eval_tool.description
+        );
+
+        let inspect_tool = tools
+            .iter()
+            .find(|t| t.name == "inspect")
+            .expect("inspect tool present");
+        let topic_enum: Vec<&str> = inspect_tool.input_schema["properties"]["topic"]["enum"]
+            .as_array()
+            .expect("topic enum array")
+            .iter()
+            .map(|v| v.as_str().expect("topic string"))
+            .collect();
+        assert_eq!(topic_enum, crate::topics::AVAILABLE_TOPICS);
+        assert_eq!(topic_enum.len(), 11);
     }
 
     #[test]

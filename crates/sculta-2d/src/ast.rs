@@ -1,4 +1,4 @@
-//! AST types for Sculta-Pipe 2D v0.1.
+//! AST types for Sculta-Pipe 2D v0.2.
 
 use sculta_scene2d::SourceSpan;
 use serde::{Deserialize, Serialize};
@@ -17,10 +17,10 @@ pub enum Stmt {
     Directive(Directive),
     /// Named entity declaration (`id = callee(...) | pipe(...) { ... }`).
     Decl(Decl),
-    /// Directed connector statement (`route(...)` or `arrow(...)`).
+    /// Directed connector statement (`route(...)`, `arrow(...)`, `flow(...)`, or `flow_link(...)`).
     Edge(EdgeStmt),
-    /// Anonymous callout statement (`callout(...) | pipe(...)`).
-    Callout(CalloutStmt),
+    /// Bare (anonymous) pack item statement (`callout(...)`, `door(...)`, `poly(...)`, etc.).
+    Item(ItemStmt),
 }
 
 /// File-level directive statement.
@@ -47,8 +47,11 @@ pub struct Decl {
     pub args: Vec<Arg>,
     /// Attached layout pipe constraints.
     pub pipes: Vec<PipeCall>,
-    /// Child statements inside a `zone { ... }` or `group { ... }` block.
+    /// Child statements inside a `{ ... }` container block.
     pub children: Vec<Stmt>,
+    /// Whether a `{ ... }` body block was explicitly written (distinguishes empty `{}` from omitted).
+    #[serde(default)]
+    pub has_body: bool,
     /// Source span covering the entire declaration (including any child block).
     pub span: SourceSpan,
     /// Exact trimmed source snippet.
@@ -68,16 +71,16 @@ pub struct PipeCall {
     pub statement: String,
 }
 
-/// Edge statement (`route(src -> dst, ...)` or `arrow(src -> dst, ...)`).
+/// Edge statement (`route`, `arrow`, `flow`, or `flow_link`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdgeStmt {
-    /// Statement callee (`route` or `arrow`).
+    /// Statement callee (`route`, `arrow`, `flow`, or `flow_link`).
     pub callee: String,
     /// Source node and optional port.
     pub source: Endpoint,
     /// Target node and optional port.
     pub target: Endpoint,
-    /// Optional trailing named arguments (`id`, `label`, `role`, `style`, `bidirectional`).
+    /// Optional trailing named arguments (`id`, `label`, `role`, `style`, `bidirectional`, etc.).
     pub named_args: Vec<Arg>,
     /// Source span covering the edge statement.
     pub span: SourceSpan,
@@ -85,14 +88,16 @@ pub struct EdgeStmt {
     pub statement: String,
 }
 
-/// Bare (anonymous) callout statement with optional pipe constraints.
+/// Bare (anonymous) pack item statement with optional pipe constraints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CalloutStmt {
-    /// Positional and named callout arguments.
+pub struct ItemStmt {
+    /// Item constructor callee (e.g., `callout`, `door`, `window`, `dim`, `poly`, `hole`).
+    pub callee: String,
+    /// Positional and named item arguments.
     pub args: Vec<Arg>,
     /// Attached layout pipe constraints.
     pub pipes: Vec<PipeCall>,
-    /// Source span covering the callout statement and its pipe chain.
+    /// Source span covering the item statement and its pipe chain.
     pub span: SourceSpan,
     /// Exact trimmed source snippet.
     pub statement: String,
@@ -120,7 +125,7 @@ pub struct Arg {
     pub span: SourceSpan,
 }
 
-/// Literal or identifier value in Sculta-Pipe 2D v0.1.
+/// Literal, identifier, endpoint, or list value in Sculta-Pipe 2D v0.2.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     /// String literal value.
@@ -131,6 +136,8 @@ pub enum Value {
     Bool(bool),
     /// Bare identifier value (e.g., node target or port name).
     Ident(String),
+    /// Dotted endpoint reference (`node_id.port`, e.g., `lab.north_wall` or `p.bore_a`).
+    PortRef(Endpoint),
     /// List literal (`[v1, v2, ...]`).
     List(Vec<Value>),
 }

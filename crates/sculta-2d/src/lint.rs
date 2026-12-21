@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
-use sculta_scene2d::{EdgeRole, Scene2D, SceneEdge, SourceProvenance, lint_scene};
+use sculta_scene2d::{
+    EdgeRole, FontRegistry, Scene2D, SceneEdge, SourceProvenance, lint_scene_with_fonts,
+};
 
 use crate::sema::{DanglingEndpoint, ResolvedDiagram};
 use crate::solver::{ConflictStatement, OverflowAxis, OverflowHint};
@@ -399,7 +401,20 @@ pub fn lint_figure_scene(
     overflows: &[OverflowHint],
     edge_crossings: &[(String, usize, SourceProvenance)],
 ) -> Vec<Diagnostic> {
-    let mut diagnostics = lint_scene(scene);
+    lint_figure_scene_with_fonts(diagram, scene, overflows, edge_crossings, None)
+}
+
+/// Runs the complete `figure` pack lint suite over a compiled [`Scene2D`] using optional
+/// caller-supplied `fonts` for exact font-aware graphic bounds (native and WASM).
+#[must_use]
+pub fn lint_figure_scene_with_fonts(
+    diagram: &ResolvedDiagram,
+    scene: &Scene2D,
+    overflows: &[OverflowHint],
+    edge_crossings: &[(String, usize, SourceProvenance)],
+    fonts: Option<&FontRegistry>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = lint_scene_with_fonts(scene, fonts);
     diagnostics.extend(diagnostics_for_overflows(overflows));
     diagnostics.extend(diagnostics_for_dangling_endpoints(
         &diagram.dangling_endpoints,
@@ -422,4 +437,63 @@ pub fn build_lint_report(
     elapsed_ms: Option<u64>,
 ) -> LintReport {
     LintReport::from_diagnostics("sculta-2d", strict, elapsed_ms, diagnostics)
+}
+
+#[cfg(test)]
+mod tests {
+    use sculta_core::lint::{DiagnosticCode, Severity};
+    use sculta_scene2d::{
+        FontRegistry, Scene2D, SceneGraphic, SourceProvenance, TextAnchor, ThemeId,
+    };
+
+    use super::lint_figure_scene_with_fonts;
+    use crate::parser::parse;
+    use crate::sema::analyze;
+
+    fn test_fonts() -> FontRegistry {
+        FontRegistry::from_slices([
+            include_bytes!("../../sculta-scene2d/assets/fonts/IBMPlexSans-Regular.otf").as_slice(),
+            include_bytes!("../../sculta-scene2d/assets/fonts/IBMPlexSans-SemiBold.otf").as_slice(),
+            include_bytes!("../../sculta-scene2d/assets/fonts/JetBrainsMono-Regular.ttf")
+                .as_slice(),
+        ])
+    }
+
+    #[test]
+    fn lint_figure_scene_with_fonts_forwards_injected_fonts_for_graphic_bounds() {
+        let diag = analyze(&parse(r#"pack("figure")"#).expect("parse")).expect("sema");
+        let fonts = test_fonts();
+        let scene = Scene2D {
+            units: String::from("px"),
+            unit_scale: 1.0,
+            width: 100.0,
+            height: 100.0,
+            canvas_pad: 0.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            labels: Vec::new(),
+            graphics: vec![SceneGraphic::Text {
+                id: String::from("g_txt"),
+                layer: String::from("NOTES"),
+                pos: [95.0, 50.0],
+                text: String::from("MACHINE"),
+                font_size: 12.0,
+                color: [15, 23, 42],
+                anchor: TextAnchor::Start,
+                rotation_deg: 0.0,
+                monospace: false,
+                provenance: SourceProvenance::default(),
+            }],
+        };
+
+        let diags = lint_figure_scene_with_fonts(&diag, &scene, &[], &[], Some(&fonts));
+        assert!(
+            diags.iter().any(|d| d.code == DiagnosticCode::Clipping
+                && d.severity == Severity::Error
+                && d.target.as_deref() == Some("g_txt")),
+            "expected CLIPPING for overflowing graphic text with injected fonts, got: {diags:?}"
+        );
+    }
 }
