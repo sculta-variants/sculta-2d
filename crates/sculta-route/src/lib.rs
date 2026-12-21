@@ -372,18 +372,66 @@ pub fn segments_properly_cross(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f6
 #[must_use]
 pub fn count_crossings(edges: &[Vec<[f64; 2]>]) -> Vec<usize> {
     let mut counts = vec![0usize; edges.len()];
+    if edges.len() < 2 {
+        return counts;
+    }
+
+    let edge_bounds: Vec<Option<[f64; 4]>> = edges
+        .iter()
+        .map(|edge| {
+            if edge.len() < 2 {
+                return None;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &pt in edge {
+                if is_finite_point(pt) {
+                    min_x = min_x.min(pt[0]);
+                    min_y = min_y.min(pt[1]);
+                    max_x = max_x.max(pt[0]);
+                    max_y = max_y.max(pt[1]);
+                }
+            }
+            if min_x.is_finite() {
+                Some([min_x, min_y, max_x, max_y])
+            } else {
+                None
+            }
+        })
+        .collect();
+
     for i in 0..edges.len() {
-        let edge_a = &edges[i];
-        if edge_a.len() < 2 {
+        let Some(ba) = edge_bounds[i] else {
             continue;
-        }
+        };
+        let edge_a = &edges[i];
         for j in (i + 1)..edges.len() {
-            let edge_b = &edges[j];
-            if edge_b.len() < 2 {
+            let Some(bb) = edge_bounds[j] else {
+                continue;
+            };
+            if ba[2] < bb[0] - EPS
+                || bb[2] < ba[0] - EPS
+                || ba[3] < bb[1] - EPS
+                || bb[3] < ba[1] - EPS
+            {
                 continue;
             }
+            let edge_b = &edges[j];
             for seg_a in edge_a.windows(2) {
+                let ax0 = seg_a[0][0].min(seg_a[1][0]);
+                let ax1 = seg_a[0][0].max(seg_a[1][0]);
+                let ay0 = seg_a[0][1].min(seg_a[1][1]);
+                let ay1 = seg_a[0][1].max(seg_a[1][1]);
                 for seg_b in edge_b.windows(2) {
+                    let bx0 = seg_b[0][0].min(seg_b[1][0]);
+                    let bx1 = seg_b[0][0].max(seg_b[1][0]);
+                    let by0 = seg_b[0][1].min(seg_b[1][1]);
+                    let by1 = seg_b[0][1].max(seg_b[1][1]);
+                    if ax1 < bx0 - EPS || bx1 < ax0 - EPS || ay1 < by0 - EPS || by1 < ay0 - EPS {
+                        continue;
+                    }
                     if segments_properly_cross(seg_a[0], seg_a[1], seg_b[0], seg_b[1]) {
                         counts[i] += 1;
                         counts[j] += 1;

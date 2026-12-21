@@ -64,7 +64,8 @@ impl LayeredSugiyamaSeeder {
             if let (Some(&u), Some(&v)) = (id_to_idx.get(src.as_str()), id_to_idx.get(dst.as_str()))
                 && u != v
             {
-                *raw_edges.entry((u, v)).or_insert(0) += 1;
+                let entry = raw_edges.entry((u, v)).or_insert(0);
+                *entry = entry.saturating_add(1);
             }
         }
 
@@ -157,17 +158,20 @@ fn break_cycles_dfs(
                 *edge_pos += 1;
                 match state[v] {
                     0 => {
-                        *dag_edges.entry((u_idx, v)).or_insert(0) += w;
+                        let entry = dag_edges.entry((u_idx, v)).or_insert(0);
+                        *entry = entry.saturating_add(w);
                         state[v] = 1;
                         stack.push((v, 0));
                     }
                     1 => {
                         // Back-edge: reverse `(u_idx, v)` to `(v, u_idx)`.
-                        *dag_edges.entry((v, u_idx)).or_insert(0) += w;
+                        let entry = dag_edges.entry((v, u_idx)).or_insert(0);
+                        *entry = entry.saturating_add(w);
                     }
                     _ => {
                         // Forward or cross edge: already strictly decreasing finish time.
-                        *dag_edges.entry((u_idx, v)).or_insert(0) += w;
+                        let entry = dag_edges.entry((u_idx, v)).or_insert(0);
+                        *entry = entry.saturating_add(w);
                     }
                 }
             } else {
@@ -380,8 +384,8 @@ fn sort_layer_by_barycenter(layer: &mut [usize], neighbors: &[Vec<(usize, usize)
             let mut num = 0u128;
             let mut den = 0u128;
             for &(nbr, w) in &neighbors[node] {
-                num += (pos[nbr] as u128) * (w as u128);
-                den += w as u128;
+                num = num.saturating_add((pos[nbr] as u128).saturating_mul(w as u128));
+                den = den.saturating_add(w as u128);
             }
             if den == 0 {
                 // Keep unattached nodes anchored at their previous position.
@@ -393,8 +397,8 @@ fn sort_layer_by_barycenter(layer: &mut [usize], neighbors: &[Vec<(usize, usize)
         .collect();
 
     entries.sort_by(|a, b| {
-        let lhs = a.2 * b.3;
-        let rhs = b.2 * a.3;
+        let lhs = a.2.saturating_mul(b.3);
+        let rhs = b.2.saturating_mul(a.3);
         lhs.cmp(&rhs)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.0.cmp(&b.0))
@@ -421,9 +425,9 @@ fn transpose_layer_adjacent(
         let u = layer[i];
         let v = layer[i + 1];
         let current = pair_crossings(u, v, &up[u], &up[v], pos)
-            + pair_crossings(u, v, &down[u], &down[v], pos);
+            .saturating_add(pair_crossings(u, v, &down[u], &down[v], pos));
         let swapped = pair_crossings(v, u, &up[v], &up[u], pos)
-            + pair_crossings(v, u, &down[v], &down[u], pos);
+            .saturating_add(pair_crossings(v, u, &down[v], &down[u], pos));
         if swapped < current {
             layer.swap(i, i + 1);
             pos[v] = i;
@@ -446,7 +450,7 @@ fn pair_crossings(
         let lp = pos[ln];
         for &(rn, rw) in right_nbrs {
             if lp > pos[rn] {
-                crossings += lw * rw;
+                crossings = crossings.saturating_add(lw.saturating_mul(rw));
             }
         }
     }
@@ -457,7 +461,12 @@ fn pair_crossings(
 fn total_crossings(layers: &[Vec<usize>], down: &[Vec<(usize, usize)>], pos: &[usize]) -> usize {
     let mut total = 0usize;
     for r in 0..layers.len().saturating_sub(1) {
-        total += bipartite_crossings(&layers[r], layers[r + 1].len(), down, pos);
+        total = total.saturating_add(bipartite_crossings(
+            &layers[r],
+            layers[r + 1].len(),
+            down,
+            pos,
+        ));
     }
     total
 }
@@ -502,12 +511,12 @@ fn bipartite_crossings(
             let w = edges[j].2;
             let le_count = bit_prefix_sum(&bit, v_pos + 1);
             let gt_count = total_inserted.saturating_sub(le_count);
-            crossings += gt_count * w;
+            crossings = crossings.saturating_add(gt_count.saturating_mul(w));
             j += 1;
         }
         for &(_, v_pos, w) in &edges[i..j] {
             bit_add(&mut bit, v_pos + 1, w);
-            total_inserted += w;
+            total_inserted = total_inserted.saturating_add(w);
         }
         i = j;
     }
@@ -517,7 +526,7 @@ fn bipartite_crossings(
 
 fn bit_add(bit: &mut [usize], mut idx: usize, delta: usize) {
     while idx < bit.len() {
-        bit[idx] += delta;
+        bit[idx] = bit[idx].saturating_add(delta);
         idx += idx & idx.wrapping_neg();
     }
 }
@@ -525,7 +534,7 @@ fn bit_add(bit: &mut [usize], mut idx: usize, delta: usize) {
 fn bit_prefix_sum(bit: &[usize], mut idx: usize) -> usize {
     let mut sum = 0usize;
     while idx > 0 {
-        sum += bit[idx];
+        sum = sum.saturating_add(bit[idx]);
         idx &= idx - 1;
     }
     sum
@@ -757,5 +766,26 @@ mod tests {
         assert_eq!(layers["a"].0, 0);
         assert_eq!(layers["b"].0, 1);
         assert_eq!(layers["c"].0, 2);
+    }
+
+    #[test]
+    fn crossing_counts_saturate_without_overflow() {
+        use crate::sugiyama::{bipartite_crossings, pair_crossings, total_crossings};
+
+        let pos = [0usize, 1, 0, 1];
+        let p = pair_crossings(0, 1, &[(3, usize::MAX)], &[(2, usize::MAX)], &pos);
+        assert_eq!(p, usize::MAX);
+
+        let down = vec![
+            vec![(3, usize::MAX)],
+            vec![(2, usize::MAX)],
+            Vec::new(),
+            Vec::new(),
+        ];
+        let b = bipartite_crossings(&[0, 1], 2, &down, &pos);
+        assert_eq!(b, usize::MAX);
+
+        let layers = vec![vec![0, 1], vec![2, 3]];
+        assert_eq!(total_crossings(&layers, &down, &pos), usize::MAX);
     }
 }

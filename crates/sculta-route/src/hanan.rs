@@ -24,8 +24,12 @@ const GRID_DEDUP_TOL: f64 = 1e-3;
 const COST_SCALE: f64 = 1000.0;
 /// Maximum quantized cost value safe against `g + h` addition overflow.
 const MAX_QUANTIZED_COST: f64 = (u64::MAX / 4) as f64;
-/// Maximum extra obstacle-skirt parallel rails per obstacle when buses are present.
-const MAX_OBSTACLE_BUS_SKIRTS: usize = 3;
+/// Maximum coordinate span for exact zero-float shifted integer Manhattan lookups.
+const MAX_INT_GRID_SPAN: f64 = 1e12;
+/// Minimum local search window padding around edge bounding box in Pass 1.
+const PASS1_MIN_WINDOW_MARGIN: f64 = 160.0;
+/// Proportional local search window padding (`0.35 * manhattan`) in Pass 1.
+const PASS1_WINDOW_RATIO: f64 = 0.35;
 
 /// Configuration parameters specific to [`HananAStarRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -87,7 +91,10 @@ impl EdgeRouter for HananAStarRouter {
         let mut penalties = DynamicPenaltyMap::new(grid.nx(), grid.ny());
         let mut scratch = AStarScratch::new(grid.nx(), grid.ny());
 
-        // Deterministic routing order: `(is_same_pair_bus, quantized_manhattan, id, orig_idx)`.
+        // Deterministic routing order:
+        // `(is_same_pair_bus, quantized_manhattan, bus_abs_lane_q, id, orig_idx)`.
+        // Routing inner bus lanes before outer lanes keeps concentric multi-lane detours nested
+        // without crossing or boxing out outer fan-out jogs.
         let mut order: Vec<usize> = (0..requests.len()).collect();
         order.sort_by(|&a, &b| {
             let pa = &prepared[a];
@@ -95,6 +102,7 @@ impl EdgeRouter for HananAStarRouter {
             pa.is_same_pair_bus
                 .cmp(&pb.is_same_pair_bus)
                 .then_with(|| pa.manhattan_q.cmp(&pb.manhattan_q))
+                .then_with(|| pa.bus_abs_lane_q.cmp(&pb.bus_abs_lane_q))
                 .then_with(|| requests[a].id.cmp(&requests[b].id))
                 .then_with(|| a.cmp(&b))
         });
@@ -106,6 +114,17 @@ impl EdgeRouter for HananAStarRouter {
             crowding: quantize_cost(crowding_penalty),
             max_expansions,
         };
+
+        // Pre-reserve all pre-A* parallel bus fan-out jogs so earlier-routed edges never route
+        // collinearly through a later-routed bus sibling's fixed prefix/suffix jog.
+        for prep in &prepared {
+            if prep.has_s_fan && !points_close(prep.s_branch, prep.s_fan) {
+                penalties.record_reserved_jog(&grid, prep.s_branch, prep.s_fan, &weights);
+            }
+            if prep.has_t_fan && !points_close(prep.t_branch, prep.t_fan) {
+                penalties.record_reserved_jog(&grid, prep.t_branch, prep.t_fan, &weights);
+            }
+        }
 
         let mut polylines: Vec<Vec<[f64; 2]>> = vec![Vec::new(); requests.len()];
         let fallback_router = OrthogonalStubRouter;
@@ -119,17 +138,16 @@ impl EdgeRouter for HananAStarRouter {
             } else if points_close(prep.p_src, prep.p_dst) {
                 vec![prep.p_src]
             } else {
-                route_single_edge(
+                let ctx = AStarContext {
                     req,
                     prep,
-                    &indexed_obs,
-                    &grid,
-                    &obs_map,
-                    &penalties,
-                    &weights,
-                    &mut scratch,
-                )
-                .unwrap_or_else(|| {
+                    obstacles: &indexed_obs,
+                    grid: &grid,
+                    obs_map: &obs_map,
+                    penalties: &penalties,
+                    weights: &weights,
+                };
+                route_single_edge(&ctx, &mut scratch).unwrap_or_else(|| {
                     let fb = fallback_router.route_all(&[], std::slice::from_ref(req), cfg);
                     fb.into_iter()
                         .next()
@@ -214,9 +232,14 @@ struct PreparedRequest {
     port_flush_blocked: bool,
     /// True when this edge belongs to a multi-edge same-pair bus.
     is_same_pair_bus: bool,
-    /// Extra bus-lane coordinates seeded around this edge's endpoints.
+    /// Quantized distance from the bus centerline (0 = inner lane, larger = outer lane).
+    bus_abs_lane_q: u64,
+    /// Dedicated same-pair bus lane coordinates seeded around this edge's endpoints.
     bus_rail_x: Vec<f64>,
     bus_rail_y: Vec<f64>,
+    /// Secondary fan-out / fan-in rail coordinates for shared ports.
+    fan_rail_x: Vec<f64>,
+    fan_rail_y: Vec<f64>,
     /// Quantized Manhattan distance for deterministic routing order.
     manhattan_q: u64,
 }
@@ -289,8 +312,11 @@ fn prepare_requests(
                 has_t_fan: false,
                 port_flush_blocked: s_flush_blocked || t_flush_blocked,
                 is_same_pair_bus: false,
+                bus_abs_lane_q: 0,
                 bus_rail_x: Vec::new(),
                 bus_rail_y: Vec::new(),
+                fan_rail_x: Vec::new(),
+                fan_rail_y: Vec::new(),
                 manhattan_q: quantize_cost(manhattan),
             }
         })
@@ -363,8 +389,8 @@ fn prepare_requests(
                     p.s_side,
                     off,
                     bus_spacing,
-                    &mut p.bus_rail_x,
-                    &mut p.bus_rail_y,
+                    &mut p.fan_rail_x,
+                    &mut p.fan_rail_y,
                 );
             }
             if requests[idx].target.node_id == node_id
@@ -375,8 +401,8 @@ fn prepare_requests(
                     p.t_side,
                     off,
                     bus_spacing,
-                    &mut p.bus_rail_x,
-                    &mut p.bus_rail_y,
+                    &mut p.fan_rail_x,
+                    &mut p.fan_rail_y,
                 );
             }
         }
@@ -428,14 +454,16 @@ fn prepare_requests(
             // port while inner lanes run slightly farther, preventing vertical/horizontal jog
             // overlap when k >= 4.
             let dist_from_center = lane_delta.abs();
+            p.bus_abs_lane_q = quantize_cost(dist_from_center);
+
             let s_cur_len = hypot(p.s_branch[0] - p.p_src[0], p.s_branch[1] - p.p_src[1]);
             let t_cur_len = hypot(p.t_branch[0] - p.p_dst[0], p.t_branch[1] - p.p_dst[1]);
-            let s_back = if s_cur_len > 4.0 {
+            let s_back = if s_cur_len > 4.0 + EPS {
                 (dist_from_center * (bus_spacing * 0.5)).min(s_cur_len * 0.5)
             } else {
                 0.0
             };
-            let t_back = if t_cur_len > 4.0 {
+            let t_back = if t_cur_len > 4.0 + EPS {
                 (dist_from_center * (bus_spacing * 0.5)).min(t_cur_len * 0.5)
             } else {
                 0.0
@@ -460,45 +488,54 @@ fn prepare_requests(
                 cand_t_branch[1] + t_perp[1] * t_off,
             ];
 
-            // Only apply pre-A* fan-out jog if the jog segment stays free of obstacle raw rects
-            // and free of unrelated obstacle inflated rects.
-            let s_jog_ok = s_off.abs() > EPS
-                && segment_clear_of_obstacles(
-                    cand_s_branch,
-                    cand_s_fan,
-                    obstacles,
-                    &req.source.node_id,
-                    &req.target.node_id,
-                    true,
-                );
-            let t_jog_ok = t_off.abs() > EPS
-                && segment_clear_of_obstacles(
-                    cand_t_branch,
-                    cand_t_fan,
-                    obstacles,
-                    &req.source.node_id,
-                    &req.target.node_id,
-                    true,
-                );
+            // Skip pre-A* perpendicular fan-out jogs when facing ports are too close for
+            // distinct staggered lanes (`gap <= 8.0`, including flush `gap == 0.0`) or when
+            // both fans would collapse onto the same point (preventing 180° zero-width spurs).
+            let facing_too_close = s_cur_len <= 4.0 + EPS
+                || t_cur_len <= 4.0 + EPS
+                || points_close(cand_s_fan, cand_t_fan);
 
-            if s_jog_ok {
-                p.s_branch = cand_s_branch;
-                p.s_fan = cand_s_fan;
-                p.has_s_fan = true;
-            }
-            if t_jog_ok {
-                p.t_branch = cand_t_branch;
-                p.t_fan = cand_t_fan;
-                p.has_t_fan = true;
-            }
+            if !facing_too_close {
+                // Only apply pre-A* fan-out jog if the jog segment stays free of obstacle raw
+                // rects and free of unrelated obstacle inflated rects.
+                let s_jog_ok = s_off.abs() > EPS
+                    && segment_clear_of_obstacles(
+                        cand_s_branch,
+                        cand_s_fan,
+                        obstacles,
+                        &req.source.node_id,
+                        &req.target.node_id,
+                        true,
+                    );
+                let t_jog_ok = t_off.abs() > EPS
+                    && segment_clear_of_obstacles(
+                        cand_t_branch,
+                        cand_t_fan,
+                        obstacles,
+                        &req.source.node_id,
+                        &req.target.node_id,
+                        true,
+                    );
 
-            // Also ensure extra bus lane rails exist for the lane offset even if a jog was
-            // skipped due to nearby clearance.
-            if clearance >= 0.0 {
-                p.bus_rail_x.push(cand_s_fan[0]);
-                p.bus_rail_x.push(cand_t_fan[0]);
-                p.bus_rail_y.push(cand_s_fan[1]);
-                p.bus_rail_y.push(cand_t_fan[1]);
+                if s_jog_ok {
+                    p.s_branch = cand_s_branch;
+                    p.s_fan = cand_s_fan;
+                    p.has_s_fan = true;
+                }
+                if t_jog_ok {
+                    p.t_branch = cand_t_branch;
+                    p.t_fan = cand_t_fan;
+                    p.has_t_fan = true;
+                }
+
+                // Also ensure extra bus lane rails exist for the lane offset even if a jog was
+                // skipped due to nearby clearance.
+                if clearance >= 0.0 {
+                    p.bus_rail_x.push(cand_s_fan[0]);
+                    p.bus_rail_x.push(cand_t_fan[0]);
+                    p.bus_rail_y.push(cand_s_fan[1]);
+                    p.bus_rail_y.push(cand_t_fan[1]);
+                }
             }
         }
     }
@@ -709,9 +746,59 @@ fn ortho_segment_intersects_rect_interior(a: [f64; 2], b: [f64; 2], rect: [f64; 
 struct HananGrid {
     xs: Vec<f64>,
     ys: Vec<f64>,
+    /// Global highway rails spaced for fast corridor traversal (outer, bus, narrow-mid,
+    /// corridor midpoints, and spaced obstacle rails).
+    x_highway: Vec<bool>,
+    y_highway: Vec<bool>,
+    /// Pre-quantized horizontal edge lengths `xs[i + 1] - xs[i]`.
+    dx_q: Vec<u64>,
+    /// Pre-quantized vertical edge lengths `ys[i + 1] - ys[i]`.
+    dy_q: Vec<u64>,
+    /// Pre-quantized shifted x coordinates (`xs[i] - xs[0]`) when span fits in `MAX_INT_GRID_SPAN`.
+    xs_q: Option<Vec<u64>>,
+    /// Pre-quantized shifted y coordinates (`ys[i] - ys[0]`) when span fits in `MAX_INT_GRID_SPAN`.
+    ys_q: Option<Vec<u64>>,
+}
+
+/// Inclusive grid-index search window for Pass-1 local bounded A*.
+#[derive(Debug, Clone, Copy)]
+struct GridWindow {
+    min_gx: usize,
+    max_gx: usize,
+    min_gy: usize,
+    max_gy: usize,
 }
 
 impl HananGrid {
+    fn from_axes_with_highways(
+        xs: Vec<f64>,
+        ys: Vec<f64>,
+        x_highway: Vec<bool>,
+        y_highway: Vec<bool>,
+    ) -> Self {
+        let dx_q: Vec<u64> = xs.windows(2).map(|w| quantize_cost(w[1] - w[0])).collect();
+        let dy_q: Vec<u64> = ys.windows(2).map(|w| quantize_cost(w[1] - w[0])).collect();
+        let xs_q = build_shifted_quantized_axis(&xs);
+        let ys_q = build_shifted_quantized_axis(&ys);
+        Self {
+            xs,
+            ys,
+            x_highway,
+            y_highway,
+            dx_q,
+            dy_q,
+            xs_q,
+            ys_q,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_axes(xs: Vec<f64>, ys: Vec<f64>) -> Self {
+        let xh = vec![true; xs.len()];
+        let yh = vec![true; ys.len()];
+        Self::from_axes_with_highways(xs, ys, xh, yh)
+    }
+
     fn nx(&self) -> usize {
         self.xs.len()
     }
@@ -727,6 +814,80 @@ impl HananGrid {
     fn find_y(&self, y: f64) -> Option<usize> {
         find_coord(&self.ys, y)
     }
+
+    #[inline]
+    fn manhattan_q(&self, gx: usize, gy: usize, goal_gx: usize, goal_gy: usize) -> u64 {
+        let dx = if let Some(ref xq) = self.xs_q {
+            xq[gx].abs_diff(xq[goal_gx])
+        } else {
+            quantize_cost((self.xs[gx] - self.xs[goal_gx]).abs())
+        };
+        let dy = if let Some(ref yq) = self.ys_q {
+            yq[gy].abs_diff(yq[goal_gy])
+        } else {
+            quantize_cost((self.ys[gy] - self.ys[goal_gy]).abs())
+        };
+        dx.saturating_add(dy)
+    }
+
+    fn window_for_points(
+        &self,
+        start_pt: [f64; 2],
+        end_pt: [f64; 2],
+        start_cell: (usize, usize),
+        goal_cell: (usize, usize),
+        margin: f64,
+    ) -> GridWindow {
+        let (start_gx, start_gy) = start_cell;
+        let (goal_gx, goal_gy) = goal_cell;
+        let x_lo = start_pt[0].min(end_pt[0]) - margin;
+        let x_hi = start_pt[0].max(end_pt[0]) + margin;
+        let y_lo = start_pt[1].min(end_pt[1]) - margin;
+        let y_hi = start_pt[1].max(end_pt[1]) + margin;
+
+        let min_gx = self
+            .xs
+            .partition_point(|&x| x < x_lo - GRID_DEDUP_TOL)
+            .min(start_gx)
+            .min(goal_gx);
+        let max_gx = self
+            .xs
+            .partition_point(|&x| x <= x_hi + GRID_DEDUP_TOL)
+            .saturating_sub(1)
+            .max(start_gx)
+            .max(goal_gx)
+            .min(self.xs.len().saturating_sub(1));
+
+        let min_gy = self
+            .ys
+            .partition_point(|&y| y < y_lo - GRID_DEDUP_TOL)
+            .min(start_gy)
+            .min(goal_gy);
+        let max_gy = self
+            .ys
+            .partition_point(|&y| y <= y_hi + GRID_DEDUP_TOL)
+            .saturating_sub(1)
+            .max(start_gy)
+            .max(goal_gy)
+            .min(self.ys.len().saturating_sub(1));
+
+        GridWindow {
+            min_gx,
+            max_gx,
+            min_gy,
+            max_gy,
+        }
+    }
+}
+
+fn build_shifted_quantized_axis(axis: &[f64]) -> Option<Vec<u64>> {
+    let first = *axis.first()?;
+    let last = *axis.last()?;
+    let span = last - first;
+    if !first.is_finite() || !last.is_finite() || !span.is_finite() || span > MAX_INT_GRID_SPAN {
+        return None;
+    }
+    Some(axis.iter().map(|&v| quantize_cost(v - first)).collect())
 }
 
 fn find_coord(sorted: &[f64], target: f64) -> Option<usize> {
@@ -745,6 +906,10 @@ fn find_coord(sorted: &[f64], target: f64) -> Option<usize> {
         }
     }
     best.map(|(i, _)| i)
+}
+
+fn rects_intersect_inclusive(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[2] >= b[0] - EPS && b[2] >= a[0] - EPS && a[3] >= b[1] - EPS && b[3] >= a[1] - EPS
 }
 
 fn build_hanan_grid(
@@ -770,70 +935,94 @@ fn build_hanan_grid(
         }
     };
 
-    let mut tier0_x: Vec<f64> = Vec::new();
-    let mut tier0_y: Vec<f64> = Vec::new();
-    let mut tier1_x: Vec<f64> = Vec::new();
-    let mut tier1_y: Vec<f64> = Vec::new();
-    let mut tier2_x: Vec<f64> = Vec::new();
-    let mut tier2_y: Vec<f64> = Vec::new();
+    let mut inflated_x: Vec<f64> = Vec::with_capacity(obstacles.len() * 2);
+    let mut inflated_y: Vec<f64> = Vec::with_capacity(obstacles.len() * 2);
+    let mut port_x: Vec<f64> = Vec::with_capacity(prepared.len() * 2);
+    let mut port_y: Vec<f64> = Vec::with_capacity(prepared.len() * 2);
+    let mut bus_x: Vec<f64> = Vec::new();
+    let mut bus_y: Vec<f64> = Vec::new();
+    let mut narrow_mid_x: Vec<f64> = Vec::new();
+    let mut narrow_mid_y: Vec<f64> = Vec::new();
+    let mut mid_x: Vec<f64> = Vec::new();
+    let mut mid_y: Vec<f64> = Vec::new();
 
-    let has_any_bus = prepared.iter().any(|p| p.is_same_pair_bus);
+    // Bounding boxes of actual parallel same-pair buses so obstacle skirts are emitted ONLY on
+    // obstacles adjacent to a real bus (at most 1 skirt per side).
+    let bus_pad = clearance + stub_len + bus_spacing * 3.0;
+    let bus_bboxes: Vec<[f64; 4]> = prepared
+        .iter()
+        .filter(|p| p.is_same_pair_bus)
+        .map(|p| {
+            [
+                p.p_src[0].min(p.p_dst[0]) - bus_pad,
+                p.p_src[1].min(p.p_dst[1]) - bus_pad,
+                p.p_src[0].max(p.p_dst[0]) + bus_pad,
+                p.p_src[1].max(p.p_dst[1]) + bus_pad,
+            ]
+        })
+        .collect();
+    let has_any_bus = !bus_bboxes.is_empty();
 
     for obs in obstacles {
         update_bounds(obs.inflated[0], obs.inflated[1]);
         update_bounds(obs.inflated[2], obs.inflated[3]);
 
-        // Tier 1: inflated obstacle rails (always prioritized).
-        tier1_x.push(obs.inflated[0]);
-        tier1_x.push(obs.inflated[2]);
-        tier1_y.push(obs.inflated[1]);
-        tier1_y.push(obs.inflated[3]);
+        // Tier-0 priority obstacle inflated rails.
+        inflated_x.push(obs.inflated[0]);
+        inflated_x.push(obs.inflated[2]);
+        inflated_y.push(obs.inflated[1]);
+        inflated_y.push(obs.inflated[3]);
 
-        // Tier 2: raw obstacle bounds (for tight corridors when inflated boxes touch/overlap).
-        tier2_x.push(obs.raw[0]);
-        tier2_x.push(obs.raw[2]);
-        tier2_y.push(obs.raw[1]);
-        tier2_y.push(obs.raw[3]);
-
-        // Extra parallel skirt rails around obstacles when parallel buses exist.
-        if has_any_bus && bus_spacing > EPS {
-            for k in 1..=MAX_OBSTACLE_BUS_SKIRTS {
-                let d = (k as f64) * bus_spacing;
-                tier2_x.push(obs.inflated[0] - d);
-                tier2_x.push(obs.inflated[2] + d);
-                tier2_y.push(obs.inflated[1] - d);
-                tier2_y.push(obs.inflated[3] + d);
-            }
+        // Emit at most 1 parallel skirt rail ONLY around obstacles adjacent to actual buses.
+        if has_any_bus
+            && bus_spacing > EPS
+            && bus_bboxes
+                .iter()
+                .any(|&bb| rects_intersect_inclusive(obs.inflated, bb))
+        {
+            bus_x.push(obs.inflated[0] - bus_spacing);
+            bus_x.push(obs.inflated[2] + bus_spacing);
+            bus_y.push(obs.inflated[1] - bus_spacing);
+            bus_y.push(obs.inflated[3] + bus_spacing);
         }
     }
 
     for prep in prepared {
-        for pt in [
-            prep.p_src,
-            prep.p_dst,
-            prep.s_branch,
-            prep.t_branch,
-            prep.s_fan,
-            prep.t_fan,
-        ] {
+        for pt in [prep.p_src, prep.p_dst, prep.s_fan, prep.t_fan] {
             update_bounds(pt[0], pt[1]);
-            tier0_x.push(pt[0]);
-            tier0_y.push(pt[1]);
         }
-        // Midpoints between facing stubs help Z-routes center cleanly in free corridors.
-        tier2_x.push(0.5 * (prep.s_fan[0] + prep.t_fan[0]));
-        tier2_y.push(0.5 * (prep.s_fan[1] + prep.t_fan[1]));
+        // Only A* start/goal points (`s_fan`, `t_fan`) need exact grid anchor slots.
+        port_x.push(prep.s_fan[0]);
+        port_x.push(prep.t_fan[0]);
+        port_y.push(prep.s_fan[1]);
+        port_y.push(prep.t_fan[1]);
+
+        // Midpoints between facing stubs help Z-routes center cleanly when far from existing rails.
+        mid_x.push(0.5 * (prep.s_fan[0] + prep.t_fan[0]));
+        mid_y.push(0.5 * (prep.s_fan[1] + prep.t_fan[1]));
 
         for &bx in &prep.bus_rail_x {
             if bx.is_finite() {
                 update_bounds(bx, prep.p_src[1]);
-                tier1_x.push(bx);
+                bus_x.push(bx);
             }
         }
         for &by in &prep.bus_rail_y {
             if by.is_finite() {
                 update_bounds(prep.p_src[0], by);
-                tier1_y.push(by);
+                bus_y.push(by);
+            }
+        }
+        for &fx in &prep.fan_rail_x {
+            if fx.is_finite() {
+                update_bounds(fx, prep.p_src[1]);
+                mid_x.push(fx);
+            }
+        }
+        for &fy in &prep.fan_rail_y {
+            if fy.is_finite() {
+                update_bounds(prep.p_src[0], fy);
+                mid_y.push(fy);
             }
         }
     }
@@ -847,32 +1036,97 @@ fn build_hanan_grid(
         max_y = 0.0;
     }
 
-    // Outer perimeter escape rails (Tier 0 — always retained).
+    // Outer perimeter escape rails (always retained).
     let outer_pad = clearance + stub_len.max(MIN_WRAP_DETOUR);
     let outer_x0 = min_x - outer_pad;
     let outer_x1 = max_x + outer_pad;
     let outer_y0 = min_y - outer_pad;
     let outer_y1 = max_y + outer_pad;
-    tier0_x.push(outer_x0);
-    tier0_x.push(outer_x1);
-    tier0_y.push(outer_y0);
-    tier0_y.push(outer_y1);
 
     if has_any_bus && bus_spacing > EPS {
-        tier1_x.push(outer_x0 - bus_spacing);
-        tier1_x.push(outer_x1 + bus_spacing);
-        tier1_y.push(outer_y0 - bus_spacing);
-        tier1_y.push(outer_y1 + bus_spacing);
+        bus_x.push(outer_x0 - bus_spacing);
+        bus_x.push(outer_x1 + bus_spacing);
+        bus_y.push(outer_y0 - bus_spacing);
+        bus_y.push(outer_y1 + bus_spacing);
     }
 
-    // Inter-obstacle corridor midpoints (both inflated and raw gaps).
-    add_corridor_midpoints(obstacles, true, &mut tier2_x, &mut tier2_y);
-    add_corridor_midpoints(obstacles, false, &mut tier2_x, &mut tier2_y);
+    // Narrow-corridor raw midpoints (only where inflated rects touch/overlap but raw gap > 0).
+    add_narrow_corridor_midpoints(obstacles, &mut narrow_mid_x, &mut narrow_mid_y);
+    // General inter-obstacle corridor midpoints (filtered by `clearance` in finalize).
+    add_corridor_midpoints(obstacles, true, &mut mid_x, &mut mid_y);
 
-    let xs = finalize_axis_coords(tier0_x, tier1_x, tier2_x, outer_x0, outer_x1);
-    let ys = finalize_axis_coords(tier0_y, tier1_y, tier2_y, outer_y0, outer_y1);
+    let min_mid_spacing = clearance.max(1.0);
+    let (xs, x_highway) = finalize_axis_coords(
+        outer_x0,
+        outer_x1,
+        inflated_x,
+        port_x,
+        bus_x,
+        narrow_mid_x,
+        mid_x,
+        min_mid_spacing,
+    );
+    let (ys, y_highway) = finalize_axis_coords(
+        outer_y0,
+        outer_y1,
+        inflated_y,
+        port_y,
+        bus_y,
+        narrow_mid_y,
+        mid_y,
+        min_mid_spacing,
+    );
 
-    HananGrid { xs, ys }
+    HananGrid::from_axes_with_highways(xs, ys, x_highway, y_highway)
+}
+
+fn add_narrow_corridor_midpoints(
+    obstacles: &[IndexedObstacle<'_>],
+    out_x: &mut Vec<f64>,
+    out_y: &mut Vec<f64>,
+) {
+    if obstacles.len() < 2 {
+        return;
+    }
+
+    // Sort by raw left/top and emit midpoint only when raw gap exists while inflated bounds overlap.
+    let mut x_obs: Vec<(f64, f64, f64, f64)> = obstacles
+        .iter()
+        .map(|o| (o.raw[0], o.raw[2], o.inflated[0], o.inflated[2]))
+        .collect();
+    x_obs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut cur_raw_r = x_obs[0].1;
+    let mut cur_inf_r = x_obs[0].3;
+    for &(raw_l, raw_r, inf_l, inf_r) in &x_obs[1..] {
+        if raw_l > cur_raw_r + GRID_DEDUP_TOL && inf_l <= cur_inf_r + GRID_DEDUP_TOL {
+            out_x.push(0.5 * (cur_raw_r + raw_l));
+        }
+        if raw_r > cur_raw_r {
+            cur_raw_r = raw_r;
+            cur_inf_r = cur_inf_r.max(inf_r);
+        } else {
+            cur_inf_r = cur_inf_r.max(inf_r);
+        }
+    }
+
+    let mut y_obs: Vec<(f64, f64, f64, f64)> = obstacles
+        .iter()
+        .map(|o| (o.raw[1], o.raw[3], o.inflated[1], o.inflated[3]))
+        .collect();
+    y_obs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut cur_raw_b = y_obs[0].1;
+    let mut cur_inf_b = y_obs[0].3;
+    for &(raw_t, raw_b, inf_t, inf_b) in &y_obs[1..] {
+        if raw_t > cur_raw_b + GRID_DEDUP_TOL && inf_t <= cur_inf_b + GRID_DEDUP_TOL {
+            out_y.push(0.5 * (cur_raw_b + raw_t));
+        }
+        if raw_b > cur_raw_b {
+            cur_raw_b = raw_b;
+            cur_inf_b = cur_inf_b.max(inf_b);
+        } else {
+            cur_inf_b = cur_inf_b.max(inf_b);
+        }
+    }
 }
 
 fn add_corridor_midpoints(
@@ -919,43 +1173,134 @@ fn add_corridor_midpoints(
 }
 
 /// Merges tiered coordinates, deduplicating within [`GRID_DEDUP_TOL`] and capping deterministically
-/// at [`MAX_GRID_AXIS`] while always retaining outer rails and higher-priority tiers first.
+/// at [`MAX_GRID_AXIS`] while ALWAYS reserving slots for outer escape rails, inflated obstacle
+/// rails, AND port anchor rails before thinning.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Axis finalizer consumes owned per-tier coordinate vectors without intermediate structs."
+)]
 fn finalize_axis_coords(
-    tier0: Vec<f64>,
-    tier1: Vec<f64>,
-    tier2: Vec<f64>,
     outer_lo: f64,
     outer_hi: f64,
-) -> Vec<f64> {
-    let mut kept = dedup_sorted_coords(tier0);
-    if kept.len() > MAX_GRID_AXIS {
-        kept = thin_preserving_extremes(&kept, MAX_GRID_AXIS, outer_lo, outer_hi);
-        return kept;
-    }
+    inflated: Vec<f64>,
+    ports: Vec<f64>,
+    bus: Vec<f64>,
+    narrow_mid: Vec<f64>,
+    mid: Vec<f64>,
+    min_mid_spacing: f64,
+) -> (Vec<f64>, Vec<bool>) {
+    let mut kept = dedup_sorted_coords(vec![outer_lo, outer_hi]);
+    // Mandatory global highways: outer escape rails, bus rails, narrow-corridor midpoints,
+    // and admitted corridor midpoints.
+    let mut mandatory_hw = kept.clone();
+    let avail = MAX_GRID_AXIS.saturating_sub(kept.len());
 
-    for extra in [tier1, tier2] {
+    let dedup_inf: Vec<f64> = dedup_sorted_coords(inflated)
+        .into_iter()
+        .filter(|&v| !contains_close_tol(&kept, v, GRID_DEDUP_TOL))
+        .collect();
+    let dedup_ports: Vec<f64> = dedup_sorted_coords(ports)
+        .into_iter()
+        .filter(|&v| {
+            !contains_close_tol(&kept, v, GRID_DEDUP_TOL)
+                && !contains_close_tol(&dedup_inf, v, GRID_DEDUP_TOL)
+        })
+        .collect();
+
+    // Fair slot reservation between inflated obstacle rails and port anchors so neither starves
+    // the other when distinct coordinates exceed `MAX_GRID_AXIS`.
+    let half = avail / 2;
+    let (inf_budget, port_budget) = if dedup_inf.len() + dedup_ports.len() <= avail {
+        (dedup_inf.len(), dedup_ports.len())
+    } else if dedup_inf.len() <= half {
+        (dedup_inf.len(), avail - dedup_inf.len())
+    } else if dedup_ports.len() <= avail - half {
+        (avail - dedup_ports.len(), dedup_ports.len())
+    } else {
+        (half, avail - half)
+    };
+
+    let kept_inf = thin_evenly(&dedup_inf, inf_budget);
+    kept.extend_from_slice(&kept_inf);
+    kept.extend(thin_evenly(&dedup_ports, port_budget));
+    kept = dedup_sorted_coords(kept);
+
+    // Tier-1 secondary: dedicated bus rails and narrow-corridor raw midpoints (all highways).
+    for extra in [bus, narrow_mid] {
         let remaining = MAX_GRID_AXIS.saturating_sub(kept.len());
-        if remaining == 0 {
-            break;
-        }
         let dedup_extra = dedup_sorted_coords(extra);
+        mandatory_hw.extend_from_slice(&dedup_extra);
+        if remaining == 0 {
+            continue;
+        }
         let novel: Vec<f64> = dedup_extra
             .into_iter()
-            .filter(|&v| !contains_close(&kept, v))
+            .filter(|&v| !contains_close_tol(&kept, v, GRID_DEDUP_TOL))
             .collect();
         if novel.len() <= remaining {
             kept.extend(novel);
         } else {
-            let thinned = thin_evenly(&novel, remaining);
-            kept.extend(thinned);
+            kept.extend(thin_evenly(&novel, remaining));
         }
+        kept = dedup_sorted_coords(kept);
+    }
+
+    // Tier-2 optional midpoints: skip any midpoint closer than `min_mid_spacing` (`clearance`)
+    // to an existing rail or to a previously admitted midpoint, preventing dense-grid bloat.
+    let remaining = MAX_GRID_AXIS.saturating_sub(kept.len());
+    if remaining > 0 {
+        let mut spaced_mid: Vec<f64> = Vec::new();
+        for v in dedup_sorted_coords(mid) {
+            if contains_close_tol(&kept, v, min_mid_spacing) {
+                continue;
+            }
+            if let Some(&last) = spaced_mid.last()
+                && (v - last).abs() < min_mid_spacing
+            {
+                continue;
+            }
+            spaced_mid.push(v);
+        }
+        let admitted_mid = if spaced_mid.len() <= remaining {
+            spaced_mid
+        } else {
+            thin_evenly(&spaced_mid, remaining)
+        };
+        mandatory_hw.extend_from_slice(&admitted_mid);
+        kept.extend(admitted_mid);
         kept = dedup_sorted_coords(kept);
     }
 
     if kept.len() > MAX_GRID_AXIS {
         kept = thin_preserving_extremes(&kept, MAX_GRID_AXIS, outer_lo, outer_hi);
     }
-    kept
+
+    // Build global highway mask: all mandatory highways plus spaced inflated obstacle rails
+    // (`>= max(2 * clearance, 20.0)` apart) so jittered columns don't create 16 parallel highways
+    // in one corridor. Exact obstacle faces are always stoppable locally via `ObstacleOccupancy`.
+    mandatory_hw = dedup_sorted_coords(mandatory_hw);
+    let highway_spacing = (min_mid_spacing * 2.0).max(20.0);
+    let mut highway = vec![false; kept.len()];
+    for (i, &v) in kept.iter().enumerate() {
+        if i == 0
+            || i + 1 == kept.len()
+            || contains_close_tol(&mandatory_hw, v, GRID_DEDUP_TOL * 2.0)
+        {
+            highway[i] = true;
+        }
+    }
+    let mut last_hw_coord = f64::NEG_INFINITY;
+    for (i, &v) in kept.iter().enumerate() {
+        if highway[i] {
+            last_hw_coord = v;
+        } else if contains_close_tol(&kept_inf, v, GRID_DEDUP_TOL * 2.0)
+            && (v - last_hw_coord) >= highway_spacing
+        {
+            highway[i] = true;
+            last_hw_coord = v;
+        }
+    }
+    (kept, highway)
 }
 
 fn dedup_sorted_coords(mut coords: Vec<f64>) -> Vec<f64> {
@@ -973,10 +1318,10 @@ fn dedup_sorted_coords(mut coords: Vec<f64>) -> Vec<f64> {
     out
 }
 
-fn contains_close(sorted: &[f64], v: f64) -> bool {
-    let idx = sorted.partition_point(|&x| x < v - GRID_DEDUP_TOL);
-    (idx < sorted.len() && (sorted[idx] - v).abs() <= GRID_DEDUP_TOL)
-        || (idx > 0 && (sorted[idx - 1] - v).abs() <= GRID_DEDUP_TOL)
+fn contains_close_tol(sorted: &[f64], v: f64, tol: f64) -> bool {
+    let idx = sorted.partition_point(|&x| x < v - tol);
+    (idx < sorted.len() && (sorted[idx] - v).abs() <= tol)
+        || (idx > 0 && (sorted[idx - 1] - v).abs() <= tol)
 }
 
 fn thin_evenly(sorted: &[f64], target: usize) -> Vec<f64> {
@@ -1022,17 +1367,28 @@ struct ObstacleOccupancy {
     ny: usize,
     /// Number of obstacles whose inflated interior blocks horizontal edge `(gx..gx+1, gy)`.
     h_inf_count: Vec<u16>,
-    /// Index of the first blocking obstacle (exact when `count == 1`).
+    /// Indices of the first two blocking obstacles (`O(1)` check for `count == 1` and `count == 2`).
     h_inf_first: Vec<u32>,
+    h_inf_second: Vec<u32>,
     /// Number of obstacles whose raw interior blocks horizontal edge `(gx..gx+1, gy)`.
     h_raw_count: Vec<u16>,
     h_raw_first: Vec<u32>,
+    h_raw_second: Vec<u32>,
     /// Number of obstacles whose inflated interior blocks vertical edge `(gx, gy..gy+1)`.
     v_inf_count: Vec<u16>,
     v_inf_first: Vec<u32>,
+    v_inf_second: Vec<u32>,
     /// Number of obstacles whose raw interior blocks vertical edge `(gx, gy..gy+1)`.
     v_raw_count: Vec<u16>,
     v_raw_first: Vec<u32>,
+    v_raw_second: Vec<u32>,
+    /// Per-vertex stop mask for horizontal jumps (`gy * nx + gx`): true on global X highways
+    /// and on every obstacle's inflated left/right faces so horizontal rays always stop at
+    /// obstacle boundaries while skipping distant jittered rails.
+    stop_h: Vec<bool>,
+    /// Per-vertex stop mask for vertical jumps (`gx * ny + gy`): true on global Y highways
+    /// and on every obstacle's inflated top/bottom faces.
+    stop_v: Vec<bool>,
 }
 
 /// Per-edge obstacle exemption context for `O(1)` grid-edge passability checks.
@@ -1065,21 +1421,28 @@ impl ObstacleOccupancy {
         // 1. Raw body check (no self-piercing, except Center ports escaping their own box).
         let raw_c = self.h_raw_count[idx];
         if raw_c > 0 {
-            if raw_c == 1 {
-                let obs = &ctx.obstacles[self.h_raw_first[idx] as usize];
-                let allow = (ctx.src_is_center && obs.id == ctx.src_id)
-                    || (ctx.dst_is_center && obs.id == ctx.dst_id);
-                if !allow {
+            let obs0 = &ctx.obstacles[self.h_raw_first[idx] as usize];
+            let allow0 = (ctx.src_is_center && obs0.id == ctx.src_id)
+                || (ctx.dst_is_center && obs0.id == ctx.dst_id);
+            if !allow0 {
+                return true;
+            }
+            if raw_c >= 2 {
+                let obs1 = &ctx.obstacles[self.h_raw_second[idx] as usize];
+                let allow1 = (ctx.src_is_center && obs1.id == ctx.src_id)
+                    || (ctx.dst_is_center && obs1.id == ctx.dst_id);
+                if !allow1 {
                     return true;
                 }
-            } else {
-                let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
-                let b = [ctx.grid.xs[gx + 1], ctx.grid.ys[gy]];
-                for obs in ctx.obstacles {
-                    let allow = (ctx.src_is_center && obs.id == ctx.src_id)
-                        || (ctx.dst_is_center && obs.id == ctx.dst_id);
-                    if !allow && ortho_segment_intersects_rect_interior(a, b, obs.raw) {
-                        return true;
+                if raw_c >= 3 {
+                    let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
+                    let b = [ctx.grid.xs[gx + 1], ctx.grid.ys[gy]];
+                    for obs in ctx.obstacles {
+                        let allow = (ctx.src_is_center && obs.id == ctx.src_id)
+                            || (ctx.dst_is_center && obs.id == ctx.dst_id);
+                        if !allow && ortho_segment_intersects_rect_interior(a, b, obs.raw) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1089,20 +1452,25 @@ impl ObstacleOccupancy {
         if ctx.enforce_inflated {
             let inf_c = self.h_inf_count[idx];
             if inf_c > 0 {
-                if inf_c == 1 {
-                    let obs = &ctx.obstacles[self.h_inf_first[idx] as usize];
-                    if obs.id != ctx.src_id && obs.id != ctx.dst_id {
+                let obs0 = &ctx.obstacles[self.h_inf_first[idx] as usize];
+                if obs0.id != ctx.src_id && obs0.id != ctx.dst_id {
+                    return true;
+                }
+                if inf_c >= 2 {
+                    let obs1 = &ctx.obstacles[self.h_inf_second[idx] as usize];
+                    if obs1.id != ctx.src_id && obs1.id != ctx.dst_id {
                         return true;
                     }
-                } else {
-                    let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
-                    let b = [ctx.grid.xs[gx + 1], ctx.grid.ys[gy]];
-                    for obs in ctx.obstacles {
-                        if obs.id != ctx.src_id
-                            && obs.id != ctx.dst_id
-                            && ortho_segment_intersects_rect_interior(a, b, obs.inflated)
-                        {
-                            return true;
+                    if inf_c >= 3 {
+                        let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
+                        let b = [ctx.grid.xs[gx + 1], ctx.grid.ys[gy]];
+                        for obs in ctx.obstacles {
+                            if obs.id != ctx.src_id
+                                && obs.id != ctx.dst_id
+                                && ortho_segment_intersects_rect_interior(a, b, obs.inflated)
+                            {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1118,21 +1486,28 @@ impl ObstacleOccupancy {
         let idx = self.v_idx(gx, gy);
         let raw_c = self.v_raw_count[idx];
         if raw_c > 0 {
-            if raw_c == 1 {
-                let obs = &ctx.obstacles[self.v_raw_first[idx] as usize];
-                let allow = (ctx.src_is_center && obs.id == ctx.src_id)
-                    || (ctx.dst_is_center && obs.id == ctx.dst_id);
-                if !allow {
+            let obs0 = &ctx.obstacles[self.v_raw_first[idx] as usize];
+            let allow0 = (ctx.src_is_center && obs0.id == ctx.src_id)
+                || (ctx.dst_is_center && obs0.id == ctx.dst_id);
+            if !allow0 {
+                return true;
+            }
+            if raw_c >= 2 {
+                let obs1 = &ctx.obstacles[self.v_raw_second[idx] as usize];
+                let allow1 = (ctx.src_is_center && obs1.id == ctx.src_id)
+                    || (ctx.dst_is_center && obs1.id == ctx.dst_id);
+                if !allow1 {
                     return true;
                 }
-            } else {
-                let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
-                let b = [ctx.grid.xs[gx], ctx.grid.ys[gy + 1]];
-                for obs in ctx.obstacles {
-                    let allow = (ctx.src_is_center && obs.id == ctx.src_id)
-                        || (ctx.dst_is_center && obs.id == ctx.dst_id);
-                    if !allow && ortho_segment_intersects_rect_interior(a, b, obs.raw) {
-                        return true;
+                if raw_c >= 3 {
+                    let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
+                    let b = [ctx.grid.xs[gx], ctx.grid.ys[gy + 1]];
+                    for obs in ctx.obstacles {
+                        let allow = (ctx.src_is_center && obs.id == ctx.src_id)
+                            || (ctx.dst_is_center && obs.id == ctx.dst_id);
+                        if !allow && ortho_segment_intersects_rect_interior(a, b, obs.raw) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1141,20 +1516,25 @@ impl ObstacleOccupancy {
         if ctx.enforce_inflated {
             let inf_c = self.v_inf_count[idx];
             if inf_c > 0 {
-                if inf_c == 1 {
-                    let obs = &ctx.obstacles[self.v_inf_first[idx] as usize];
-                    if obs.id != ctx.src_id && obs.id != ctx.dst_id {
+                let obs0 = &ctx.obstacles[self.v_inf_first[idx] as usize];
+                if obs0.id != ctx.src_id && obs0.id != ctx.dst_id {
+                    return true;
+                }
+                if inf_c >= 2 {
+                    let obs1 = &ctx.obstacles[self.v_inf_second[idx] as usize];
+                    if obs1.id != ctx.src_id && obs1.id != ctx.dst_id {
                         return true;
                     }
-                } else {
-                    let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
-                    let b = [ctx.grid.xs[gx], ctx.grid.ys[gy + 1]];
-                    for obs in ctx.obstacles {
-                        if obs.id != ctx.src_id
-                            && obs.id != ctx.dst_id
-                            && ortho_segment_intersects_rect_interior(a, b, obs.inflated)
-                        {
-                            return true;
+                    if inf_c >= 3 {
+                        let a = [ctx.grid.xs[gx], ctx.grid.ys[gy]];
+                        let b = [ctx.grid.xs[gx], ctx.grid.ys[gy + 1]];
+                        for obs in ctx.obstacles {
+                            if obs.id != ctx.src_id
+                                && obs.id != ctx.dst_id
+                                && ortho_segment_intersects_rect_interior(a, b, obs.inflated)
+                            {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1164,37 +1544,52 @@ impl ObstacleOccupancy {
         false
     }
 
-    /// Returns a soft penalty when a horizontal edge enters an obstacle's inflated clearance halo:
+    /// Returns a resolution-invariant soft penalty when a horizontal edge enters an obstacle's
+    /// inflated clearance halo:
     /// - In primary (inflated-enforced) mode, only endpoint obstacles can remain unblocked inside
     ///   their inflated halo, so this gently pushes wrap-around segments out to full clearance
     ///   instead of hugging the source/target raw border.
     /// - In secondary (raw-only) mode, this strongly prefers staying outside all inflated halos.
     #[inline]
-    fn h_soft_clearance_penalty(&self, gx: usize, gy: usize, enforce_inflated: bool) -> u64 {
+    fn h_soft_clearance_penalty(
+        &self,
+        gx: usize,
+        gy: usize,
+        edge_len_q: u64,
+        enforce_inflated: bool,
+    ) -> u64 {
         let c = self.h_inf_count[self.h_idx(gx, gy)] as u64;
         if c == 0 {
             return 0;
         }
-        let unit = if enforce_inflated {
-            quantize_cost(60.0)
+        // Scale proportionally to segment length (`1.5x` primary / `5x` secondary) so dense
+        // jittered grids do not multiply soft clearance penalties across micro-segments.
+        let per_obs = if enforce_inflated {
+            edge_len_q.saturating_add(edge_len_q / 2)
         } else {
-            quantize_cost(200.0)
+            edge_len_q.saturating_mul(5)
         };
-        c.saturating_mul(unit)
+        c.saturating_mul(per_obs)
     }
 
     #[inline]
-    fn v_soft_clearance_penalty(&self, gx: usize, gy: usize, enforce_inflated: bool) -> u64 {
+    fn v_soft_clearance_penalty(
+        &self,
+        gx: usize,
+        gy: usize,
+        edge_len_q: u64,
+        enforce_inflated: bool,
+    ) -> u64 {
         let c = self.v_inf_count[self.v_idx(gx, gy)] as u64;
         if c == 0 {
             return 0;
         }
-        let unit = if enforce_inflated {
-            quantize_cost(60.0)
+        let per_obs = if enforce_inflated {
+            edge_len_q.saturating_add(edge_len_q / 2)
         } else {
-            quantize_cost(200.0)
+            edge_len_q.saturating_mul(5)
         };
-        c.saturating_mul(unit)
+        c.saturating_mul(per_obs)
     }
 }
 
@@ -1212,16 +1607,40 @@ fn build_obstacle_occupancy(
         ny,
         h_inf_count: vec![0; h_len],
         h_inf_first: vec![0; h_len],
+        h_inf_second: vec![0; h_len],
         h_raw_count: vec![0; h_len],
         h_raw_first: vec![0; h_len],
+        h_raw_second: vec![0; h_len],
         v_inf_count: vec![0; v_len],
         v_inf_first: vec![0; v_len],
+        v_inf_second: vec![0; v_len],
         v_raw_count: vec![0; v_len],
         v_raw_first: vec![0; v_len],
+        v_raw_second: vec![0; v_len],
+        stop_h: vec![false; nx * ny],
+        stop_v: vec![false; nx * ny],
     };
 
     if nx < 2 || ny < 2 {
         return occ;
+    }
+
+    // Seed global highways into stop masks.
+    for gy in 0..ny {
+        let row = gy * nx;
+        for gx in 0..nx {
+            if grid.x_highway[gx] {
+                occ.stop_h[row + gx] = true;
+            }
+        }
+    }
+    for gx in 0..nx {
+        let col = gx * ny;
+        for gy in 0..ny {
+            if grid.y_highway[gy] {
+                occ.stop_v[col + gy] = true;
+            }
+        }
     }
 
     for (obs_idx, obs) in obstacles.iter().enumerate() {
@@ -1232,8 +1651,10 @@ fn build_obstacle_occupancy(
             obs_u32,
             &mut occ.h_inf_count,
             &mut occ.h_inf_first,
+            &mut occ.h_inf_second,
             &mut occ.v_inf_count,
             &mut occ.v_inf_first,
+            &mut occ.v_inf_second,
         );
         mark_rect_occupancy(
             grid,
@@ -1241,22 +1662,59 @@ fn build_obstacle_occupancy(
             obs_u32,
             &mut occ.h_raw_count,
             &mut occ.h_raw_first,
+            &mut occ.h_raw_second,
             &mut occ.v_raw_count,
             &mut occ.v_raw_first,
+            &mut occ.v_raw_second,
         );
+
+        // Mark exact inflated obstacle faces so rays approaching or grazing any obstacle
+        // always stop cleanly at its corners and boundary rails.
+        let [ix0, iy0, ix1, iy1] = obs.inflated;
+        let gx0 = grid
+            .xs
+            .partition_point(|&x| x <= ix0 + GRID_DEDUP_TOL)
+            .saturating_sub(1);
+        let gx1 = grid
+            .xs
+            .partition_point(|&x| x < ix1 - GRID_DEDUP_TOL)
+            .min(nx - 1);
+        let gy0 = grid
+            .ys
+            .partition_point(|&y| y <= iy0 + GRID_DEDUP_TOL)
+            .saturating_sub(1);
+        let gy1 = grid
+            .ys
+            .partition_point(|&y| y < iy1 - GRID_DEDUP_TOL)
+            .min(ny - 1);
+
+        for gy in gy0..=gy1 {
+            occ.stop_h[gy * nx + gx0] = true;
+            occ.stop_h[gy * nx + gx1] = true;
+        }
+        for gx in gx0..=gx1 {
+            occ.stop_v[gx * ny + gy0] = true;
+            occ.stop_v[gx * ny + gy1] = true;
+        }
     }
 
     occ
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal grid rasterizer mutates disjoint H/V count and index slices in place."
+)]
 fn mark_rect_occupancy(
     grid: &HananGrid,
     rect: [f64; 4],
     obs_idx: u32,
     h_count: &mut [u16],
     h_first: &mut [u32],
+    h_second: &mut [u32],
     v_count: &mut [u16],
     v_first: &mut [u32],
+    v_second: &mut [u32],
 ) {
     let [x0, y0, x1, y1] = rect;
     let nx = grid.nx();
@@ -1276,8 +1734,10 @@ fn mark_rect_occupancy(
         for gx in gx_lo..gx_hi {
             if grid.xs[gx + 1] > x0 + EPS && grid.xs[gx] < x1 - EPS {
                 let idx = row_base + gx;
-                if h_count[idx] == 0 {
-                    h_first[idx] = obs_idx;
+                match h_count[idx] {
+                    0 => h_first[idx] = obs_idx,
+                    1 => h_second[idx] = obs_idx,
+                    _ => {}
                 }
                 h_count[idx] = h_count[idx].saturating_add(1);
             }
@@ -1298,8 +1758,10 @@ fn mark_rect_occupancy(
         for gy in gy_lo..gy_hi {
             if grid.ys[gy + 1] > y0 + EPS && grid.ys[gy] < y1 - EPS {
                 let idx = col_base + gy;
-                if v_count[idx] == 0 {
-                    v_first[idx] = obs_idx;
+                match v_count[idx] {
+                    0 => v_first[idx] = obs_idx,
+                    1 => v_second[idx] = obs_idx,
+                    _ => {}
                 }
                 v_count[idx] = v_count[idx].saturating_add(1);
             }
@@ -1353,14 +1815,79 @@ impl DynamicPenaltyMap {
     }
 
     #[inline]
-    fn straight_crossing_penalty(&self, gx: usize, gy: usize, dir: Dir, crossing_w: u64) -> u64 {
+    fn vertex_crossing_penalty(&self, gx: usize, gy: usize, cur_dir: Dir, crossing_w: u64) -> u64 {
         let v_idx = gy * self.nx + gx;
-        match dir {
+        match cur_dir {
             Dir::East | Dir::West => (self.h_cross_vertex[v_idx] as u64).saturating_mul(crossing_w),
             Dir::North | Dir::South => {
                 (self.v_cross_vertex[v_idx] as u64).saturating_mul(crossing_w)
             }
             Dir::None => 0,
+        }
+    }
+
+    /// Pre-reserves a fixed pre-A* bus fan-out jog `(a -> b)` with overlap penalty on its exact
+    /// grid edges (and crossing penalty on strictly interior vertices only) so earlier-routed
+    /// edges never claim a later bus sibling's jog lane.
+    fn record_reserved_jog(
+        &mut self,
+        grid: &HananGrid,
+        a: [f64; 2],
+        b: [f64; 2],
+        weights: &AStarWeights,
+    ) {
+        if self.nx < 2 || self.ny < 2 || points_close(a, b) {
+            return;
+        }
+        if (a[1] - b[1]).abs() <= EPS {
+            let y = 0.5 * (a[1] + b[1]);
+            let x0 = a[0].min(b[0]);
+            let x1 = a[0].max(b[0]);
+            if let Some(gy) = grid.find_y(y) {
+                let gx_lo = grid
+                    .xs
+                    .partition_point(|&x| x <= x0 + EPS)
+                    .saturating_sub(1);
+                let gx_hi = grid.xs.partition_point(|&x| x < x1 - EPS).min(self.nx - 1);
+                let base = gy * (self.nx - 1);
+                for gx in gx_lo..gx_hi {
+                    if grid.xs[gx + 1] > x0 + EPS && grid.xs[gx] < x1 - EPS {
+                        self.h_extra[base + gx] =
+                            self.h_extra[base + gx].saturating_add(weights.overlap);
+                    }
+                }
+                let v_gx_start = grid.xs.partition_point(|&x| x <= x0 + GRID_DEDUP_TOL);
+                let v_gx_end = grid.xs.partition_point(|&x| x < x1 - GRID_DEDUP_TOL);
+                let row_base = gy * self.nx;
+                for gx in v_gx_start..v_gx_end {
+                    self.v_cross_vertex[row_base + gx] =
+                        self.v_cross_vertex[row_base + gx].saturating_add(1);
+                }
+            }
+        } else if (a[0] - b[0]).abs() <= EPS {
+            let x = 0.5 * (a[0] + b[0]);
+            let y0 = a[1].min(b[1]);
+            let y1 = a[1].max(b[1]);
+            if let Some(gx) = grid.find_x(x) {
+                let gy_lo = grid
+                    .ys
+                    .partition_point(|&y| y <= y0 + EPS)
+                    .saturating_sub(1);
+                let gy_hi = grid.ys.partition_point(|&y| y < y1 - EPS).min(self.ny - 1);
+                let base = gx * (self.ny - 1);
+                for gy in gy_lo..gy_hi {
+                    if grid.ys[gy + 1] > y0 + EPS && grid.ys[gy] < y1 - EPS {
+                        self.v_extra[base + gy] =
+                            self.v_extra[base + gy].saturating_add(weights.overlap);
+                    }
+                }
+                let h_gy_start = grid.ys.partition_point(|&y| y <= y0 + GRID_DEDUP_TOL);
+                let h_gy_end = grid.ys.partition_point(|&y| y < y1 - GRID_DEDUP_TOL);
+                for gy in h_gy_start..h_gy_end {
+                    let idx = gy * self.nx + gx;
+                    self.h_cross_vertex[idx] = self.h_cross_vertex[idx].saturating_add(1);
+                }
+            }
         }
     }
 
@@ -1375,6 +1902,7 @@ impl DynamicPenaltyMap {
             return;
         }
         let crowd_dist = bus_spacing * 0.75;
+        let band_radius = crowd_dist.max(GRID_DEDUP_TOL * 2.0);
 
         for seg in points.windows(2) {
             let a = seg[0];
@@ -1393,32 +1921,37 @@ impl DynamicPenaltyMap {
                     .saturating_sub(1);
                 let gx_hi = grid.xs.partition_point(|&x| x < x1 - EPS).min(self.nx - 1);
 
-                // Overlap on matching row + crowding on nearby parallel rows.
-                for (gy, &row_y) in grid.ys.iter().enumerate() {
-                    let dy = (row_y - y).abs();
-                    let delta = if dy <= GRID_DEDUP_TOL * 2.0 {
-                        weights.overlap
-                    } else if crowd_dist > EPS && dy < crowd_dist - EPS {
-                        weights.crowding
-                    } else {
-                        0
-                    };
-                    if delta > 0 {
-                        let base = gy * (self.nx - 1);
-                        for gx in gx_lo..gx_hi {
-                            if grid.xs[gx + 1] > x0 + EPS && grid.xs[gx] < x1 - EPS {
-                                self.h_extra[base + gx] =
-                                    self.h_extra[base + gx].saturating_add(delta);
-                            }
+                // Overlap on matching row + crowding on nearby parallel rows via binary search.
+                // Scale crowding proportionally to grid-edge length (`seg_len / 40.0`) so dense
+                // jittered micro-segments stay resolution-invariant and never create penalty swamps.
+                let gy_lo = grid.ys.partition_point(|&row_y| row_y < y - band_radius);
+                let gy_hi = grid.ys.partition_point(|&row_y| row_y <= y + band_radius);
+                for gy in gy_lo..gy_hi {
+                    let dy = (grid.ys[gy] - y).abs();
+                    let is_overlap = dy <= GRID_DEDUP_TOL * 2.0;
+                    let is_crowd = !is_overlap && crowd_dist > EPS && dy < crowd_dist - EPS;
+                    if !is_overlap && !is_crowd {
+                        continue;
+                    }
+                    let base = gy * (self.nx - 1);
+                    for gx in gx_lo..gx_hi {
+                        if grid.xs[gx + 1] > x0 + EPS && grid.xs[gx] < x1 - EPS {
+                            let seg_len = (grid.xs[gx + 1].min(x1) - grid.xs[gx].max(x0)).max(0.0);
+                            let delta = if is_overlap {
+                                scale_edge_penalty(weights.overlap, seg_len, weights.overlap / 4)
+                            } else {
+                                scale_edge_penalty(weights.crowding, seg_len, 0)
+                            };
+                            self.h_extra[base + gx] = self.h_extra[base + gx].saturating_add(delta);
                         }
                     }
                 }
 
-                // Crossings with vertical moves: vertex crossings if aligned with a grid row,
-                // otherwise mid-cell vertical edge crossings.
+                // Crossings with vertical moves: strictly interior vertex crossings if aligned
+                // with a grid row, otherwise mid-cell vertical edge crossings.
                 if let Some(gy) = grid.find_y(y) {
-                    let v_gx_start = grid.xs.partition_point(|&x| x < x0 - GRID_DEDUP_TOL);
-                    let v_gx_end = grid.xs.partition_point(|&x| x <= x1 + GRID_DEDUP_TOL);
+                    let v_gx_start = grid.xs.partition_point(|&x| x <= x0 + GRID_DEDUP_TOL);
+                    let v_gx_end = grid.xs.partition_point(|&x| x < x1 - GRID_DEDUP_TOL);
                     let row_base = gy * self.nx;
                     for gx in v_gx_start..v_gx_end {
                         self.v_cross_vertex[row_base + gx] =
@@ -1447,29 +1980,32 @@ impl DynamicPenaltyMap {
                     .saturating_sub(1);
                 let gy_hi = grid.ys.partition_point(|&y| y < y1 - EPS).min(self.ny - 1);
 
-                for (gx, &col_x) in grid.xs.iter().enumerate() {
-                    let dx = (col_x - x).abs();
-                    let delta = if dx <= GRID_DEDUP_TOL * 2.0 {
-                        weights.overlap
-                    } else if crowd_dist > EPS && dx < crowd_dist - EPS {
-                        weights.crowding
-                    } else {
-                        0
-                    };
-                    if delta > 0 {
-                        let base = gx * (self.ny - 1);
-                        for gy in gy_lo..gy_hi {
-                            if grid.ys[gy + 1] > y0 + EPS && grid.ys[gy] < y1 - EPS {
-                                self.v_extra[base + gy] =
-                                    self.v_extra[base + gy].saturating_add(delta);
-                            }
+                let gx_lo = grid.xs.partition_point(|&col_x| col_x < x - band_radius);
+                let gx_hi = grid.xs.partition_point(|&col_x| col_x <= x + band_radius);
+                for gx in gx_lo..gx_hi {
+                    let dx = (grid.xs[gx] - x).abs();
+                    let is_overlap = dx <= GRID_DEDUP_TOL * 2.0;
+                    let is_crowd = !is_overlap && crowd_dist > EPS && dx < crowd_dist - EPS;
+                    if !is_overlap && !is_crowd {
+                        continue;
+                    }
+                    let base = gx * (self.ny - 1);
+                    for gy in gy_lo..gy_hi {
+                        if grid.ys[gy + 1] > y0 + EPS && grid.ys[gy] < y1 - EPS {
+                            let seg_len = (grid.ys[gy + 1].min(y1) - grid.ys[gy].max(y0)).max(0.0);
+                            let delta = if is_overlap {
+                                scale_edge_penalty(weights.overlap, seg_len, weights.overlap / 4)
+                            } else {
+                                scale_edge_penalty(weights.crowding, seg_len, 0)
+                            };
+                            self.v_extra[base + gy] = self.v_extra[base + gy].saturating_add(delta);
                         }
                     }
                 }
 
                 if let Some(gx) = grid.find_x(x) {
-                    let h_gy_start = grid.ys.partition_point(|&y| y < y0 - GRID_DEDUP_TOL);
-                    let h_gy_end = grid.ys.partition_point(|&y| y <= y1 + GRID_DEDUP_TOL);
+                    let h_gy_start = grid.ys.partition_point(|&y| y <= y0 + GRID_DEDUP_TOL);
+                    let h_gy_end = grid.ys.partition_point(|&y| y < y1 - GRID_DEDUP_TOL);
                     for gy in h_gy_start..h_gy_end {
                         let idx = gy * self.nx + gx;
                         self.h_cross_vertex[idx] = self.h_cross_vertex[idx].saturating_add(1);
@@ -1552,15 +2088,88 @@ impl Dir {
 }
 
 /// Deterministic min-heap priority queue key (no floating-point comparisons).
+///
+/// Packed into three `u64` words: ties on `f_score` prefer larger `g_score` (`!g_score` smaller,
+/// i.e. smaller `h_score`) so A* dives directly toward the goal across equal-cost plateaus while
+/// remaining optimal for admissible `w = 1.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct HeapEntry {
     f_score: u64,
-    g_score: u64,
-    bends: u32,
-    gx: u16,
-    gy: u16,
-    dir: u8,
-    is_goal: bool,
+    inv_g: u64,
+    packed: u64,
+}
+
+impl HeapEntry {
+    #[inline]
+    fn new(
+        f_score: u64,
+        g_score: u64,
+        bends: u32,
+        gx: usize,
+        gy: usize,
+        dir: Dir,
+        is_goal: bool,
+    ) -> Self {
+        // `gx, gy < 160` fit in 8 bits each; `dir < 5` fits in 3 bits; `is_goal` in 1 bit.
+        let packed = ((bends as u64) << 20)
+            | (((gx as u64) & 0xFF) << 12)
+            | (((gy as u64) & 0xFF) << 4)
+            | (((dir as u64) & 0x07) << 1)
+            | u64::from(is_goal);
+        Self {
+            f_score,
+            inv_g: !g_score,
+            packed,
+        }
+    }
+
+    #[inline]
+    const fn g_score(self) -> u64 {
+        !self.inv_g
+    }
+
+    #[inline]
+    const fn bends(self) -> u32 {
+        (self.packed >> 20) as u32
+    }
+
+    #[inline]
+    const fn gx(self) -> usize {
+        ((self.packed >> 12) & 0xFF) as usize
+    }
+
+    #[inline]
+    const fn gy(self) -> usize {
+        ((self.packed >> 4) & 0xFF) as usize
+    }
+
+    #[inline]
+    const fn dir(self) -> Dir {
+        Dir::from_u8(((self.packed >> 1) & 0x07) as u8)
+    }
+
+    #[inline]
+    const fn is_goal(self) -> bool {
+        (self.packed & 1) != 0
+    }
+}
+
+/// Scales a per-40px dynamic penalty proportionally to `seg_len` so jittered micro-segments
+/// stay resolution-invariant.
+#[inline]
+fn scale_edge_penalty(weight: u64, seg_len: f64, min_floor: u64) -> u64 {
+    if weight == 0 || !seg_len.is_finite() || seg_len <= 0.0 {
+        return 0;
+    }
+    let ratio = (seg_len / 40.0).min(4.0);
+    let scaled = ((weight as f64) * ratio).round().min(MAX_QUANTIZED_COST) as u64;
+    scaled.max(min_floor)
+}
+
+enum AStarOutcome {
+    Found(Vec<[f64; 2]>),
+    Exhausted,
+    Unreachable,
 }
 
 /// Reusable generation-stamped A* scratch space (zero per-edge heap allocations).
@@ -1627,20 +2236,44 @@ impl AStarScratch {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal A* entry point passes immutable borrowed route context without heap-allocating a wrapper."
-)]
-fn route_single_edge(
-    req: &RouteRequest,
-    prep: &PreparedRequest,
-    obstacles: &[IndexedObstacle<'_>],
-    grid: &HananGrid,
-    obs_map: &ObstacleOccupancy,
-    penalties: &DynamicPenaltyMap,
-    weights: &AStarWeights,
-    scratch: &mut AStarScratch,
-) -> Option<Vec<[f64; 2]>> {
+/// Immutable borrowed context shared across A* passes for a single edge.
+struct AStarContext<'a> {
+    req: &'a RouteRequest,
+    prep: &'a PreparedRequest,
+    obstacles: &'a [IndexedObstacle<'a>],
+    grid: &'a HananGrid,
+    obs_map: &'a ObstacleOccupancy,
+    penalties: &'a DynamicPenaltyMap,
+    weights: &'a AStarWeights,
+}
+
+/// Per-pass search parameters for deterministic 3-pass obstacle-aware Hanan A* (D-005).
+#[derive(Debug, Clone, Copy)]
+struct AStarPassConfig {
+    enforce_inflated: bool,
+    use_penalties: bool,
+    weighted_heuristic: bool,
+    jump_port_rails: bool,
+    max_expansions: usize,
+    window: Option<GridWindow>,
+}
+
+/// Resolved grid anchor for a port stub/fan endpoint, with optional 1-bend bridge if thinned.
+struct GridAnchor {
+    gx: usize,
+    gy: usize,
+    dir: Dir,
+    bridge: Vec<[f64; 2]>,
+    inflated_clear: bool,
+}
+
+fn route_single_edge(ctx: &AStarContext<'_>, scratch: &mut AStarScratch) -> Option<Vec<[f64; 2]>> {
+    let req = ctx.req;
+    let prep = ctx.prep;
+    let obstacles = ctx.obstacles;
+    let grid = ctx.grid;
+    let weights = ctx.weights;
+
     if prep.port_flush_blocked || grid.nx() < 2 || grid.ny() < 2 {
         return None;
     }
@@ -1681,7 +2314,7 @@ fn route_single_edge(
         let mut combined = Vec::with_capacity(prefix.len() + suffix.len());
         combined.extend_from_slice(&prefix);
         combined.extend_from_slice(&suffix[1..]);
-        let clean = simplify_orthogonal(&combined);
+        let clean = simplify_hanan_polyline(&combined);
         let all_clear = clean.windows(2).all(|w| {
             segment_clear_of_obstacles(
                 w[0],
@@ -1696,11 +2329,6 @@ fn route_single_edge(
             return Some(clean);
         }
     }
-
-    let start_gx = grid.find_x(start_pt[0])?;
-    let start_gy = grid.find_y(start_pt[1])?;
-    let goal_gx = grid.find_x(end_pt[0])?;
-    let goal_gy = grid.find_y(end_pt[1])?;
 
     // Check that prefix/suffix stubs themselves do not pierce non-endpoint raw obstacles.
     let stubs_raw_clear = prefix.windows(2).chain(suffix.windows(2)).all(|w| {
@@ -1717,44 +2345,181 @@ fn route_single_edge(
         return None;
     }
 
-    let stubs_inflated_clear = prefix.windows(2).chain(suffix.windows(2)).all(|w| {
-        segment_clear_of_obstacles(
-            w[0],
-            w[1],
-            obstacles,
-            &req.source.node_id,
-            &req.target.node_id,
-            true,
-        )
-    });
+    let start_anchor = resolve_grid_anchor(
+        start_pt,
+        start_dir,
+        true,
+        grid,
+        obstacles,
+        &req.source.node_id,
+        &req.target.node_id,
+    )?;
+    let goal_anchor = resolve_grid_anchor(
+        end_pt,
+        exit_dir,
+        false,
+        grid,
+        obstacles,
+        &req.source.node_id,
+        &req.target.node_id,
+    )?;
 
-    // Pass 1: Strict inflated obstacle clearance (preferred).
-    let path_coords = if stubs_inflated_clear {
-        run_astar(
-            start_gx, start_gy, start_dir, goal_gx, goal_gy, exit_dir, req, prep, obstacles, grid,
-            obs_map, penalties, weights, true, scratch,
-        )
+    let stubs_inflated_clear = start_anchor.inflated_clear
+        && goal_anchor.inflated_clear
+        && prefix.windows(2).chain(suffix.windows(2)).all(|w| {
+            segment_clear_of_obstacles(
+                w[0],
+                w[1],
+                obstacles,
+                &req.source.node_id,
+                &req.target.node_id,
+                true,
+            )
+        });
+
+    let total_cells = grid.nx().saturating_mul(grid.ny());
+    let pass2_budget = weights
+        .max_expansions
+        .max(total_cells)
+        .min(total_cells.saturating_mul(4));
+    let pass3_budget = total_cells.saturating_mul(4);
+
+    let manhattan = (end_pt[0] - start_pt[0]).abs() + (end_pt[1] - start_pt[1]).abs();
+    let window_margin = PASS1_MIN_WINDOW_MARGIN.max(PASS1_WINDOW_RATIO * manhattan);
+    let pass1_window = grid.window_for_points(
+        start_pt,
+        end_pt,
+        (start_anchor.gx, start_anchor.gy),
+        (goal_anchor.gx, goal_anchor.gy),
+        window_margin,
+    );
+
+    // Pass 1 (D-005): Local window, admissible heuristic (w = 1.0), full dynamic penalties,
+    // strict inflated obstacle clearance, base budget `max_expansions`.
+    let mut path_coords = if stubs_inflated_clear {
+        match run_astar(
+            ctx,
+            start_anchor.gx,
+            start_anchor.gy,
+            start_anchor.dir,
+            goal_anchor.gx,
+            goal_anchor.gy,
+            goal_anchor.dir,
+            AStarPassConfig {
+                enforce_inflated: true,
+                use_penalties: true,
+                weighted_heuristic: false,
+                jump_port_rails: true,
+                max_expansions: weights.max_expansions,
+                window: Some(pass1_window),
+            },
+            scratch,
+        ) {
+            AStarOutcome::Found(pts) => Some(pts),
+            AStarOutcome::Exhausted | AStarOutcome::Unreachable => None,
+        }
     } else {
         None
     };
 
-    // Pass 2: Fallback to raw-obstacle-strict + soft clearance penalty for narrow corridors
-    // where two adjacent obstacles sit closer than `2 * clearance`.
-    let path_coords = path_coords.or_else(|| {
-        run_astar(
-            start_gx, start_gy, start_dir, goal_gx, goal_gy, exit_dir, req, prep, obstacles, grid,
-            obs_map, penalties, weights, false, scratch,
-        )
-    })?;
+    // Pass 2a (D-005): Full-grid guided weighted A* (w = 1.25), full penalties, strict inflated.
+    let mut pass2a_exhausted = false;
+    if path_coords.is_none() && stubs_inflated_clear {
+        match run_astar(
+            ctx,
+            start_anchor.gx,
+            start_anchor.gy,
+            start_anchor.dir,
+            goal_anchor.gx,
+            goal_anchor.gy,
+            goal_anchor.dir,
+            AStarPassConfig {
+                enforce_inflated: true,
+                use_penalties: true,
+                weighted_heuristic: true,
+                jump_port_rails: true,
+                max_expansions: pass2_budget,
+                window: None,
+            },
+            scratch,
+        ) {
+            AStarOutcome::Found(pts) => path_coords = Some(pts),
+            AStarOutcome::Exhausted => pass2a_exhausted = true,
+            AStarOutcome::Unreachable => {}
+        }
+    }
 
-    let mut full = Vec::with_capacity(prefix.len() + path_coords.len() + suffix.len());
+    // Pass 2b (D-005): Full-grid guided weighted A* (w = 1.25), full penalties, narrow-corridor
+    // raw-obstacle-strict + soft clearance penalty. Skip if Pass 2a already hit budget exhaustion
+    // on a reachable inflated graph (jump straight to Pass 3 instead of re-burning penalty budget).
+    if path_coords.is_none()
+        && !pass2a_exhausted
+        && let AStarOutcome::Found(pts) = run_astar(
+            ctx,
+            start_anchor.gx,
+            start_anchor.gy,
+            start_anchor.dir,
+            goal_anchor.gx,
+            goal_anchor.gy,
+            goal_anchor.dir,
+            AStarPassConfig {
+                enforce_inflated: false,
+                use_penalties: true,
+                weighted_heuristic: true,
+                jump_port_rails: true,
+                max_expansions: pass2_budget,
+                window: None,
+            },
+            scratch,
+        )
+    {
+        path_coords = Some(pts);
+    }
+
+    // Pass 3 (D-005): Obstacle-strict zero-dynamic-penalty guided A* (w = 1.25, penalties off,
+    // raw-obstacle-strict, budget `nx * ny * 4`) so penalty plateaus NEVER cause obstacle-blind
+    // node piercing. Only truly walled-in edges fall through to `OrthogonalStubRouter`.
+    if path_coords.is_none()
+        && let AStarOutcome::Found(pts) = run_astar(
+            ctx,
+            start_anchor.gx,
+            start_anchor.gy,
+            start_anchor.dir,
+            goal_anchor.gx,
+            goal_anchor.gy,
+            goal_anchor.dir,
+            AStarPassConfig {
+                enforce_inflated: false,
+                use_penalties: false,
+                weighted_heuristic: true,
+                jump_port_rails: false,
+                max_expansions: pass3_budget,
+                window: None,
+            },
+            scratch,
+        )
+    {
+        path_coords = Some(pts);
+    }
+
+    let path_coords = path_coords?;
+
+    let mut full = Vec::with_capacity(
+        prefix.len()
+            + start_anchor.bridge.len()
+            + path_coords.len()
+            + goal_anchor.bridge.len()
+            + suffix.len(),
+    );
     full.extend_from_slice(&prefix);
+    full.extend_from_slice(&start_anchor.bridge);
     for pt in path_coords {
         full.push(pt);
     }
+    full.extend_from_slice(&goal_anchor.bridge);
     full.extend_from_slice(&suffix);
 
-    let simplified = simplify_orthogonal(&full);
+    let simplified = simplify_hanan_polyline(&full);
     if simplified.len() >= 2 {
         Some(simplified)
     } else {
@@ -1762,81 +2527,305 @@ fn route_single_edge(
     }
 }
 
+/// Resolves `pt` onto the Hanan grid, returning an exact grid index when present or the shortest
+/// obstacle-clear 1-bend orthogonal bridge to a nearby grid vertex when `pt` was thinned out on
+/// `> 160`-coordinate graphs.
+fn resolve_grid_anchor(
+    pt: [f64; 2],
+    dir: Dir,
+    is_start: bool,
+    grid: &HananGrid,
+    obstacles: &[IndexedObstacle<'_>],
+    src_id: &str,
+    dst_id: &str,
+) -> Option<GridAnchor> {
+    if let (Some(gx), Some(gy)) = (grid.find_x(pt[0]), grid.find_y(pt[1])) {
+        return Some(GridAnchor {
+            gx,
+            gy,
+            dir,
+            bridge: Vec::new(),
+            inflated_clear: true,
+        });
+    }
+
+    let nx = grid.nx();
+    let ny = grid.ny();
+    let ix = grid.xs.partition_point(|&x| x < pt[0]);
+    let iy = grid.ys.partition_point(|&y| y < pt[1]);
+
+    let mut x_cands = Vec::with_capacity(2);
+    if ix > 0 {
+        x_cands.push(ix - 1);
+    }
+    if ix < nx {
+        x_cands.push(ix);
+    }
+    let mut y_cands = Vec::with_capacity(2);
+    if iy > 0 {
+        y_cands.push(iy - 1);
+    }
+    if iy < ny {
+        y_cands.push(iy);
+    }
+
+    // Prefer inflated-clear bridges first, then raw-clear bridges, minimizing Manhattan length.
+    for enforce_inflated in [true, false] {
+        let mut best: Option<(u64, usize, usize, u8, GridAnchor)> = None;
+        for &gx in &x_cands {
+            for &gy in &y_cands {
+                let gp = [grid.xs[gx], grid.ys[gy]];
+                let dist_q = quantize_cost((gp[0] - pt[0]).abs() + (gp[1] - pt[1]).abs());
+                let corners = [[gp[0], pt[1]], [pt[0], gp[1]]];
+                for (opt_idx, &corner) in corners.iter().enumerate() {
+                    let segs = if is_start {
+                        [(pt, corner), (corner, gp)]
+                    } else {
+                        [(gp, corner), (corner, pt)]
+                    };
+                    let ok = segs.iter().all(|&(a, b)| {
+                        points_close(a, b)
+                            || segment_clear_of_obstacles(
+                                a,
+                                b,
+                                obstacles,
+                                src_id,
+                                dst_id,
+                                enforce_inflated,
+                            )
+                    });
+                    if !ok {
+                        continue;
+                    }
+
+                    let d0 = Dir::from_delta(segs[0].0, segs[0].1);
+                    let d1 = Dir::from_delta(segs[1].0, segs[1].1);
+
+                    let new_dir = if is_start {
+                        let first_move = if d0 != Dir::None { d0 } else { d1 };
+                        if dir != Dir::None && first_move == dir.opposite() {
+                            continue;
+                        }
+                        if d1 != Dir::None {
+                            d1
+                        } else if d0 != Dir::None {
+                            d0
+                        } else {
+                            dir
+                        }
+                    } else {
+                        let last_move = if d1 != Dir::None { d1 } else { d0 };
+                        if dir != Dir::None && last_move == dir.opposite() {
+                            continue;
+                        }
+                        if d0 != Dir::None {
+                            d0
+                        } else if d1 != Dir::None {
+                            d1
+                        } else {
+                            dir
+                        }
+                    };
+
+                    let mut bridge = Vec::with_capacity(2);
+                    if !points_close(corner, pt) && !points_close(corner, gp) {
+                        bridge.push(corner);
+                    }
+                    let key = (dist_q, gx, gy, opt_idx as u8);
+                    if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2, b.3)) {
+                        best = Some((
+                            dist_q,
+                            gx,
+                            gy,
+                            opt_idx as u8,
+                            GridAnchor {
+                                gx,
+                                gy,
+                                dir: new_dir,
+                                bridge,
+                                inflated_clear: enforce_inflated,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, _, _, anchor)) = best {
+            return Some(anchor);
+        }
+    }
+
+    None
+}
+
+/// Exact admissible minimum-bend lower bound from `(gx, gy, cur_dir)` to `(goal_gx, goal_gy)`
+/// exiting in `exit_dir` (forbidding 180-degree reversal into `exit_dir.opposite()`).
+#[inline]
+fn min_bends_lb(
+    gx: usize,
+    gy: usize,
+    cur_dir: Dir,
+    goal_gx: usize,
+    goal_gy: usize,
+    exit_dir: Dir,
+) -> u64 {
+    let need_x = gx != goal_gx;
+    let need_y = gy != goal_gy;
+    match (need_x, need_y) {
+        (false, false) => {
+            if cur_dir == Dir::None || exit_dir == Dir::None || cur_dir == exit_dir {
+                0
+            } else if cur_dir == exit_dir.opposite() {
+                2
+            } else {
+                1
+            }
+        }
+        (true, false) => {
+            let need = if goal_gx > gx { Dir::East } else { Dir::West };
+            collinear_min_bends(cur_dir, need, exit_dir)
+        }
+        (false, true) => {
+            let need = if goal_gy > gy { Dir::South } else { Dir::North };
+            collinear_min_bends(cur_dir, need, exit_dir)
+        }
+        (true, true) => {
+            let dx_dir = if goal_gx > gx { Dir::East } else { Dir::West };
+            let dy_dir = if goal_gy > gy { Dir::South } else { Dir::North };
+            let aligned_start = cur_dir == Dir::None || cur_dir == dx_dir || cur_dir == dy_dir;
+            let aligned_end = exit_dir == Dir::None || exit_dir == dx_dir || exit_dir == dy_dir;
+            if !aligned_start || !aligned_end || (cur_dir != Dir::None && cur_dir == exit_dir) {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+#[inline]
+fn collinear_min_bends(cur_dir: Dir, need: Dir, exit_dir: Dir) -> u64 {
+    let start_bends = if cur_dir == Dir::None || cur_dir == need {
+        0
+    } else if cur_dir == need.opposite() {
+        2
+    } else {
+        1
+    };
+    let end_bends = if exit_dir == Dir::None || exit_dir == need {
+        0
+    } else if exit_dir == need.opposite() {
+        2
+    } else {
+        1
+    };
+    start_bends + end_bends
+}
+
+#[inline]
+fn compute_heuristic(
+    grid: &HananGrid,
+    cur: (usize, usize, Dir),
+    goal: (usize, usize, Dir),
+    bend_weight: u64,
+    weighted: bool,
+) -> u64 {
+    let (gx, gy, dir) = cur;
+    let (goal_gx, goal_gy, exit_dir) = goal;
+    let dist_q = grid.manhattan_q(gx, gy, goal_gx, goal_gy);
+    let bends_lb = min_bends_lb(gx, gy, dir, goal_gx, goal_gy, exit_dir);
+    let h = dist_q.saturating_add(bends_lb.saturating_mul(bend_weight));
+    if weighted {
+        // Overflow-safe exact `(5 * h) / 4` (weight `w = 1.25`).
+        (h / 4).saturating_mul(5).saturating_add(((h % 4) * 5) / 4)
+    } else {
+        h
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Inner A* solver takes flat borrowed grid/occupancy/scratch slices to stay zero-allocation."
+    reason = "Inner A* solver takes flat grid anchor coordinates and borrowed context for zero-allocation search."
 )]
 fn run_astar(
+    ctx: &AStarContext<'_>,
     start_gx: usize,
     start_gy: usize,
     start_dir: Dir,
     goal_gx: usize,
     goal_gy: usize,
     exit_dir: Dir,
-    req: &RouteRequest,
-    prep: &PreparedRequest,
-    obstacles: &[IndexedObstacle<'_>],
-    grid: &HananGrid,
-    obs_map: &ObstacleOccupancy,
-    penalties: &DynamicPenaltyMap,
-    weights: &AStarWeights,
-    enforce_inflated: bool,
+    pass: AStarPassConfig,
     scratch: &mut AStarScratch,
-) -> Option<Vec<[f64; 2]>> {
+) -> AStarOutcome {
     scratch.reset();
 
-    let src_id = req.source.node_id.as_str();
-    let dst_id = req.target.node_id.as_str();
+    let grid = ctx.grid;
+    let obs_map = ctx.obs_map;
+    let penalties = ctx.penalties;
+    let weights = ctx.weights;
+
     let obs_ctx = EdgeObstacleCtx {
         grid,
-        obstacles,
-        src_id,
-        dst_id,
-        src_is_center: prep.s_side == PortSide::Center,
-        dst_is_center: prep.t_side == PortSide::Center,
-        enforce_inflated,
+        obstacles: ctx.obstacles,
+        src_id: ctx.req.source.node_id.as_str(),
+        dst_id: ctx.req.target.node_id.as_str(),
+        src_is_center: ctx.prep.s_side == PortSide::Center,
+        dst_is_center: ctx.prep.t_side == PortSide::Center,
+        enforce_inflated: pass.enforce_inflated,
     };
 
-    let goal_x = grid.xs[goal_gx];
-    let goal_y = grid.ys[goal_gy];
+    let (min_gx, max_gx, min_gy, max_gy) = match pass.window {
+        Some(w) => (w.min_gx, w.max_gx, w.min_gy, w.max_gy),
+        None => (
+            0,
+            grid.nx().saturating_sub(1),
+            0,
+            grid.ny().saturating_sub(1),
+        ),
+    };
+
     let goal_state = scratch.goal_state_id();
 
     let start_state = scratch.state_id(start_gx, start_gy, start_dir);
-    let h0 = quantize_cost((grid.xs[start_gx] - goal_x).abs() + (grid.ys[start_gy] - goal_y).abs());
+    let h0 = compute_heuristic(
+        grid,
+        (start_gx, start_gy, start_dir),
+        (goal_gx, goal_gy, exit_dir),
+        weights.bend,
+        pass.weighted_heuristic,
+    );
     scratch.set_g(start_state, 0, NO_PARENT);
-    scratch.heap.push(Reverse(HeapEntry {
-        f_score: h0,
-        g_score: 0,
-        bends: 0,
-        gx: start_gx as u16,
-        gy: start_gy as u16,
-        dir: start_dir as u8,
-        is_goal: false,
-    }));
+    scratch.heap.push(Reverse(HeapEntry::new(
+        h0, 0, 0, start_gx, start_gy, start_dir, false,
+    )));
 
     let mut expansions = 0usize;
 
     while let Some(Reverse(cur)) = scratch.heap.pop() {
-        if cur.is_goal {
-            if cur.g_score > scratch.get_g(goal_state) {
+        let cur_g = cur.g_score();
+        if cur.is_goal() {
+            if cur_g > scratch.get_g(goal_state) {
                 continue;
             }
-            return Some(reconstruct_path(scratch, grid, goal_state));
+            return AStarOutcome::Found(reconstruct_path(scratch, grid, goal_state));
         }
 
-        let gx = cur.gx as usize;
-        let gy = cur.gy as usize;
-        let cur_dir = Dir::from_u8(cur.dir);
+        let gx = cur.gx();
+        let gy = cur.gy();
+        let cur_dir = cur.dir();
         let cur_state = scratch.state_id(gx, gy, cur_dir);
 
-        if cur.g_score > scratch.get_g(cur_state) {
+        if cur_g > scratch.get_g(cur_state) {
             continue;
         }
 
         expansions += 1;
-        if expansions > weights.max_expansions {
-            return None;
+        if expansions > pass.max_expansions {
+            return AStarOutcome::Exhausted;
         }
+
+        let cur_bends = cur.bends();
 
         // Check goal arrival -> transition into virtual goal state accounting for final bend.
         if gx == goal_gx && gy == goal_gy {
@@ -1848,123 +2837,260 @@ fn run_astar(
                     } else {
                         0
                     };
-                let final_g = cur.g_score.saturating_add(term_bend);
+                let final_g = cur_g.saturating_add(term_bend);
                 if final_g < scratch.get_g(goal_state) {
                     scratch.set_g(goal_state, final_g, cur_state as u32);
-                    scratch.heap.push(Reverse(HeapEntry {
-                        f_score: final_g,
-                        g_score: final_g,
-                        bends: cur.bends + u32::from(term_bend > 0),
-                        gx: cur.gx,
-                        gy: cur.gy,
-                        dir: cur.dir,
-                        is_goal: true,
-                    }));
+                    scratch.heap.push(Reverse(HeapEntry::new(
+                        final_g,
+                        final_g,
+                        cur_bends + u32::from(term_bend > 0),
+                        gx,
+                        gy,
+                        cur_dir,
+                        true,
+                    )));
                 }
             }
         }
 
-        // Expand 4 orthogonal cardinal neighbors.
-        let neighbors: [(Dir, Option<(usize, usize)>); 4] = [
-            (
-                Dir::East,
-                if gx + 1 < grid.nx() {
-                    Some((gx + 1, gy))
-                } else {
-                    None
-                },
-            ),
-            (Dir::West, if gx > 0 { Some((gx - 1, gy)) } else { None }),
-            (
-                Dir::South,
-                if gy + 1 < grid.ny() {
-                    Some((gx, gy + 1))
-                } else {
-                    None
-                },
-            ),
-            (Dir::North, if gy > 0 { Some((gx, gy - 1)) } else { None }),
-        ];
+        // Charge vertex crossing penalty when passing straight OR turning through a vertex
+        // occupied perpendicularly by an existing straight segment (P3-2).
+        let vertex_cross_cost = if pass.use_penalties && cur_dir != Dir::None {
+            penalties.vertex_crossing_penalty(gx, gy, cur_dir, weights.crossing)
+        } else {
+            0
+        };
 
-        for (next_dir, opt_next) in neighbors {
-            let Some((nx_i, ny_i)) = opt_next else {
-                continue;
-            };
+        for next_dir in [Dir::East, Dir::West, Dir::South, Dir::North] {
             // Never immediately reverse 180 degrees.
             if cur_dir != Dir::None && next_dir == cur_dir.opposite() {
                 continue;
             }
 
-            let (blocked, edge_len, dyn_extra, soft_clear) = match next_dir {
-                Dir::East => {
-                    let b = obs_map.is_h_blocked(gx, gy, &obs_ctx);
-                    let len = grid.xs[gx + 1] - grid.xs[gx];
-                    let extra = penalties.h_edge_penalty(gx, gy);
-                    let soft = obs_map.h_soft_clearance_penalty(gx, gy, enforce_inflated);
-                    (b, len, extra, soft)
-                }
-                Dir::West => {
-                    let b = obs_map.is_h_blocked(gx - 1, gy, &obs_ctx);
-                    let len = grid.xs[gx] - grid.xs[gx - 1];
-                    let extra = penalties.h_edge_penalty(gx - 1, gy);
-                    let soft = obs_map.h_soft_clearance_penalty(gx - 1, gy, enforce_inflated);
-                    (b, len, extra, soft)
-                }
-                Dir::South => {
-                    let b = obs_map.is_v_blocked(gx, gy, &obs_ctx);
-                    let len = grid.ys[gy + 1] - grid.ys[gy];
-                    let extra = penalties.v_edge_penalty(gx, gy);
-                    let soft = obs_map.v_soft_clearance_penalty(gx, gy, enforce_inflated);
-                    (b, len, extra, soft)
-                }
-                Dir::North => {
-                    let b = obs_map.is_v_blocked(gx, gy - 1, &obs_ctx);
-                    let len = grid.ys[gy] - grid.ys[gy - 1];
-                    let extra = penalties.v_edge_penalty(gx, gy - 1);
-                    let soft = obs_map.v_soft_clearance_penalty(gx, gy - 1, enforce_inflated);
-                    (b, len, extra, soft)
-                }
-                Dir::None => continue,
-            };
+            // Advance 1 step (or jump straight across non-highway rails until hitting a global
+            // highway, an obstacle boundary face, an obstacle wall, or the start/goal/window rail).
+            let (mut cx, mut cy) = (gx, gy);
+            let mut accum_cost = 0u64;
+            let mut moved = false;
 
-            if blocked {
+            loop {
+                let (next_cx, next_cy, sub_blocked, edge_len_q, dyn_extra, soft_clear) =
+                    match next_dir {
+                        Dir::East => {
+                            if cx >= max_gx {
+                                break;
+                            }
+                            let b = obs_map.is_h_blocked(cx, cy, &obs_ctx);
+                            let len = grid.dx_q[cx];
+                            let extra = if pass.use_penalties {
+                                penalties.h_edge_penalty(cx, cy)
+                            } else {
+                                0
+                            };
+                            let soft = if pass.use_penalties {
+                                obs_map.h_soft_clearance_penalty(cx, cy, len, pass.enforce_inflated)
+                            } else {
+                                0
+                            };
+                            (cx + 1, cy, b, len, extra, soft)
+                        }
+                        Dir::West => {
+                            if cx <= min_gx {
+                                break;
+                            }
+                            let b = obs_map.is_h_blocked(cx - 1, cy, &obs_ctx);
+                            let len = grid.dx_q[cx - 1];
+                            let extra = if pass.use_penalties {
+                                penalties.h_edge_penalty(cx - 1, cy)
+                            } else {
+                                0
+                            };
+                            let soft = if pass.use_penalties {
+                                obs_map.h_soft_clearance_penalty(
+                                    cx - 1,
+                                    cy,
+                                    len,
+                                    pass.enforce_inflated,
+                                )
+                            } else {
+                                0
+                            };
+                            (cx - 1, cy, b, len, extra, soft)
+                        }
+                        Dir::South => {
+                            if cy >= max_gy {
+                                break;
+                            }
+                            let b = obs_map.is_v_blocked(cx, cy, &obs_ctx);
+                            let len = grid.dy_q[cy];
+                            let extra = if pass.use_penalties {
+                                penalties.v_edge_penalty(cx, cy)
+                            } else {
+                                0
+                            };
+                            let soft = if pass.use_penalties {
+                                obs_map.v_soft_clearance_penalty(cx, cy, len, pass.enforce_inflated)
+                            } else {
+                                0
+                            };
+                            (cx, cy + 1, b, len, extra, soft)
+                        }
+                        Dir::North => {
+                            if cy <= min_gy {
+                                break;
+                            }
+                            let b = obs_map.is_v_blocked(cx, cy - 1, &obs_ctx);
+                            let len = grid.dy_q[cy - 1];
+                            let extra = if pass.use_penalties {
+                                penalties.v_edge_penalty(cx, cy - 1)
+                            } else {
+                                0
+                            };
+                            let soft = if pass.use_penalties {
+                                obs_map.v_soft_clearance_penalty(
+                                    cx,
+                                    cy - 1,
+                                    len,
+                                    pass.enforce_inflated,
+                                )
+                            } else {
+                                0
+                            };
+                            (cx, cy - 1, b, len, extra, soft)
+                        }
+                        Dir::None => break,
+                    };
+
+                if sub_blocked {
+                    // Stop right before the blocking obstacle if we already moved >= 1 clear cell.
+                    break;
+                }
+
+                // Charge straight crossing penalty on skipped intermediate vertices.
+                if moved && pass.use_penalties {
+                    accum_cost = accum_cost.saturating_add(penalties.vertex_crossing_penalty(
+                        cx,
+                        cy,
+                        next_dir,
+                        weights.crossing,
+                    ));
+                }
+
+                accum_cost = accum_cost
+                    .saturating_add(edge_len_q)
+                    .saturating_add(dyn_extra)
+                    .saturating_add(soft_clear);
+                cx = next_cx;
+                cy = next_cy;
+                moved = true;
+
+                if !pass.jump_port_rails {
+                    break;
+                }
+
+                let stop = match next_dir {
+                    Dir::East | Dir::West => {
+                        obs_map.stop_h[cy * obs_map.nx + cx]
+                            || cx == start_gx
+                            || cx == goal_gx
+                            || cx == min_gx
+                            || cx == max_gx
+                    }
+                    Dir::South | Dir::North => {
+                        obs_map.stop_v[cx * obs_map.ny + cy]
+                            || cy == start_gy
+                            || cy == goal_gy
+                            || cy == min_gy
+                            || cy == max_gy
+                    }
+                    Dir::None => true,
+                };
+                if stop {
+                    break;
+                }
+            }
+
+            if !moved {
                 continue;
             }
 
+            let nx_i = cx;
+            let ny_i = cy;
+
             let is_bend = cur_dir != Dir::None && cur_dir != next_dir;
             let bend_cost = if is_bend { weights.bend } else { 0 };
-            let cross_cost = if cur_dir == next_dir {
-                penalties.straight_crossing_penalty(gx, gy, next_dir, weights.crossing)
-            } else {
-                0
-            };
 
-            let step_cost = quantize_cost(edge_len)
+            let step_cost = accum_cost
                 .saturating_add(bend_cost)
-                .saturating_add(cross_cost)
-                .saturating_add(dyn_extra)
-                .saturating_add(soft_clear);
+                .saturating_add(vertex_cross_cost);
 
-            let next_g = cur.g_score.saturating_add(step_cost);
+            let next_g = cur_g.saturating_add(step_cost);
             let next_state = scratch.state_id(nx_i, ny_i, next_dir);
             if next_g < scratch.get_g(next_state) {
                 scratch.set_g(next_state, next_g, cur_state as u32);
-                let h =
-                    quantize_cost((grid.xs[nx_i] - goal_x).abs() + (grid.ys[ny_i] - goal_y).abs());
-                scratch.heap.push(Reverse(HeapEntry {
-                    f_score: next_g.saturating_add(h),
-                    g_score: next_g,
-                    bends: cur.bends + u32::from(is_bend),
-                    gx: nx_i as u16,
-                    gy: ny_i as u16,
-                    dir: next_dir as u8,
-                    is_goal: false,
-                }));
+                let h = compute_heuristic(
+                    grid,
+                    (nx_i, ny_i, next_dir),
+                    (goal_gx, goal_gy, exit_dir),
+                    weights.bend,
+                    pass.weighted_heuristic,
+                );
+                scratch.heap.push(Reverse(HeapEntry::new(
+                    next_g.saturating_add(h),
+                    next_g,
+                    cur_bends + u32::from(is_bend),
+                    nx_i,
+                    ny_i,
+                    next_dir,
+                    false,
+                )));
             }
         }
     }
 
-    None
+    AStarOutcome::Unreachable
+}
+
+/// Deterministic Hanan-local orthogonal cleanup: removes non-finite points, consecutive
+/// duplicates, forward-collinear vertices, AND 180-degree zero-width reversal spurs
+/// (`p0 -> p1 -> p2` folding back onto `p0 -> p1`) while preserving source/target endpoints.
+fn simplify_hanan_polyline(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    for &pt in points {
+        if !is_finite_point(pt) {
+            continue;
+        }
+        loop {
+            if let Some(&last) = out.last()
+                && points_close(last, pt)
+            {
+                break;
+            }
+            if out.len() >= 2 {
+                let p0 = out[out.len() - 2];
+                let p1 = out[out.len() - 1];
+                if is_collinear_any(p0, p1, pt) {
+                    out.pop();
+                    continue;
+                }
+            }
+            out.push(pt);
+            break;
+        }
+    }
+    out
+}
+
+fn is_collinear_any(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> bool {
+    let d1 = [p1[0] - p0[0], p1[1] - p0[1]];
+    let d2 = [p2[0] - p1[0], p2[1] - p1[1]];
+    let len1 = hypot(d1[0], d1[1]);
+    let len2 = hypot(d2[0], d2[1]);
+    if len1 <= EPS || len2 <= EPS {
+        return true;
+    }
+    let cross_norm = (d1[0] * d2[1] - d1[1] * d2[0]) / (len1 * len2);
+    cross_norm.abs() <= EPS
 }
 
 fn reconstruct_path(scratch: &AStarScratch, grid: &HananGrid, goal_state: usize) -> Vec<[f64; 2]> {
@@ -1989,7 +3115,7 @@ fn ensure_valid_polyline(
     fallback_router: &OrthogonalStubRouter,
     cfg: &RouteConfig,
 ) -> Vec<[f64; 2]> {
-    let clean = simplify_orthogonal(&poly);
+    let clean = simplify_hanan_polyline(&poly);
     let min_len = if points_close(prep.p_src, prep.p_dst) {
         1
     } else {
@@ -2045,12 +3171,24 @@ fn select_label_anchor(
             .iter()
             .all(|obs| !point_in_rect(mid, obs.inflated));
 
+        let ax0 = a[0].min(b[0]);
+        let ax1 = a[0].max(b[0]);
+        let ay0 = a[1].min(b[1]);
+        let ay1 = a[1].max(b[1]);
+
         let mut has_crossing = false;
         'outer: for (other_idx, other_pts) in polylines.iter().enumerate() {
             if other_idx == edge_idx || other_pts.len() < 2 {
                 continue;
             }
             for other_seg in other_pts.windows(2) {
+                let bx0 = other_seg[0][0].min(other_seg[1][0]);
+                let bx1 = other_seg[0][0].max(other_seg[1][0]);
+                let by0 = other_seg[0][1].min(other_seg[1][1]);
+                let by1 = other_seg[0][1].max(other_seg[1][1]);
+                if ax1 < bx0 - EPS || bx1 < ax0 - EPS || ay1 < by0 - EPS || by1 < ay0 - EPS {
+                    continue;
+                }
                 if segments_properly_cross(a, b, other_seg[0], other_seg[1]) {
                     has_crossing = true;
                     break 'outer;
@@ -2905,5 +4043,705 @@ mod tests {
         let grid = build_hanan_grid(&indexed, &prepared, 6.0, 12.0, 8.0);
         assert!(grid.nx() <= MAX_GRID_AXIS, "nx={} > 160", grid.nx());
         assert!(grid.ny() <= MAX_GRID_AXIS, "ny={} > 160", grid.ny());
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+    }
+
+    fn jittered_dense_case(
+        seed: u64,
+        n_nodes: usize,
+        n_edges: usize,
+    ) -> (Vec<Obstacle>, Vec<RouteRequest>) {
+        let mut r = Lcg(seed);
+        let cols = 8usize;
+        let mut obstacles = Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let c = i % cols;
+            let rr = i / cols;
+            let x0 = c as f64 * 150.0 + r.next() * 30.0;
+            let y0 = rr as f64 * 110.0 + r.next() * 25.0;
+            let w = 60.0 + r.next() * 40.0;
+            let h = 30.0 + r.next() * 30.0;
+            obstacles.push(Obstacle {
+                id: format!("n{i}"),
+                rect: Rect2D::new(x0, y0, x0 + w, y0 + h),
+                margin: 10.0,
+            });
+        }
+        let mut requests = Vec::with_capacity(n_edges);
+        for k in 0..n_edges {
+            let s = (r.next() * n_nodes as f64) as usize % n_nodes;
+            let mut t = (r.next() * n_nodes as f64) as usize % n_nodes;
+            if t == s {
+                t = (t + 1) % n_nodes;
+            }
+            let a = obstacles[s].rect;
+            let b = obstacles[t].rect;
+            let (acx, acy) = (0.5 * (a.x0 + a.x1), 0.5 * (a.y0 + a.y1));
+            let (bcx, bcy) = (0.5 * (b.x0 + b.x1), 0.5 * (b.y0 + b.y1));
+            let (sp, tp) = if (bcx - acx).abs() >= (bcy - acy).abs() {
+                if bcx > acx {
+                    ((PortSide::East, [a.x1, acy]), (PortSide::West, [b.x0, bcy]))
+                } else {
+                    ((PortSide::West, [a.x0, acy]), (PortSide::East, [b.x1, bcy]))
+                }
+            } else if bcy > acy {
+                (
+                    (PortSide::South, [acx, a.y1]),
+                    (PortSide::North, [bcx, b.y0]),
+                )
+            } else {
+                (
+                    (PortSide::North, [acx, a.y0]),
+                    (PortSide::South, [bcx, b.y1]),
+                )
+            };
+            requests.push(req(
+                &format!("e{k}"),
+                anchor(&obstacles[s].id, sp.0, sp.1),
+                anchor(&obstacles[t].id, tp.0, tp.1),
+                true,
+            ));
+        }
+        (obstacles, requests)
+    }
+
+    fn non_endpoint_raw_pierces(
+        points: &[[f64; 2]],
+        obstacles: &[Obstacle],
+        src_id: &str,
+        dst_id: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for obs in obstacles {
+            if obs.id == src_id || obs.id == dst_id {
+                continue;
+            }
+            let r = [obs.rect.x0, obs.rect.y0, obs.rect.x1, obs.rect.y1];
+            if points
+                .windows(2)
+                .any(|w| ortho_segment_intersects_rect_interior(w[0], w[1], r))
+            {
+                out.push(obs.id.clone());
+            }
+        }
+        out
+    }
+
+    fn has_reversal_spur(points: &[[f64; 2]]) -> bool {
+        for win in points.windows(3) {
+            let d1 = [win[1][0] - win[0][0], win[1][1] - win[0][1]];
+            let d2 = [win[2][0] - win[1][0], win[2][1] - win[1][1]];
+            let len1 = crate::hypot(d1[0], d1[1]);
+            let len2 = crate::hypot(d2[0], d2[1]);
+            if len1 <= EPS || len2 <= EPS {
+                continue;
+            }
+            let dot_norm = (d1[0] * d2[0] + d1[1] * d2[1]) / (len1 * len2);
+            if dot_norm < -EPS {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn max_interior_overlap_excl_stubs(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
+        let sa: Vec<[[f64; 2]; 2]> = a.windows(2).map(|w| [w[0], w[1]]).collect();
+        let sb: Vec<[[f64; 2]; 2]> = b.windows(2).map(|w| [w[0], w[1]]).collect();
+        let mut best = 0.0f64;
+        for (i, &x) in sa.iter().enumerate() {
+            if i == 0 || i + 1 == sa.len() {
+                continue;
+            }
+            for (j, &y) in sb.iter().enumerate() {
+                if j == 0 || j + 1 == sb.len() {
+                    continue;
+                }
+                let xh = (x[0][1] - x[1][1]).abs() <= EPS;
+                let yh = (y[0][1] - y[1][1]).abs() <= EPS;
+                if xh && yh && (x[0][1] - y[0][1]).abs() <= EPS {
+                    let lo = x[0][0].min(x[1][0]).max(y[0][0].min(y[1][0]));
+                    let hi = x[0][0].max(x[1][0]).min(y[0][0].max(y[1][0]));
+                    best = best.max(hi - lo);
+                }
+                let xv = (x[0][0] - x[1][0]).abs() <= EPS;
+                let yv = (y[0][0] - y[1][0]).abs() <= EPS;
+                if xv && yv && (x[0][0] - y[0][0]).abs() <= EPS {
+                    let lo = x[0][1].min(x[1][1]).max(y[0][1].min(y[1][1]));
+                    let hi = x[0][1].max(x[1][1]).min(y[0][1].max(y[1][1]));
+                    best = best.max(hi - lo);
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn jittered_dense_layouts_zero_raw_pierces_and_deterministic() {
+        use crate::hanan::{build_hanan_grid, index_obstacles, prepare_requests};
+
+        let router = HananAStarRouter::default();
+        let cfg = RouteConfig::default();
+        let cases = [
+            (1u64, 20usize, 30usize),
+            (2, 40, 60),
+            (3, 40, 80),
+            (5, 20, 20),
+            (6, 20, 20),
+            (7, 40, 40),
+        ];
+
+        for (seed, nn, ne) in cases {
+            let (obstacles, requests) = jittered_dense_case(seed, nn, ne);
+            let indexed = index_obstacles(&obstacles, cfg.clearance);
+            let prepared = prepare_requests(
+                &requests,
+                &indexed,
+                cfg.clearance,
+                cfg.stub_len,
+                router.config.bus_spacing,
+            );
+            let grid = build_hanan_grid(
+                &indexed,
+                &prepared,
+                cfg.clearance,
+                cfg.stub_len,
+                router.config.bus_spacing,
+            );
+
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            let t0 = std::time::Instant::now();
+            let out1 = router.route_all(&obstacles, &requests, &cfg);
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let out2 = router.route_all(&obstacles, &requests, &cfg);
+            assert_eq!(out1, out2, "seed={seed} must be byte-identical on repeat");
+
+            let mut pierced = 0usize;
+            for (edge, request) in out1.iter().zip(&requests) {
+                assert_strictly_orthogonal(&edge.points);
+                assert!(
+                    !has_reversal_spur(&edge.points),
+                    "seed={seed} edge {} has 180-degree spur: {:?}",
+                    edge.id,
+                    edge.points
+                );
+                let hits = non_endpoint_raw_pierces(
+                    &edge.points,
+                    &obstacles,
+                    &request.source.node_id,
+                    &request.target.node_id,
+                );
+                if !hits.is_empty() {
+                    pierced += 1;
+                }
+            }
+
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            println!(
+                "JITTERED_SEED seed={seed} nodes={nn} edges={ne} grid={}x{} pierced={pierced} ms={elapsed_ms:.3}",
+                grid.nx(),
+                grid.ny()
+            );
+
+            assert_eq!(
+                pierced, 0,
+                "seed={seed} ({nn} nodes / {ne} edges) had {pierced} non-endpoint raw obstacle pierces"
+            );
+        }
+    }
+
+    #[test]
+    fn close_facing_parallel_bus_has_zero_spurs_and_clean_lanes_when_wide() {
+        use crate::hanan::simplify_hanan_polyline;
+
+        // Direct unit checks for Hanan-local 180-degree spur collapse.
+        assert_eq!(
+            simplify_hanan_polyline(&[
+                [80.0, 50.0],
+                [82.0, 50.0],
+                [82.0, 38.0],
+                [82.0, 50.0],
+                [84.0, 50.0],
+            ]),
+            vec![[80.0, 50.0], [84.0, 50.0]]
+        );
+        assert_eq!(
+            simplify_hanan_polyline(&[[0.0, 0.0], [10.0, 0.0], [6.0, 0.0], [6.0, 10.0]]),
+            vec![[0.0, 0.0], [6.0, 0.0], [6.0, 10.0]]
+        );
+
+        let router = HananAStarRouter::default();
+        let cfg = RouteConfig::default();
+
+        // Tight/flush gaps (`0, 4, 6`): zero 180-degree spurs and zero interior overlaps.
+        for gap in [0.0, 4.0, 6.0] {
+            for k in [2usize, 3, 4] {
+                let obstacles = vec![
+                    Obstacle {
+                        id: "a".to_owned(),
+                        rect: Rect2D::new(0.0, 0.0, 80.0, 100.0),
+                        margin: 10.0,
+                    },
+                    Obstacle {
+                        id: "b".to_owned(),
+                        rect: Rect2D::new(80.0 + gap, 0.0, 160.0 + gap, 100.0),
+                        margin: 10.0,
+                    },
+                ];
+                let requests: Vec<RouteRequest> = (0..k)
+                    .map(|i| {
+                        req(
+                            &format!("e{i}"),
+                            anchor("a", PortSide::East, [80.0, 50.0]),
+                            anchor("b", PortSide::West, [80.0 + gap, 50.0]),
+                            true,
+                        )
+                    })
+                    .collect();
+                let out = router.route_all(&obstacles, &requests, &cfg);
+                assert_eq!(out.len(), k);
+                for edge in &out {
+                    assert!(
+                        !has_reversal_spur(&edge.points),
+                        "gap={gap} k={k} edge {} has spur: {:?}",
+                        edge.id,
+                        edge.points
+                    );
+                    if gap > 0.0 {
+                        assert_strictly_orthogonal(&edge.points);
+                    }
+                }
+                for i in 0..k {
+                    for j in (i + 1)..k {
+                        let ov = max_interior_overlap_excl_stubs(&out[i].points, &out[j].points);
+                        assert!(
+                            ov <= EPS,
+                            "gap={gap} k={k} edges {i}/{j} interior overlap={ov}: {:?} vs {:?}",
+                            out[i].points,
+                            out[j].points
+                        );
+                    }
+                }
+            }
+        }
+
+        // Wide enough gaps (`>= 9.0`) keep distinct non-overlapping lanes.
+        for gap in [9.0, 20.0] {
+            let obstacles = vec![
+                Obstacle {
+                    id: "a".to_owned(),
+                    rect: Rect2D::new(0.0, 0.0, 80.0, 100.0),
+                    margin: 10.0,
+                },
+                Obstacle {
+                    id: "b".to_owned(),
+                    rect: Rect2D::new(80.0 + gap, 0.0, 160.0 + gap, 100.0),
+                    margin: 10.0,
+                },
+            ];
+            let requests: Vec<RouteRequest> = (0..4)
+                .map(|i| {
+                    req(
+                        &format!("e{i}"),
+                        anchor("a", PortSide::East, [80.0, 50.0]),
+                        anchor("b", PortSide::West, [80.0 + gap, 50.0]),
+                        true,
+                    )
+                })
+                .collect();
+            let out = router.route_all(&obstacles, &requests, &cfg);
+            for edge in &out {
+                assert_strictly_orthogonal(&edge.points);
+                assert!(!has_reversal_spur(&edge.points));
+            }
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert!(
+                        !interior_collinear_overlap(&out[i].points, &out[j].points),
+                        "gap={gap} edges {i}/{j} overlap: {:?} vs {:?}",
+                        out[i].points,
+                        out[j].points
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_direction_blocked_bus_has_zero_overlap_and_zero_piercing() {
+        let router = HananAStarRouter::default();
+        let cfg = RouteConfig::default();
+
+        let obstacles = vec![
+            Obstacle {
+                id: "a".to_owned(),
+                rect: Rect2D::new(0.0, 0.0, 80.0, 100.0),
+                margin: 10.0,
+            },
+            Obstacle {
+                id: "b".to_owned(),
+                rect: Rect2D::new(400.0, 0.0, 480.0, 100.0),
+                margin: 10.0,
+            },
+            Obstacle {
+                id: "blk".to_owned(),
+                rect: Rect2D::new(180.0, -20.0, 300.0, 120.0),
+                margin: 10.0,
+            },
+        ];
+
+        let mut requests: Vec<RouteRequest> = (0..3)
+            .map(|i| {
+                req(
+                    &format!("f{i}"),
+                    anchor("a", PortSide::East, [80.0, 50.0]),
+                    anchor("b", PortSide::West, [400.0, 50.0]),
+                    true,
+                )
+            })
+            .collect();
+        requests.push(req(
+            "r0",
+            anchor("b", PortSide::West, [400.0, 50.0]),
+            anchor("a", PortSide::East, [80.0, 50.0]),
+            true,
+        ));
+
+        let out = router.route_all(&obstacles, &requests, &cfg);
+        assert_eq!(out.len(), 4);
+
+        for (edge, request) in out.iter().zip(&requests) {
+            assert_strictly_orthogonal(&edge.points);
+            assert!(!has_reversal_spur(&edge.points));
+            let hits = non_endpoint_raw_pierces(
+                &edge.points,
+                &obstacles,
+                &request.source.node_id,
+                &request.target.node_id,
+            );
+            assert!(
+                hits.is_empty(),
+                "edge {} pierced {hits:?}: {:?}",
+                edge.id,
+                edge.points
+            );
+        }
+
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let ov = max_interior_overlap_excl_stubs(&out[i].points, &out[j].points);
+                assert!(
+                    ov <= EPS,
+                    "mixed-dir bus edges {} and {} overlapped by {ov:.3}px:\n  {:?}\n  {:?}",
+                    out[i].id,
+                    out[j].id,
+                    out[i].points,
+                    out[j].points
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier0_overflow_retains_obstacle_rails_and_zero_piercing() {
+        use crate::hanan::{MAX_GRID_AXIS, build_hanan_grid, index_obstacles, prepare_requests};
+
+        let router = HananAStarRouter::default();
+        let cfg = RouteConfig::default();
+
+        // Seed 4 style: 40 jittered nodes / 120 random edges.
+        let (obstacles, requests) = jittered_dense_case(4, 40, 120);
+        let indexed = index_obstacles(&obstacles, cfg.clearance);
+        let prepared = prepare_requests(
+            &requests,
+            &indexed,
+            cfg.clearance,
+            cfg.stub_len,
+            router.config.bus_spacing,
+        );
+        let grid = build_hanan_grid(
+            &indexed,
+            &prepared,
+            cfg.clearance,
+            cfg.stub_len,
+            router.config.bus_spacing,
+        );
+
+        assert!(grid.nx() <= MAX_GRID_AXIS);
+        assert!(grid.ny() <= MAX_GRID_AXIS);
+
+        let mut retained_inf = 0usize;
+        for obs in &indexed {
+            for x in [obs.inflated[0], obs.inflated[2]] {
+                if grid.find_x(x).is_some() {
+                    retained_inf += 1;
+                }
+            }
+            for y in [obs.inflated[1], obs.inflated[3]] {
+                if grid.find_y(y).is_some() {
+                    retained_inf += 1;
+                }
+            }
+        }
+        assert!(
+            retained_inf >= 140,
+            "expected inflated obstacle rails retained under >160 coord pressure, got {retained_inf}"
+        );
+
+        let out = router.route_all(&obstacles, &requests, &cfg);
+        let mut pierced = 0usize;
+        for (edge, request) in out.iter().zip(&requests) {
+            assert_strictly_orthogonal(&edge.points);
+            if !non_endpoint_raw_pierces(
+                &edge.points,
+                &obstacles,
+                &request.source.node_id,
+                &request.target.node_id,
+            )
+            .is_empty()
+            {
+                pierced += 1;
+            }
+        }
+        assert_eq!(
+            pierced, 0,
+            "seed 4 (40 nodes / 120 edges) pierced {pierced}"
+        );
+
+        // Distinct-port stress test (80 nodes / 40 edges with all-distinct port coordinates).
+        let mut obs2 = Vec::with_capacity(80);
+        let mut reqs2 = Vec::with_capacity(40);
+        for i in 0..40 {
+            let x = i as f64 * 37.3;
+            let y = i as f64 * 23.7;
+            obs2.push(Obstacle {
+                id: format!("s{i}"),
+                rect: Rect2D::new(x, y, x + 20.0, y + 10.0),
+                margin: 10.0,
+            });
+            let tx = x + 500.0 + i as f64 * 1.1;
+            let ty = y + 300.0 + i as f64 * 0.7;
+            obs2.push(Obstacle {
+                id: format!("t{i}"),
+                rect: Rect2D::new(tx, ty, tx + 20.0, ty + 10.0),
+                margin: 10.0,
+            });
+            reqs2.push(req(
+                &format!("e{i}"),
+                anchor(&format!("s{i}"), PortSide::East, [x + 20.0, y + 5.0]),
+                anchor(&format!("t{i}"), PortSide::West, [tx, ty + 5.0]),
+                true,
+            ));
+        }
+        let out2 = router.route_all(&obs2, &reqs2, &cfg);
+        let mut pierced2 = 0usize;
+        for (edge, request) in out2.iter().zip(&reqs2) {
+            assert_strictly_orthogonal(&edge.points);
+            if !non_endpoint_raw_pierces(
+                &edge.points,
+                &obs2,
+                &request.source.node_id,
+                &request.target.node_id,
+            )
+            .is_empty()
+            {
+                pierced2 += 1;
+            }
+        }
+        assert_eq!(
+            pierced2, 0,
+            "80-node all-distinct overflow stress test pierced {pierced2}"
+        );
+    }
+
+    #[test]
+    fn dynamic_penalty_map_charges_perpendicular_turn_vertex_crossings() {
+        use crate::hanan::{AStarWeights, Dir, DynamicPenaltyMap, HananGrid, quantize_cost};
+
+        let grid = HananGrid::from_axes(vec![0.0, 50.0, 100.0], vec![0.0, 50.0, 100.0]);
+        let weights = AStarWeights {
+            bend: quantize_cost(12.0),
+            crossing: quantize_cost(40.0),
+            overlap: quantize_cost(500.0),
+            crowding: quantize_cost(12.0),
+            max_expansions: 1024,
+        };
+        let mut map = DynamicPenaltyMap::new(grid.nx(), grid.ny());
+        map.record_polyline(&grid, &[[0.0, 50.0], [100.0, 50.0]], 8.0, &weights);
+
+        // Entering (50, 50) vertically (perpendicular to the horizontal segment) charges crossing
+        // whether going straight or turning, while endpoints (0, 50) / (100, 50) remain clean.
+        assert_eq!(
+            map.vertex_crossing_penalty(1, 1, Dir::South, weights.crossing),
+            weights.crossing
+        );
+        assert_eq!(
+            map.vertex_crossing_penalty(1, 1, Dir::North, weights.crossing),
+            weights.crossing
+        );
+        assert_eq!(
+            map.vertex_crossing_penalty(1, 1, Dir::East, weights.crossing),
+            0
+        );
+        assert_eq!(
+            map.vertex_crossing_penalty(0, 1, Dir::South, weights.crossing),
+            0
+        );
+    }
+
+    #[test]
+    fn degenerate_inputs_and_tiny_budget_stay_finite_orthogonal_and_obstacle_clear() {
+        let cfg = RouteConfig::default();
+        let router = HananAStarRouter::default();
+
+        // Degenerate coordinate cases: huge/MAX/NaN/zero-size/Center/bad-normal.
+        let cases: Vec<(&str, Vec<Obstacle>, Vec<RouteRequest>)> = vec![
+            (
+                "huge",
+                vec![Obstacle {
+                    id: "blk".to_owned(),
+                    rect: Rect2D::new(1e300, 1e300, 1.5e300, 1.5e300),
+                    margin: 10.0,
+                }],
+                vec![req(
+                    "e",
+                    anchor("a", PortSide::East, [0.0, 0.0]),
+                    anchor("b", PortSide::West, [2e300, 2e300]),
+                    true,
+                )],
+            ),
+            (
+                "max",
+                vec![Obstacle {
+                    id: "blk".to_owned(),
+                    rect: Rect2D::new(-f64::MAX, -f64::MAX, f64::MAX, f64::MAX),
+                    margin: 10.0,
+                }],
+                vec![req(
+                    "e",
+                    anchor("a", PortSide::East, [0.0, 0.0]),
+                    anchor("b", PortSide::West, [10.0, 10.0]),
+                    true,
+                )],
+            ),
+            (
+                "nan_obs",
+                vec![Obstacle {
+                    id: "blk".to_owned(),
+                    rect: Rect2D::new(f64::NAN, 0.0, 10.0, 10.0),
+                    margin: 10.0,
+                }],
+                vec![req(
+                    "e",
+                    anchor("a", PortSide::East, [f64::NAN, 0.0]),
+                    anchor("b", PortSide::West, [f64::INFINITY, 10.0]),
+                    true,
+                )],
+            ),
+            (
+                "zero_size",
+                vec![Obstacle {
+                    id: "blk".to_owned(),
+                    rect: Rect2D::new(50.0, 0.0, 50.0, 0.0),
+                    margin: 10.0,
+                }],
+                vec![req(
+                    "e",
+                    anchor("a", PortSide::East, [0.0, 0.0]),
+                    anchor("b", PortSide::West, [100.0, 0.0]),
+                    true,
+                )],
+            ),
+            (
+                "center_ports",
+                vec![
+                    Obstacle {
+                        id: "a".to_owned(),
+                        rect: Rect2D::new(0.0, 0.0, 40.0, 40.0),
+                        margin: 10.0,
+                    },
+                    Obstacle {
+                        id: "b".to_owned(),
+                        rect: Rect2D::new(200.0, 0.0, 240.0, 40.0),
+                        margin: 10.0,
+                    },
+                    Obstacle {
+                        id: "blk".to_owned(),
+                        rect: Rect2D::new(100.0, -30.0, 140.0, 70.0),
+                        margin: 10.0,
+                    },
+                ],
+                vec![req(
+                    "e",
+                    anchor("a", PortSide::Center, [20.0, 20.0]),
+                    anchor("b", PortSide::Center, [220.0, 20.0]),
+                    true,
+                )],
+            ),
+        ];
+
+        for (name, obstacles, requests) in cases {
+            let out = router.route_all(&obstacles, &requests, &cfg);
+            assert_eq!(out.len(), 1, "{name}");
+            assert_strictly_orthogonal(&out[0].points);
+            assert!(is_finite_point(out[0].label_anchor), "{name}");
+            if name == "center_ports" {
+                assert!(
+                    non_endpoint_raw_pierces(&out[0].points, &obstacles, "a", "b").is_empty(),
+                    "center_ports pierced blk: {:?}",
+                    out[0].points
+                );
+            }
+        }
+
+        // Tiny Pass-1 budget still routes cleanly around a blocker via Pass 2/3 without piercing.
+        let tiny_router = HananAStarRouter {
+            config: HananRouterConfig {
+                max_expansions: 2,
+                ..HananRouterConfig::default()
+            },
+        };
+        let obstacles = vec![
+            Obstacle {
+                id: "a".to_owned(),
+                rect: Rect2D::new(0.0, 80.0, 80.0, 140.0),
+                margin: 10.0,
+            },
+            Obstacle {
+                id: "blk".to_owned(),
+                rect: Rect2D::new(150.0, 60.0, 230.0, 160.0),
+                margin: 10.0,
+            },
+            Obstacle {
+                id: "b".to_owned(),
+                rect: Rect2D::new(300.0, 80.0, 380.0, 140.0),
+                margin: 10.0,
+            },
+        ];
+        let requests = vec![req(
+            "e1",
+            anchor("a", PortSide::East, [80.0, 110.0]),
+            anchor("b", PortSide::West, [300.0, 110.0]),
+            true,
+        )];
+        let out = tiny_router.route_all(&obstacles, &requests, &cfg);
+        assert_strictly_orthogonal(&out[0].points);
+        assert!(
+            non_endpoint_raw_pierces(&out[0].points, &obstacles, "a", "b").is_empty(),
+            "tiny Pass-1 budget should still avoid blocker via Pass 2/3: {:?}",
+            out[0].points
+        );
     }
 }
