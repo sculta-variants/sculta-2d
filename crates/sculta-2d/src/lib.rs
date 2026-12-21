@@ -21,12 +21,15 @@ pub use compile::{CompileConfig, CompileError, CompileOutput, compile_source};
 pub use lint::{check_arrow_semantics, check_inventory_parity, lint_figure_scene};
 pub use mcp::Sculta2dMcp;
 pub use parser::{ParseError, parse};
-pub use sema::{ResolvedDiagram, SemaError, analyze};
+pub use sema::{LayoutDir, LayoutDirective, LayoutMode, ResolvedDiagram, SemaError, analyze};
 pub use session::{
     EvalOutcome, EvalRequest, ExportError, ExportOutcome, ExportRequest, InspectRequest,
     SceneSession, SceneState,
 };
-pub use solver::{SolvedLayout, SolverError, SolverInput, solve_layout};
+pub use solver::{
+    SoftLayoutSeed, SoftSeedDir, SolvedLayout, SolverError, SolverInput, solve_layout,
+    solve_layout_with_seed,
+};
 pub use topics::{AVAILABLE_TOPICS, grammar_text, topic_reference};
 
 #[cfg(test)]
@@ -457,14 +460,34 @@ route(a -> b, label="   ")
 
     #[test]
     fn synthetic_edge_skips_node_id_and_preserves_label_collision() {
-        let src = r#"
+        // Under Hanan A*, collinear middle node `edge_1` is routed around cleanly while
+        // the synthetic edge skips the occupied node ID `edge_1` -> `edge_2`.
+        let bypass_src = r#"
 a=box(h=200)
 edge_1=box("Middle",w=200,h=200)|east_of(a)
 b=box(h=200)|east_of(edge_1)
 arrow(a->b,label="X")
 "#;
-        let out = compile_source(src, &test_fonts(), CompileConfig::default())
+        let bypass_out = compile_source(bypass_src, &test_fonts(), CompileConfig::default())
             .expect("should compile with synthetic edge_2");
+        assert_eq!(bypass_out.exit_code(), ExitCode::Success);
+        let bypass_scene = bypass_out.scene.expect("scene should be present");
+        assert!(
+            bypass_scene.edges.iter().any(|e| e.id == "edge_2"),
+            "expected synthetic edge_2, got {:?}",
+            bypass_scene.edges.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+
+        // When a label is forced onto node `edge_1` (every candidate slot falls inside `edge_1`),
+        // synthetic edge ID `edge_2` must NOT falsely exempt `edge_1` from COLLISION.
+        let collide_src = r#"
+a=box("", w=20, h=20)
+b=box("", w=20, h=20)|east_of(a, gap=40)|align_y(a)
+edge_1=box("", w=500, h=500)|align_x(a)|align_y(a)
+arrow(a.east->b.west, label="X")
+"#;
+        let out = compile_source(collide_src, &test_fonts(), CompileConfig::default())
+            .expect("should compile with synthetic edge_2 and forced collision");
         assert_eq!(out.exit_code(), ExitCode::StrictLintFailure);
         let scene = out.scene.expect("scene should be present");
         assert!(
@@ -473,11 +496,12 @@ arrow(a->b,label="X")
             scene.edges.iter().map(|e| &e.id).collect::<Vec<_>>()
         );
         assert!(
-            out.report
-                .errors
-                .iter()
-                .any(|d| d.code == DiagnosticCode::Collision && d.severity == Severity::Error),
-            "expected COLLISION error for label overlapping edge_1 node, got {:?}",
+            out.report.errors.iter().any(|d| {
+                d.code == DiagnosticCode::Collision
+                    && d.severity == Severity::Error
+                    && d.target.as_deref() == Some("lbl_edge_2 <-> edge_1")
+            }),
+            "expected COLLISION error `lbl_edge_2 <-> edge_1`, got {:?}",
             out.report.errors
         );
     }

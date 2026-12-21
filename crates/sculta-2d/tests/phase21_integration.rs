@@ -189,7 +189,7 @@ fn mcp_schema_and_lazy_topic_budgets() {
     let fonts = test_fonts();
     let recipes_val = topic_reference("recipes").expect("recipes topic exists");
     let recipes = recipes_val["recipes"].as_array().expect("recipes array");
-    assert_eq!(recipes.len(), 3);
+    assert_eq!(recipes.len(), 4);
     for recipe in recipes {
         let name = recipe["name"].as_str().expect("recipe name");
         let code = recipe["code"].as_str().expect("recipe code");

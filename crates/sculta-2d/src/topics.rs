@@ -71,6 +71,22 @@ core = group("Signal Path") {
 
 arrow(src.east -> dsp.west, role="flow", label="samples")"#;
 
+const RECIPE_LAYERED_AUTO_DAG: &str = r#"pack("figure")
+units("px")
+theme("clean-light")
+layout("layered", dir="lr")
+
+client = node("Client", sublabel="Web / CLI")
+api = box("API Gateway", sublabel="REST + gRPC")
+worker = box("Job Worker", sublabel="async")
+db = box("Primary DB", sublabel="pg17")
+
+arrow(client -> api, role="flow", label="request")
+arrow(client -> api, role="flow", label="telemetry")
+arrow(api -> worker, role="flow", label="enqueue")
+arrow(api -> db, role="flow", label="read")
+arrow(worker -> db, role="flow", label="write")"#;
+
 /// Counts lexical tokens using the same estimator as `sculta-mcp`.
 ///
 /// Contiguous ASCII alphanumeric/`_` runs count as 1 token; each non-whitespace
@@ -168,6 +184,12 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                     "theme": "blueprint",
                     "description": "Grouped technical signal path with an aligned callout note.",
                     "code": RECIPE_BLUEPRINT_SCHEMATIC
+                },
+                {
+                    "name": "layered-auto-arranged-dag",
+                    "theme": "clean-light",
+                    "description": "Constraint-free layered DAG with parallel bus bundling and multi-slot edge labels.",
+                    "code": RECIPE_LAYERED_AUTO_DAG
                 }
             ]
         })),
@@ -310,7 +332,7 @@ mod tests {
         let fonts = test_fonts();
         let val = topic_reference("recipes").expect("recipes topic exists");
         let recipes = val["recipes"].as_array().expect("recipes array");
-        assert_eq!(recipes.len(), 3);
+        assert_eq!(recipes.len(), 4);
         for recipe in recipes {
             let name = recipe["name"].as_str().expect("recipe name");
             let code = recipe["code"].as_str().expect("recipe code");

@@ -7,17 +7,19 @@ use std::fmt;
 
 use sculta_core::lint::Rect2D;
 use sculta_route::{
-    EdgeRouter, Obstacle, OrthogonalStubRouter, PortAnchor, PortSide, RouteConfig, RouteRequest,
+    EdgeRouter, HananAStarRouter, LayeredSugiyamaSeeder, Obstacle, PortAnchor, PortSide,
+    RouteConfig, RouteRequest,
 };
 use sculta_scene2d::{
-    FontError, FontRegistry, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance,
-    SourceSpan, TextLayout, TextMeasurer, ThemeTokens, repel_points_rstar,
+    EdgeSegmentObstacle, FontError, FontRegistry, LabelCandidateRequest, LabelObstacle,
+    LabelerConfig, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance,
+    SourceSpan, TextLayout, TextMeasurer, ThemeTokens, place_edge_labels,
 };
 
-use crate::sema::{self, ConstraintOp, ResolvedDiagram, ResolvedNode};
+use crate::sema::{self, ConstraintOp, LayoutDir, LayoutMode, ResolvedDiagram, ResolvedNode};
 use crate::solver::{
-    self, ConflictStatement, ConstraintKind, OverflowHint, SolverConstraint, SolverError,
-    SolverInput, SolverNodeSpec, solve_layout,
+    self, ConflictStatement, ConstraintKind, OverflowHint, SoftLayoutSeed, SoftSeedDir,
+    SolverConstraint, SolverError, SolverInput, SolverNodeSpec, solve_layout_with_seed,
 };
 
 /// Default separation gap (in user units) between constrained nodes when omitted.
@@ -34,8 +36,11 @@ const MIN_CONTAINER_H: f64 = 48.0;
 /// Horizontal total padding inside container headers (`12.0` left + `12.0` right).
 const CONTAINER_HEADER_PAD_X: f64 = 24.0;
 
-/// Minimum margin kept around placed edge labels when avoiding obstacles and other labels.
-const LABEL_CLEARANCE_MARGIN: f64 = 2.0;
+/// Clearance margin kept around placed edge labels when avoiding obstacles and sibling labels.
+const LABEL_CLEARANCE: f64 = 4.0;
+
+/// Routing obstacle margin around container header strips.
+const CONTAINER_HEADER_ROUTE_MARGIN: f64 = 4.0;
 
 const MAX_DERIVED_EXTENT: f64 = 1e9;
 
@@ -390,18 +395,102 @@ fn container_header_obstacle(
     Some(Rect2D::new(rect.x0, y0, rect.x1, y1))
 }
 
-fn expand_rect(rect: Rect2D, margin: f64) -> Rect2D {
-    Rect2D::new(
-        rect.x0 - margin,
-        rect.y0 - margin,
-        rect.x1 + margin,
-        rect.y1 + margin,
-    )
+fn ancestor_under_scope<'a>(
+    mut node_id: &'a str,
+    target_parent: Option<&str>,
+    effective_parent: &BTreeMap<&'a str, Option<&'a str>>,
+    limit: usize,
+) -> Option<&'a str> {
+    for _ in 0..=limit {
+        let parent = *effective_parent.get(node_id)?;
+        if parent == target_parent {
+            return Some(node_id);
+        }
+        node_id = parent?;
+    }
+    None
 }
 
-fn rect_overlaps_with_margin(a: Rect2D, b: Rect2D, margin: f64) -> bool {
-    let eb = expand_rect(b, margin);
-    a.x0 < eb.x1 && a.x1 > eb.x0 && a.y0 < eb.y1 && a.y1 > eb.y0
+fn build_soft_layout_seed(diagram: &ResolvedDiagram) -> Option<SoftLayoutSeed> {
+    if diagram.layout.mode != LayoutMode::Layered || diagram.nodes.len() < 2 {
+        return None;
+    }
+
+    let mut effective_parent: BTreeMap<&str, Option<&str>> = diagram
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), None))
+        .collect();
+    for constraint in &diagram.constraints {
+        if let ConstraintOp::Inside { target, .. } = &constraint.op
+            && let Some(slot) = effective_parent.get_mut(constraint.node_id.as_str())
+            && slot.is_none()
+        {
+            *slot = Some(target.as_str());
+        }
+    }
+    for node in &diagram.nodes {
+        if let Some(parent) = node.parent_id.as_deref()
+            && let Some(slot) = effective_parent.get_mut(node.id.as_str())
+            && slot.is_none()
+        {
+            *slot = Some(parent);
+        }
+    }
+
+    let mut scopes_map: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    for node in &diagram.nodes {
+        let parent_key = effective_parent
+            .get(node.id.as_str())
+            .copied()
+            .flatten()
+            .map(str::to_owned);
+        scopes_map
+            .entry(parent_key)
+            .or_default()
+            .push(node.id.clone());
+    }
+
+    let seeder = LayeredSugiyamaSeeder::default();
+    let limit = diagram.nodes.len();
+    let mut scopes: Vec<(Option<String>, solver::SeedScopeLayers)> = Vec::new();
+
+    for (scope_parent, scope_node_ids) in scopes_map {
+        if scope_node_ids.len() < 2 {
+            continue;
+        }
+        let target_parent = scope_parent.as_deref();
+        let mut projected_edges: Vec<(String, String)> = Vec::new();
+        for edge in &diagram.edges {
+            if let (Some(src_child), Some(dst_child)) = (
+                ancestor_under_scope(&edge.source_id, target_parent, &effective_parent, limit),
+                ancestor_under_scope(&edge.target_id, target_parent, &effective_parent, limit),
+            ) && src_child != dst_child
+            {
+                projected_edges.push((src_child.to_owned(), dst_child.to_owned()));
+            }
+        }
+        let layers = seeder.assign_layers(&scope_node_ids, &projected_edges);
+        if !layers.is_empty() {
+            scopes.push((scope_parent, layers));
+        }
+    }
+
+    if scopes.is_empty() {
+        return None;
+    }
+
+    let dir = match diagram.layout.dir {
+        LayoutDir::Lr => SoftSeedDir::Lr,
+        LayoutDir::Tb => SoftSeedDir::Tb,
+    };
+
+    Some(SoftLayoutSeed {
+        dir,
+        rank_gap: diagram.layout.rank_gap,
+        node_gap: diagram.layout.node_gap,
+        scopes,
+    })
 }
 
 fn compute_depths(nodes: &[ResolvedNode]) -> BTreeMap<String, usize> {
@@ -597,18 +686,22 @@ pub fn compile_figure(
         default_gap: DEFAULT_GAP,
     };
 
-    let solved = solve_layout(&solver_input).map_err(|err| match err {
-        SolverError::Overconstrained { conflicts } => FigureBuildError::Overconstrained(conflicts),
-        SolverError::InvalidInput(msg) | SolverError::Internal(msg) => {
-            FigureBuildError::SolverInternal(msg)
-        }
-    })?;
+    let soft_seed = build_soft_layout_seed(diagram);
+    let solved =
+        solve_layout_with_seed(&solver_input, soft_seed.as_ref()).map_err(|err| match err {
+            SolverError::Overconstrained { conflicts } => {
+                FigureBuildError::Overconstrained(conflicts)
+            }
+            SolverError::InvalidInput(msg) | SolverError::Internal(msg) => {
+                FigureBuildError::SolverInternal(msg)
+            }
+        })?;
 
     // 3. Build SceneNodes with nesting-aware z_order and allowed ports.
     let depths = compute_depths(&diagram.nodes);
     let mut scene_nodes: Vec<SceneNode> = Vec::with_capacity(diagram.nodes.len());
     let mut obstacles: Vec<Obstacle> = Vec::new();
-    let mut label_obstacles: Vec<Rect2D> = Vec::new();
+    let mut label_obstacles: Vec<LabelObstacle> = Vec::new();
 
     for (node, m) in diagram.nodes.iter().zip(&measured) {
         let Some(&rect) = solved.rects.get(&node.id) else {
@@ -651,7 +744,15 @@ pub fn compile_figure(
                 m.label_lines_count,
                 m.sub_lines_count,
             ) {
-                label_obstacles.push(header_rect);
+                obstacles.push(Obstacle {
+                    id: node.id.clone(),
+                    rect: header_rect,
+                    margin: CONTAINER_HEADER_ROUTE_MARGIN,
+                });
+                label_obstacles.push(LabelObstacle {
+                    id: node.id.clone(),
+                    rect: header_rect,
+                });
             }
         } else {
             obstacles.push(Obstacle {
@@ -659,7 +760,10 @@ pub fn compile_figure(
                 rect,
                 margin: 10.0,
             });
-            label_obstacles.push(rect);
+            label_obstacles.push(LabelObstacle {
+                id: node.id.clone(),
+                rect,
+            });
         }
 
         scene_nodes.push(SceneNode {
@@ -681,7 +785,7 @@ pub fn compile_figure(
         });
     }
 
-    // 4. Resolve facing ports and route all valid edges via OrthogonalStubRouter.
+    // 4. Resolve facing ports and route all valid edges via HananAStarRouter.
     let mut resolved_ports: Vec<(PortSide, PortSide)> = Vec::with_capacity(diagram.edges.len());
     let mut requests: Vec<RouteRequest> = Vec::with_capacity(diagram.edges.len());
 
@@ -752,19 +856,18 @@ pub fn compile_figure(
         });
     }
 
-    let router = OrthogonalStubRouter;
+    let router = HananAStarRouter::default();
     let route_cfg = RouteConfig::default();
     let routed = router.route_all(&obstacles, &requests, &route_cfg);
 
     let mut edge_crossings: Vec<(String, usize, SourceProvenance)> =
         Vec::with_capacity(routed.len());
     let mut scene_edges: Vec<SceneEdge> = Vec::with_capacity(diagram.edges.len());
+    let mut edge_segments: Vec<EdgeSegmentObstacle> = Vec::new();
 
-    // 5. Measure non-empty edge labels and collect anchors for rstar repulsion.
+    // 5. Measure non-empty edge labels and collect routed edge segments.
     let mut labeled_indices: Vec<usize> = Vec::new();
     let mut measured_edge_labels: Vec<MeasuredEdgeLabel> = Vec::new();
-    let mut label_anchors: Vec<[f64; 2]> = Vec::new();
-    let mut max_pill_h: f64 = 18.0;
 
     for (idx, ((edge, route), &(src_side, dst_side))) in diagram
         .edges
@@ -775,19 +878,25 @@ pub fn compile_figure(
     {
         edge_crossings.push((edge.id.clone(), route.crossings, edge.provenance.clone()));
 
+        for win in route.points.windows(2) {
+            edge_segments.push(EdgeSegmentObstacle {
+                edge_id: edge.id.clone(),
+                p0: win[0],
+                p1: win[1],
+            });
+        }
+
         if let Some(raw_lbl) = edge.label.as_deref().filter(|s| !s.trim().is_empty()) {
             let layout =
                 measurer.layout_text(raw_lbl, tokens.edge_label_pt as f32, 400, false, None);
             let pw = (layout.width + 12.0).max(20.0);
             let ph = (layout.height + 6.0).max(14.0);
-            max_pill_h = max_pill_h.max(ph);
             labeled_indices.push(idx);
             measured_edge_labels.push(MeasuredEdgeLabel {
                 text: layout.lines.join("\n"),
                 width: pw,
                 height: ph,
             });
-            label_anchors.push(route.label_anchor);
         }
 
         scene_edges.push(SceneEdge {
@@ -807,71 +916,22 @@ pub fn compile_figure(
         });
     }
 
-    // 6. Repel coincident edge-label anchors and place pills clear of obstacles.
-    let repelled_anchors = repel_points_rstar(&label_anchors, max_pill_h.max(18.0), 64);
+    // 6. Place edge labels via `rstar` multi-slot solver against nodes, headers, foreign edges,
+    // sibling labels, and optional explicit canvas safe bounds.
     let mut used_label_ids: BTreeSet<String> = scene_nodes
         .iter()
         .map(|n| n.id.clone())
         .chain(scene_edges.iter().map(|e| e.id.clone()))
         .collect();
-    let mut placed_labels: Vec<Rect2D> = Vec::with_capacity(labeled_indices.len());
-    let mut scene_labels: Vec<SceneLabel> = Vec::with_capacity(labeled_indices.len());
+    let mut label_requests: Vec<LabelCandidateRequest> = Vec::with_capacity(labeled_indices.len());
+    let mut label_records: Vec<(usize, String, String, [f64; 2], f64, f64)> =
+        Vec::with_capacity(labeled_indices.len());
 
     for (pos, &edge_idx) in labeled_indices.iter().enumerate() {
         let lbl = &measured_edge_labels[pos];
-        let anchor = repelled_anchors[pos];
-        let pw = lbl.width;
-        let ph = lbl.height;
+        let edge = &scene_edges[edge_idx];
+        let route = &routed[edge_idx];
 
-        let candidates = [
-            (0.0, 0.0),
-            (0.0, -(ph * 0.5 + 8.0)),
-            (0.0, ph * 0.5 + 8.0),
-            (pw * 0.5 + 8.0, 0.0),
-            (-(pw * 0.5 + 8.0), 0.0),
-            (0.0, -(ph + 14.0)),
-            (0.0, ph + 14.0),
-        ];
-
-        let mut chosen_rect = Rect2D::new(
-            anchor[0] - pw * 0.5,
-            anchor[1] - ph * 0.5,
-            anchor[0] + pw * 0.5,
-            anchor[1] + ph * 0.5,
-        );
-        let mut best_penalty = f64::INFINITY;
-
-        for (ox, oy) in candidates {
-            let cx = anchor[0] + ox;
-            let cy = anchor[1] + oy;
-            let cand = Rect2D::new(cx - pw * 0.5, cy - ph * 0.5, cx + pw * 0.5, cy + ph * 0.5);
-
-            let clear_of_nodes = !label_obstacles
-                .iter()
-                .any(|obs| rect_overlaps_with_margin(cand, *obs, LABEL_CLEARANCE_MARGIN));
-            let clear_of_labels = !placed_labels
-                .iter()
-                .any(|obs| rect_overlaps_with_margin(cand, *obs, LABEL_CLEARANCE_MARGIN));
-
-            if clear_of_nodes && clear_of_labels {
-                chosen_rect = cand;
-                break;
-            }
-
-            let penalty: f64 = label_obstacles
-                .iter()
-                .chain(placed_labels.iter())
-                .map(|obs| cand.intersection_area(&expand_rect(*obs, LABEL_CLEARANCE_MARGIN)))
-                .sum();
-            if penalty < best_penalty {
-                best_penalty = penalty;
-                chosen_rect = cand;
-            }
-        }
-
-        placed_labels.push(chosen_rect);
-        let edge = &mut scene_edges[edge_idx];
-        edge.label_rect = Some(chosen_rect);
         let mut label_id = format!("lbl_{}", edge.id);
         let mut suffix = 2_usize;
         while used_label_ids.contains(&label_id) {
@@ -879,10 +939,99 @@ pub fn compile_figure(
             suffix += 1;
         }
         used_label_ids.insert(label_id.clone());
+
+        label_requests.push(LabelCandidateRequest {
+            id: label_id.clone(),
+            edge_id: edge.id.clone(),
+            points: route.points.clone(),
+            anchor: route.label_anchor,
+            width: lbl.width,
+            height: lbl.height,
+        });
+        label_records.push((
+            edge_idx,
+            label_id,
+            lbl.text.clone(),
+            route.label_anchor,
+            lbl.width,
+            lbl.height,
+        ));
+    }
+
+    let canvas_bounds = match (diagram.canvas_w, diagram.canvas_h) {
+        (Some(explicit_w), Some(explicit_h)) => {
+            let mut pre_min_x = f64::INFINITY;
+            let mut pre_min_y = f64::INFINITY;
+            let mut pre_max_x = f64::NEG_INFINITY;
+            let mut pre_max_y = f64::NEG_INFINITY;
+            for node in &scene_nodes {
+                pre_min_x = pre_min_x.min(node.rect.x0);
+                pre_min_y = pre_min_y.min(node.rect.y0);
+                pre_max_x = pre_max_x.max(node.rect.x1);
+                pre_max_y = pre_max_y.max(node.rect.y1);
+            }
+            for edge in &scene_edges {
+                for &pt in &edge.points {
+                    pre_min_x = pre_min_x.min(pt[0]);
+                    pre_min_y = pre_min_y.min(pt[1]);
+                    pre_max_x = pre_max_x.max(pt[0]);
+                    pre_max_y = pre_max_y.max(pt[1]);
+                }
+            }
+            let inner_w = explicit_w - 2.0 * canvas_pad;
+            let inner_h = explicit_h - 2.0 * canvas_pad;
+            if inner_w > 0.0 && inner_h > 0.0 {
+                let (x_lo, x_hi) = if pre_min_x.is_finite()
+                    && pre_max_x.is_finite()
+                    && (pre_max_x - pre_min_x).max(0.0) <= inner_w + 1e-6
+                {
+                    (pre_min_x, pre_min_x + inner_w)
+                } else {
+                    (canvas_pad, explicit_w - canvas_pad)
+                };
+                let (y_lo, y_hi) = if pre_min_y.is_finite()
+                    && pre_max_y.is_finite()
+                    && (pre_max_y - pre_min_y).max(0.0) <= inner_h + 1e-6
+                {
+                    (pre_min_y, pre_min_y + inner_h)
+                } else {
+                    (canvas_pad, explicit_h - canvas_pad)
+                };
+                Some(Rect2D::new(x_lo, y_lo, x_hi, y_hi))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let labeler_cfg = LabelerConfig {
+        clearance: LABEL_CLEARANCE,
+        canvas_bounds,
+    };
+    let placed_map = place_edge_labels(
+        &label_requests,
+        &label_obstacles,
+        &edge_segments,
+        &labeler_cfg,
+    );
+
+    let mut scene_labels: Vec<SceneLabel> = Vec::with_capacity(label_records.len());
+    for (edge_idx, label_id, text, anchor, pw, ph) in label_records {
+        let chosen_rect = placed_map.get(&label_id).copied().unwrap_or_else(|| {
+            Rect2D::new(
+                anchor[0] - pw * 0.5,
+                anchor[1] - ph * 0.5,
+                anchor[0] + pw * 0.5,
+                anchor[1] + ph * 0.5,
+            )
+        });
+        let edge = &mut scene_edges[edge_idx];
+        edge.label_rect = Some(chosen_rect);
         scene_labels.push(SceneLabel {
             id: label_id,
             owner_id: edge.id.clone(),
-            text: lbl.text.clone(),
+            text,
             rect: chosen_rect,
             color: tokens.primary_ink,
             bg_color: tokens.surface,
