@@ -1121,6 +1121,7 @@ pub fn compile_figure(
     let scene = Scene2D {
         units: diagram.units.clone(),
         unit_scale: 1.0,
+        world_origin: None,
         width: canvas_w,
         height: canvas_h,
         canvas_pad,

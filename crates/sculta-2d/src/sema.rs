@@ -896,6 +896,23 @@ impl SemaState {
         self.node_index.insert(node.id.clone(), idx);
         self.nodes.push(node);
 
+        if self.pack_id == PackId::Cad2d
+            && let Some(first_pipe) = decl.pipes.first()
+        {
+            return Err(SemaError::new(
+                format!(
+                    "{} '{}' in pack 'cad2d' does not support layout pipe constraint '{}()'",
+                    kind.as_str(),
+                    decl.id,
+                    first_pipe.name
+                ),
+                first_pipe.span,
+            )
+            .with_hint(
+                "position cad2d projections and callouts with explicit coordinates rather than layout pipes",
+            ));
+        }
+
         for pipe in &decl.pipes {
             self.pending_pipes.push(PendingPipe {
                 node_id: decl.id.clone(),
@@ -938,6 +955,19 @@ impl SemaState {
             let idx = self.nodes.len();
             self.node_index.insert(id.clone(), idx);
             self.nodes.push(node);
+
+            if self.pack_id == PackId::Cad2d
+                && let Some(first_pipe) = item.pipes.first()
+            {
+                return Err(SemaError::new(
+                    format!(
+                        "callout() in pack 'cad2d' does not support layout pipe constraint '{}()'",
+                        first_pipe.name
+                    ),
+                    first_pipe.span,
+                )
+                .with_hint("remove layout pipes from callout() in pack 'cad2d'"));
+            }
 
             for pipe in &item.pipes {
                 self.pending_pipes.push(PendingPipe {
@@ -1771,8 +1801,22 @@ fn validate_pack_item(
     let mut named_args = BTreeMap::new();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
 
+    if let Some(first_pipe) = pipes.first() {
+        return Err(SemaError::new(
+            format!(
+                "item '{}()' in pack '{}' does not support pipe constraint '{}()'",
+                callee,
+                pack_id.as_str(),
+                first_pipe.name
+            ),
+            first_pipe.span,
+        )
+        .with_hint("remove pipe constraints from geometric, opening, or dimension items"));
+    }
+
     match (pack_id, callee) {
         (PackId::Plan, "door") => {
+            let mut egress_true_span: Option<SourceSpan> = None;
             for arg in args {
                 let Some(name) = arg.name.as_deref() else {
                     return Err(SemaError::new(
@@ -1840,7 +1884,9 @@ fn validate_pack_item(
                     }
                     "egress" => {
                         claim_canonical_arg(&mut seen, "egress", "door", arg.span)?;
-                        expect_bool(&arg.value, "egress", arg.span)?;
+                        if expect_bool(&arg.value, "egress", arg.span)? {
+                            egress_true_span = Some(arg.span);
+                        }
                         named_args.insert(String::from("egress"), arg.value.clone());
                     }
                     "label" => {
@@ -1860,6 +1906,17 @@ fn validate_pack_item(
                 return Err(SemaError::new(
                     "door() requires either 'between=[a, b]' or 'on=room'",
                     provenance.span,
+                ));
+            }
+            if seen.contains("between")
+                && let Some(egress_span) = egress_true_span
+            {
+                return Err(SemaError::new(
+                    "egress=true requires an exterior door(on=room, side=...); between=[...] doors are interior",
+                    egress_span,
+                )
+                .with_hint(
+                    "set egress=false (or omit egress) on interior between=[...] doors, and mark an exterior door(on=room, side=..., egress=true)",
                 ));
             }
         }
@@ -4893,5 +4950,108 @@ arrow(a.north -> b.north, label="sync")
                 err.span
             );
         }
+    }
+
+    #[test]
+    fn m3_refine_rejects_interior_between_egress_and_unsupported_pipes() {
+        // C4 / F1: egress=true on door(between=[...]) must fail at the egress argument span.
+        let src_interior_egress = r#"pack("plan")
+a = room("A", w=3, h=3)
+b = room("B", w=3, h=3) | east_of(a, flush=true)
+door(between=[a, b], side="east", at=1.0, width=0.9, egress=true)
+"#;
+        let err = must_fail(src_interior_egress);
+        assert!(
+            err.message
+                .contains("egress=true requires an exterior door"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(err.span.line, 4);
+        assert!(
+            err.span.col > 1,
+            "expected egress argument span col > 1, got {:?}",
+            err.span
+        );
+
+        // Interior door with egress=false remains valid.
+        let ok_interior = must_analyze(
+            r#"pack("plan")
+a = room("A", w=3, h=3)
+b = room("B", w=3, h=3) | east_of(a, flush=true)
+door(between=[a, b], side="east", at=1.0, width=0.9, egress=false)
+"#,
+        );
+        assert_eq!(ok_interior.items.len(), 1);
+
+        // C19: non-empty pipes on pack items (plan & cad2d) and cad2d callout/import_proj must fail.
+        let bad_pipe_cases = [
+            (
+                "pack(\"plan\")\na = room(\"A\", w=3, h=3)\ndoor(on=a, side=\"west\") | invalid_pipe()\n",
+                3,
+                "does not support pipe constraint 'invalid_pipe()'",
+            ),
+            (
+                "pack(\"plan\")\na = room(\"A\", w=3, h=3)\nwindow(on=a, side=\"north\") | east_of(a)\n",
+                3,
+                "does not support pipe constraint 'east_of()'",
+            ),
+            (
+                "pack(\"plan\")\na = room(\"A\", w=3, h=3)\ndim(a.north_wall) | north_of(a)\n",
+                3,
+                "does not support pipe constraint 'north_of()'",
+            ),
+            (
+                "pack(\"cad2d\")\npoly(points=[[0,0],[10,10]], closed=false) | invalid_pipe()\n",
+                2,
+                "does not support pipe constraint 'invalid_pipe()'",
+            ),
+            (
+                "pack(\"cad2d\")\np = poly(points=[[0,0],[10,0],[10,10]]) | east_of(p)\n",
+                2,
+                "does not support pipe constraint 'east_of()'",
+            ),
+            (
+                "pack(\"cad2d\")\na = callout(\"Alpha\")\nb = callout(\"Beta\") | north_of(a)\n",
+                3,
+                "does not support layout pipe constraint 'north_of()'",
+            ),
+            (
+                "pack(\"cad2d\")\na = callout(\"Alpha\")\ncallout(\"Beta\") | south_of(a)\n",
+                3,
+                "does not support layout pipe constraint 'south_of()'",
+            ),
+            (
+                "pack(\"cad2d\")\np = import_proj(\"part.svg\")\nq = import_proj(\"part.svg\") | east_of(p, gap=10)\n",
+                3,
+                "does not support layout pipe constraint 'east_of()'",
+            ),
+            (
+                "pack(\"cad2d\")\np = import_proj(\"part.svg\")\nimport_proj(\"part.svg\") | east_of(p)\n",
+                3,
+                "does not support pipe constraint 'east_of()'",
+            ),
+        ];
+        for (src, expected_line, expected_substr) in bad_pipe_cases {
+            let err = must_fail(src);
+            assert!(
+                err.message.contains(expected_substr),
+                "source `{src}` expected `{expected_substr}`, got: {err}"
+            );
+            assert_eq!(err.span.line, expected_line, "source `{src}` span: {err}");
+            assert!(
+                err.span.col > 1,
+                "expected pipe-level span col > 1 for `{src}`, got {:?}",
+                err.span
+            );
+        }
+
+        // Legacy pack pipes (figure callout, plan room) remain valid.
+        let ok_fig = must_analyze(
+            r#"pack("figure")
+a = box("A")
+callout("Note") | north_of(a)
+"#,
+        );
+        assert_eq!(ok_fig.constraints.len(), 1);
     }
 }

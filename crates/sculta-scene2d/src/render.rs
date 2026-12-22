@@ -126,25 +126,25 @@ fn format_scale(val: f64) -> String {
     }
 }
 
-/// Shared derived geometry for linear and radial [`SceneGraphic::Dimension`] annotations,
-/// consumed uniformly by `lint.rs`, `render.rs`, and `dxf.rs`.
+/// Shared derived geometry for linear, radial, and diametric [`SceneGraphic::Dimension`]
+/// annotations, consumed uniformly by `lint.rs`, `render.rs`, and `dxf.rs`.
 #[derive(Debug, Clone)]
 pub(crate) struct DimensionGeometry {
     /// Extension lines (linear dimensions when `offset.abs() > 1e-6`).
     pub extension_lines: Vec<([f64; 2], [f64; 2])>,
-    /// Main dimension line (`Linear`: `d0 -> d1`) or radial leader (`Radial`: `p0 -> end`).
+    /// Main dimension line (`Linear`: `d0 -> d1`, `Radial`: `p0 -> end`, `Diameter`: `p0 -> end`).
     pub main_line: ([f64; 2], [f64; 2]),
     /// Filled triangular arrowhead wedges (`[tip, base_left, base_right]`).
     pub wedges: Vec<[[f64; 2]; 3]>,
-    /// Center-mark cross segments (`Radial`: horizontal + vertical cross at `p0`).
+    /// Center-mark cross segments (`Radial`: at `p0`; `Diameter`: at midpoint of `p0` and `p1`).
     pub center_marks: Vec<([f64; 2], [f64; 2])>,
     /// Label anchor position (horizontal `Middle`, baseline `text_pos[1]`).
     pub text_pos: [f64; 2],
-    /// DXF `DIMENSION` definition point (`Linear`: `d1`, `Radial`: `p0`).
+    /// DXF `DIMENSION` definition point (`Linear`: `d1`, `Radial`: `p0`, `Diameter`: `p0`).
     pub def_point: [f64; 2],
     /// Measured physical distance in render units (`|p1 - p0|`).
     pub measurement_render: f64,
-    /// Radial leader extension length in render units (`0.0` for linear).
+    /// Radial/diametric leader extension length in render units (`0.0` for linear).
     pub leader_len_render: f64,
 }
 
@@ -233,6 +233,44 @@ pub(crate) fn compute_dimension_geometry(
                 def_point: p0,
                 measurement_render: len,
                 leader_len_render: offset.abs(),
+            }
+        }
+        DimensionKind::Diameter => {
+            let center = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
+            let leader_len = offset.abs();
+            let end = if leader_len > 1e-6 {
+                [p1[0] + ux * leader_len, p1[1] + uy * leader_len]
+            } else {
+                p1
+            };
+            let text_pos = if leader_len > 1e-6 {
+                if uy > 0.0 {
+                    [end[0] + ux * 4.0, end[1] + uy * 8.0 + 4.0]
+                } else {
+                    [end[0] + ux * 4.0, end[1] + uy * 4.0 - 4.0]
+                }
+            } else {
+                [center[0], center[1] - 4.0]
+            };
+            let cross = 3.0;
+            DimensionGeometry {
+                extension_lines: Vec::new(),
+                main_line: (p0, end),
+                wedges: vec![dim_arrow_wedge(p0, -ux, -uy), dim_arrow_wedge(p1, ux, uy)],
+                center_marks: vec![
+                    (
+                        [center[0] - cross, center[1]],
+                        [center[0] + cross, center[1]],
+                    ),
+                    (
+                        [center[0], center[1] - cross],
+                        [center[0], center[1] + cross],
+                    ),
+                ],
+                text_pos,
+                def_point: p0,
+                measurement_render: len,
+                leader_len_render: leader_len,
             }
         }
     };

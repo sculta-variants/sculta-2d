@@ -6,9 +6,8 @@ use std::fmt;
 use sculta_core::host::{AssetStore, MemoryAssetStore};
 use sculta_core::lint::LintReport;
 use sculta_core::mcp::ExitCode;
-use sculta_scene2d::{FontError, FontRegistry, Scene2D, SourceSpan};
+use sculta_scene2d::{FontError, FontRegistry, Scene2D};
 
-use crate::ast::Stmt;
 use crate::figure::{FigureBuildError, compile_figure};
 use crate::lint::{
     build_lint_report, diagnostics_for_dangling_endpoints, diagnostics_for_overconstrained,
@@ -120,23 +119,8 @@ pub fn compile_source_with_assets(
     assets: &dyn AssetStore,
     cfg: CompileConfig,
 ) -> Result<CompileOutput, CompileError> {
-    let _ = assets;
     let program = parse(source)?;
     let diagram = analyze(&program)?;
-
-    let pack_span = program
-        .stmts
-        .iter()
-        .find_map(|stmt| match stmt {
-            Stmt::Directive(dir) if dir.name == "pack" => Some(dir.span),
-            _ => None,
-        })
-        .unwrap_or(SourceSpan {
-            line: 1,
-            col: 1,
-            byte_start: 0,
-            byte_end: 0,
-        });
 
     match diagram.pack_id {
         PackId::Figure => match compile_figure(&diagram, fonts) {
@@ -181,16 +165,8 @@ pub fn compile_source_with_assets(
         },
         PackId::Arch => crate::arch::compile_arch(diagram, fonts, cfg),
         PackId::Wire => crate::wire::compile_wire(diagram, fonts, cfg),
-        PackId::Plan | PackId::Cad2d => Err(CompileError::Sema(SemaError {
-            message: format!(
-                "pack '{}' is parsed and validated in Phase 2.3 M1B; compiler dispatch lands in M3",
-                diagram.pack_id.as_str()
-            ),
-            span: pack_span,
-            hint: Some(String::from(
-                "use pack(\"figure\") for full compilation until Phase 2.3 M3 lands",
-            )),
-        })),
+        PackId::Plan => crate::plan::compile_plan(diagram, fonts, cfg),
+        PackId::Cad2d => crate::cad2d::compile_cad2d(diagram, fonts, assets, cfg),
     }
 }
 

@@ -442,15 +442,63 @@ fn check_text_accessibility(
     }
 }
 
-fn scene_has_graphic_text(scene: &Scene2D) -> bool {
-    scene.graphics.iter().any(|g| match g {
+fn graphic_has_text(graphic: &SceneGraphic) -> bool {
+    match graphic {
         SceneGraphic::Text { text, .. } => !text.is_empty(),
         SceneGraphic::Dimension { label, .. } => !label.is_empty(),
         SceneGraphic::Line { .. }
         | SceneGraphic::Polyline { .. }
         | SceneGraphic::Arc { .. }
         | SceneGraphic::Circle { .. } => false,
-    })
+    }
+}
+
+fn scene_has_graphic_text(scene: &Scene2D) -> bool {
+    scene.graphics.iter().any(graphic_has_text)
+}
+
+#[cfg(feature = "bundled-fonts")]
+fn bundled_ink_measurer() -> Option<&'static FontInkMeasurer> {
+    static BUNDLED_INK_MEASURER: OnceLock<Option<FontInkMeasurer>> = OnceLock::new();
+    BUNDLED_INK_MEASURER
+        .get_or_init(|| FontInkMeasurer::new(&FontRegistry::bundled()).ok())
+        .as_ref()
+}
+
+#[cfg(feature = "bundled-fonts")]
+fn registry_matches_bundled(fonts: &FontRegistry) -> bool {
+    static BUNDLED_REGISTRY: OnceLock<FontRegistry> = OnceLock::new();
+    let bundled = BUNDLED_REGISTRY.get_or_init(FontRegistry::bundled);
+    fonts.slices() == bundled.slices()
+}
+
+/// Computes the render-space ink bounding rectangle for a single [`SceneGraphic`] using
+/// the same shared dimension, text, and stroke geometry logic as [`lint_scene_with_fonts`].
+///
+/// Accounts for `Dimension` text ink + extension lines + main line + wedges + center marks +
+/// stroke half-width, `Text` ink (multiline + rotation + anchor via `FontInkMeasurer` when
+/// `fonts` is `Some`), and `Line`/`Polyline`/`Arc`/`Circle` stroke half-width.
+/// Returns `None` for non-finite or degenerate geometry.
+#[must_use]
+pub fn measure_graphic_ink_bounds(
+    graphic: &SceneGraphic,
+    _units: &str,
+    fonts: Option<&FontRegistry>,
+) -> Option<Rect2D> {
+    if validate_graphic(graphic).is_err() {
+        return None;
+    }
+    if graphic_has_text(graphic)
+        && let Some(registry) = fonts
+    {
+        #[cfg(feature = "bundled-fonts")]
+        if registry_matches_bundled(registry) {
+            return graphic_bounds(graphic, bundled_ink_measurer()).ok();
+        }
+        let measurer = FontInkMeasurer::new(registry).ok();
+        return graphic_bounds(graphic, measurer.as_ref()).ok();
+    }
+    graphic_bounds(graphic, None).ok()
 }
 
 /// Runs universal spatial, clipping, contrast, legibility, near-gap, and CVD checks on `scene`.
@@ -463,11 +511,7 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     #[cfg(feature = "bundled-fonts")]
     {
         if scene_has_graphic_text(scene) {
-            static BUNDLED_INK_MEASURER: OnceLock<Option<FontInkMeasurer>> = OnceLock::new();
-            let measurer = BUNDLED_INK_MEASURER
-                .get_or_init(|| FontInkMeasurer::new(&FontRegistry::bundled()).ok())
-                .as_ref();
-            return lint_scene_with_ink_measurer(scene, measurer);
+            return lint_scene_with_ink_measurer(scene, bundled_ink_measurer());
         }
     }
     lint_scene_with_ink_measurer(scene, None)
@@ -478,12 +522,17 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
 /// [`SceneGraphic::Dimension`] exact glyph ink extents accurately.
 #[must_use]
 pub fn lint_scene_with_fonts(scene: &Scene2D, fonts: Option<&FontRegistry>) -> Vec<Diagnostic> {
-    let ink_measurer = if scene_has_graphic_text(scene) {
-        fonts.and_then(|f| FontInkMeasurer::new(f).ok())
-    } else {
-        None
-    };
-    lint_scene_with_ink_measurer(scene, ink_measurer.as_ref())
+    if scene_has_graphic_text(scene)
+        && let Some(registry) = fonts
+    {
+        #[cfg(feature = "bundled-fonts")]
+        if registry_matches_bundled(registry) {
+            return lint_scene_with_ink_measurer(scene, bundled_ink_measurer());
+        }
+        let ink_measurer = FontInkMeasurer::new(registry).ok();
+        return lint_scene_with_ink_measurer(scene, ink_measurer.as_ref());
+    }
+    lint_scene_with_ink_measurer(scene, None)
 }
 
 fn lint_scene_with_ink_measurer(
@@ -538,6 +587,26 @@ fn lint_scene_with_ink_measurer(
             }),
             hint: Some(String::from(
                 "Set scene.unit_scale to 1.0 for \"px\"/\"pt\" or a finite positive scale factor for physical units.",
+            )),
+        });
+    }
+
+    if let Some(origin) = scene.world_origin
+        && (!origin[0].is_finite() || !origin[1].is_finite())
+    {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Clipping,
+            severity: Severity::Error,
+            target: Some(String::from("canvas")),
+            location: None,
+            message: format!(
+                "Scene world_origin must have finite components (got [{}, {}]).",
+                origin[0], origin[1]
+            ),
+            measured: None,
+            limit: None,
+            hint: Some(String::from(
+                "Set scene.world_origin to None or finite [ox, oy] world coordinates.",
             )),
         });
     }
@@ -743,6 +812,21 @@ fn lint_scene_with_ink_measurer(
         }
     }
 
+    let world_scale = scene.world_scale();
+    let unit_label = if scene.units.is_empty() {
+        "units"
+    } else {
+        scene.units.as_str()
+    };
+    let to_world = |render_val: f64| -> f64 {
+        let scaled = render_val / world_scale;
+        if scaled.is_finite() {
+            scaled
+        } else {
+            render_val
+        }
+    };
+
     // 4. Artboard CLIPPING (error), 5. CONTRAST (error), 6. LEGIBILITY (warning/error),
     //    8. PERCEPTUAL_ENCODING (warning) for nodes, ports, and rendered sublabels.
     for node in &nodes_sorted {
@@ -770,6 +854,9 @@ fn lint_scene_with_ink_measurer(
         } else if let Some(inner) = inner_bounds {
             let overflow = Rect2D::overflow_amount(node.rect, inner);
             if overflow > CLIPPING_EPS {
+                let overflow_world = to_world(overflow);
+                let overflow_text = format_clipping_distance(overflow_world);
+                let limit_world = to_world(CLIPPING_EPS);
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::Clipping,
                     severity: Severity::Error,
@@ -780,11 +867,15 @@ fn lint_scene_with_ink_measurer(
                         bbox,
                     }),
                     message: format!(
-                        "Node `{}` extends {overflow:.1} units outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}]).",
-                        node.id, inner.x0, inner.y0, inner.x1, inner.y1
+                        "Node `{}` extends {overflow_text} {unit_label} outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}] {unit_label}).",
+                        node.id,
+                        to_world(inner.x0),
+                        to_world(inner.y0),
+                        to_world(inner.x1),
+                        to_world(inner.y1)
                     ),
-                    measured: Some(overflow),
-                    limit: Some(CLIPPING_EPS),
+                    measured: Some(overflow_world),
+                    limit: Some(limit_world),
                     hint: Some(String::from(
                         "Expand canvas dimensions, reduce canvas_pad, or move node inward.",
                     )),
@@ -919,6 +1010,9 @@ fn lint_scene_with_ink_measurer(
             });
         } else if max_overflow > CLIPPING_EPS {
             let bbox = worst_pt.map(|pt| [pt[0], pt[1], pt[0], pt[1]]);
+            let overflow_world = to_world(max_overflow);
+            let overflow_text = format_clipping_distance(overflow_world);
+            let limit_world = to_world(CLIPPING_EPS);
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Clipping,
                 severity: Severity::Error,
@@ -929,11 +1023,14 @@ fn lint_scene_with_ink_measurer(
                     bbox,
                 }),
                 message: format!(
-                    "Edge `{}` extends {max_overflow:.1} units outside canvas safe zone ({:.0}x{:.0}, pad={:.1}).",
-                    edge.id, scene.width, scene.height, scene.canvas_pad
+                    "Edge `{}` extends {overflow_text} {unit_label} outside canvas safe zone ({:.1}x{:.1} {unit_label}, pad={:.1} {unit_label}).",
+                    edge.id,
+                    to_world(scene.width),
+                    to_world(scene.height),
+                    to_world(scene.canvas_pad)
                 ),
-                measured: Some(max_overflow),
-                limit: Some(CLIPPING_EPS),
+                measured: Some(overflow_world),
+                limit: Some(limit_world),
                 hint: Some(String::from(
                     "Expand canvas dimensions or adjust node placement/routing.",
                 )),
@@ -993,6 +1090,9 @@ fn lint_scene_with_ink_measurer(
         if let Some(inner) = inner_bounds {
             let overflow = Rect2D::overflow_amount(rect, inner);
             if overflow > CLIPPING_EPS {
+                let overflow_world = to_world(overflow);
+                let overflow_text = format_clipping_distance(overflow_world);
+                let limit_world = to_world(CLIPPING_EPS);
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::Clipping,
                     severity: Severity::Error,
@@ -1003,15 +1103,15 @@ fn lint_scene_with_ink_measurer(
                         bbox: g_bbox,
                     }),
                     message: format!(
-                        "Graphic `{}` extends {overflow:.1} units outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}]).",
+                        "Graphic `{}` extends {overflow_text} {unit_label} outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}] {unit_label}).",
                         graphic.id(),
-                        inner.x0,
-                        inner.y0,
-                        inner.x1,
-                        inner.y1
+                        to_world(inner.x0),
+                        to_world(inner.y0),
+                        to_world(inner.x1),
+                        to_world(inner.y1)
                     ),
-                    measured: Some(overflow),
-                    limit: Some(CLIPPING_EPS),
+                    measured: Some(overflow_world),
+                    limit: Some(limit_world),
                     hint: Some(String::from(
                         "Expand canvas dimensions, reduce canvas_pad, or move graphic inward.",
                     )),
@@ -1104,6 +1204,9 @@ fn lint_scene_with_ink_measurer(
         } else if let Some(inner) = inner_bounds {
             let overflow = Rect2D::overflow_amount(label.rect, inner);
             if overflow > CLIPPING_EPS {
+                let overflow_world = to_world(overflow);
+                let overflow_text = format_clipping_distance(overflow_world);
+                let limit_world = to_world(CLIPPING_EPS);
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::Clipping,
                     severity: Severity::Error,
@@ -1114,11 +1217,15 @@ fn lint_scene_with_ink_measurer(
                         bbox,
                     }),
                     message: format!(
-                        "Label `{}` extends {overflow:.1} units outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}]).",
-                        label.id, inner.x0, inner.y0, inner.x1, inner.y1
+                        "Label `{}` extends {overflow_text} {unit_label} outside canvas safe zone ([{:.1}, {:.1}, {:.1}, {:.1}] {unit_label}).",
+                        label.id,
+                        to_world(inner.x0),
+                        to_world(inner.y0),
+                        to_world(inner.x1),
+                        to_world(inner.y1)
                     ),
-                    measured: Some(overflow),
-                    limit: Some(CLIPPING_EPS),
+                    measured: Some(overflow_world),
+                    limit: Some(limit_world),
                     hint: Some(String::from(
                         "Expand canvas dimensions, reduce canvas_pad, or adjust label placement.",
                     )),
@@ -1205,6 +1312,31 @@ fn lint_scene_with_ink_measurer(
     }
 
     diagnostics
+}
+
+fn format_clipping_distance(val: f64) -> String {
+    if !val.is_finite() || val <= 0.0 || (val * 10.0).round() >= 1.0 {
+        return format!("{val:.1}");
+    }
+    let mut precision = 6usize;
+    for p in 2..=6 {
+        if (val * 10_f64.powi(p as i32)).round() >= 10.0 {
+            precision = p;
+            break;
+        }
+    }
+    let formatted = format!("{val:.precision$}");
+    if let Some((int_part, frac_part)) = formatted.split_once('.') {
+        let trimmed = frac_part.trim_end_matches('0');
+        if trimmed.is_empty() {
+            if int_part == "0" {
+                return format!("{val:.2e}");
+            }
+            return format!("{int_part}.0");
+        }
+        return format!("{int_part}.{trimmed}");
+    }
+    formatted
 }
 
 fn containing_node_fill(nodes: &[&SceneNode], pt: [f64; 2], default_bg: [u8; 3]) -> [u8; 3] {

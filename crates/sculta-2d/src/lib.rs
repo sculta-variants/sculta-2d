@@ -5,12 +5,14 @@ pub const TOOL_NAME: &str = "sculta-2d";
 
 pub mod arch;
 pub mod ast;
+pub mod cad2d;
 pub mod compile;
 pub mod figure;
 pub mod lexer;
 pub mod lint;
 pub mod mcp;
 pub mod parser;
+pub mod plan;
 pub mod sema;
 pub mod session;
 pub mod solver;
@@ -19,6 +21,7 @@ pub mod wire;
 
 pub use arch::compile_arch;
 pub use ast::ItemStmt;
+pub use cad2d::compile_cad2d;
 #[cfg(feature = "bundled-fonts")]
 pub use compile::compile_source_bundled;
 pub use compile::{
@@ -27,6 +30,7 @@ pub use compile::{
 pub use lint::{check_arrow_semantics, check_inventory_parity, lint_figure_scene};
 pub use mcp::Sculta2dMcp;
 pub use parser::{ParseError, parse};
+pub use plan::compile_plan;
 pub use sema::{
     LayoutDir, LayoutDirective, LayoutMode, PackId, ResolvedDiagram, ResolvedItem, SemaError,
     analyze,

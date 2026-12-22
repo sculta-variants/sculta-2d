@@ -7,6 +7,7 @@ pub mod labeler;
 pub mod lint;
 pub mod provenance;
 pub mod render;
+pub mod svg_import;
 pub mod theme;
 
 pub use dxf::{DxfSummary, parse_dxf_summary, render_dxf, validate_layer_name};
@@ -19,10 +20,12 @@ pub use labeler::{
     EdgeSegmentObstacle, LabelCandidateRequest, LabelObstacle, LabelerConfig, place_edge_labels,
 };
 pub use lint::{
-    hard_inner_bounds, is_supported_units, lint_scene, lint_scene_with_fonts, repel_points_rstar,
+    hard_inner_bounds, is_supported_units, lint_scene, lint_scene_with_fonts,
+    measure_graphic_ink_bounds, repel_points_rstar,
 };
 pub use provenance::{SourceProvenance, SourceSpan};
 pub use render::{RenderError, build_sculta_meta, render_png_proof, render_svg};
+pub use svg_import::{FlattenedSvgPolyline, FlattenedSvgProjection, flatten_svg_projection};
 pub use theme::{ThemeId, ThemeTokens, hex_rgb};
 
 #[cfg(test)]
@@ -38,7 +41,8 @@ mod tests {
         DimensionKind, EdgeRole, NodeKind, Scene2D, SceneEdge, SceneGraphic, SceneLabel, SceneNode,
         SourceProvenance, SourceSpan, StrokeStyle, TextAnchor, ThemeId, ThemeTokens,
         build_sculta_meta, hex_rgb, is_supported_units, lint_scene, lint_scene_with_fonts,
-        parse_dxf_summary, render_dxf, render_svg, repel_points_rstar, validate_layer_name,
+        measure_graphic_ink_bounds, parse_dxf_summary, render_dxf, render_svg, repel_points_rstar,
+        validate_layer_name,
     };
 
     fn make_node(
@@ -148,6 +152,7 @@ mod tests {
         Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 500.0,
             height: 240.0,
             canvas_pad: tokens.canvas_pad,
@@ -233,6 +238,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 200.0,
             height: 200.0,
             canvas_pad: 10.0,
@@ -328,6 +334,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 240.0,
             height: 200.0,
             canvas_pad: 10.0,
@@ -430,6 +437,7 @@ mod tests {
         let textless_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 120.0,
             height: 80.0,
             canvas_pad: 8.0,
@@ -463,6 +471,7 @@ mod tests {
         let scene_pt = Scene2D {
             units: String::from("pt"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 72.0,
             height: 36.0,
             canvas_pad: 4.0,
@@ -554,6 +563,7 @@ mod tests {
         let scene_px = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 200.0,
             height: 100.0,
             canvas_pad: 8.0,
@@ -600,6 +610,7 @@ mod tests {
         let sub_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 200.0,
             height: 100.0,
             canvas_pad: 8.0,
@@ -651,6 +662,7 @@ mod tests {
         let scene_oob = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 300.0,
             height: 120.0,
             canvas_pad: 0.0,
@@ -679,6 +691,7 @@ mod tests {
         let inf_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: f64::INFINITY,
             height: 200.0,
             canvas_pad: 10.0,
@@ -775,6 +788,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 360.0,
             height: 200.0,
             canvas_pad: 10.0,
@@ -885,6 +899,7 @@ mod tests {
         let multi_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 300.0,
             height: 140.0,
             canvas_pad: 10.0,
@@ -938,6 +953,7 @@ mod tests {
         let text_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 300.0,
             height: 140.0,
             canvas_pad: 10.0,
@@ -1062,6 +1078,7 @@ mod tests {
             let scene = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 300.0,
                 height: 120.0,
                 canvas_pad: 10.0,
@@ -1099,6 +1116,7 @@ mod tests {
         let small_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 300.0,
             height: 120.0,
             canvas_pad: 10.0,
@@ -1140,6 +1158,7 @@ mod tests {
         let inv_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 320.0,
             height: 120.0,
             canvas_pad: 10.0,
@@ -1245,6 +1264,7 @@ mod tests {
         let tight = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 300.0,
             height: 130.0,
             canvas_pad: 10.0,
@@ -1342,6 +1362,7 @@ mod tests {
             let scene = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 280.0,
                 height: 195.0,
                 canvas_pad: 10.0,
@@ -1415,6 +1436,7 @@ mod tests {
             let scene = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 200.0,
                 height: 140.0,
                 canvas_pad: 10.0,
@@ -1471,6 +1493,7 @@ mod tests {
                 let scene = Scene2D {
                     units: String::from("px"),
                     unit_scale: 1.0,
+                    world_origin: None,
                     width: 300.0,
                     height: 200.0,
                     canvas_pad: 10.0,
@@ -1546,6 +1569,7 @@ mod tests {
             let narrow_scene = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 420.0,
                 height: 220.0,
                 canvas_pad: 10.0,
@@ -1607,6 +1631,7 @@ mod tests {
             let ctrl_scene = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 420.0,
                 height: 220.0,
                 canvas_pad: 10.0,
@@ -1650,6 +1675,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 200.0,
             height: 120.0,
             canvas_pad: 10.0,
@@ -1830,6 +1856,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 860.0,
             height: 320.0,
             canvas_pad: 12.0,
@@ -1903,6 +1930,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("m"),
             unit_scale: scale,
+            world_origin: None,
             width: 480.0,     // 6.0 m
             height: 320.0,    // 4.0 m
             canvas_pad: 40.0, // 0.5 m
@@ -2115,6 +2143,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("mm"),
             unit_scale: scale,
+            world_origin: None,
             width: 320.0,  // 80 mm
             height: 200.0, // 50 mm
             canvas_pad: 10.0,
@@ -2329,6 +2358,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("mm"),
             unit_scale: scale,
+            world_origin: None,
             width: 320.0,
             height: 200.0,
             canvas_pad: 10.0,
@@ -2518,6 +2548,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("mm"),
             unit_scale: 4.0,
+            world_origin: None,
             width: 320.0,
             height: 200.0,
             canvas_pad: 10.0,
@@ -2737,6 +2768,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 120.0,
             height: 120.0,
             canvas_pad: 4.0,
@@ -2777,6 +2809,7 @@ mod tests {
         let base_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 0.0,
@@ -2999,6 +3032,7 @@ mod tests {
         let mk = |g: SceneGraphic| Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 0.0,
@@ -3379,6 +3413,7 @@ mod tests {
             let scene = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 100.0,
                 height: 100.0,
                 canvas_pad: 0.0,
@@ -3475,6 +3510,7 @@ mod tests {
         let dim_clip = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 0.0,
@@ -3510,6 +3546,7 @@ mod tests {
         let ws_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 10.0,
@@ -3633,6 +3670,7 @@ mod tests {
         let fig_scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 220.0,
             height: 118.46,
             canvas_pad: 10.0,
@@ -3796,6 +3834,7 @@ mod tests {
         let overflow_mtext = Scene2D {
             units: String::from("mm"),
             unit_scale: 1e-100,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 0.0,
@@ -3831,6 +3870,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 0.0,
@@ -3901,6 +3941,7 @@ mod tests {
             let s = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 200.0,
                 height: 120.0,
                 canvas_pad: 10.0,
@@ -3933,6 +3974,7 @@ mod tests {
             let s_ok = Scene2D {
                 units: String::from("px"),
                 unit_scale: 1.0,
+                world_origin: None,
                 width: 200.0,
                 height: 120.0,
                 canvas_pad: 10.0,
@@ -3994,6 +4036,7 @@ mod tests {
         let s_corr = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 400.0,
             height: 140.0,
             canvas_pad: 10.0,
@@ -4027,6 +4070,895 @@ mod tests {
         assert!(
             dash_group.contains("stroke-dasharray=\"6 4\""),
             "Corridor must honor explicit dashed=true override: {dash_group}"
+        );
+    }
+
+    fn dxf_pairs(dxf: &str) -> Vec<(i32, String)> {
+        let lines: Vec<&str> = dxf.trim_end_matches('\n').split('\n').collect();
+        lines
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                (
+                    c[0].trim().parse::<i32>().expect("group code"),
+                    c[1].to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn header_extents(dxf: &str) -> ([f64; 2], [f64; 2]) {
+        let pairs = dxf_pairs(dxf);
+        let mut extmin = [f64::NAN; 2];
+        let mut extmax = [f64::NAN; 2];
+        let mut var = "";
+        for (code, val) in &pairs {
+            if *code == 0 && val == "ENDSEC" {
+                break;
+            }
+            if *code == 9 {
+                var = val.as_str();
+            } else if var == "$EXTMIN" && *code == 10 {
+                extmin[0] = val.parse().expect("extmin x");
+            } else if var == "$EXTMIN" && *code == 20 {
+                extmin[1] = val.parse().expect("extmin y");
+            } else if var == "$EXTMAX" && *code == 10 {
+                extmax[0] = val.parse().expect("extmax x");
+            } else if var == "$EXTMAX" && *code == 20 {
+                extmax[1] = val.parse().expect("extmax y");
+            }
+        }
+        (extmin, extmax)
+    }
+
+    #[test]
+    fn world_origin_dxf_roundtrip_scales_negative_empty_and_none_byte_identical() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+
+        // 1. world_origin: None omits JSON key and leaves DXF identical to explicit [0, 0].
+        let base = clean_sample_scene(ThemeId::CleanLight);
+        let base_json = serde_json::to_string(&base).expect("serialize base");
+        assert!(
+            !base_json.contains("world_origin"),
+            "world_origin: None must be omitted from JSON"
+        );
+        let dxf_none = render_dxf(&base).expect("dxf none");
+        let mut explicit_zero = base;
+        explicit_zero.world_origin = Some([0.0, 0.0]);
+        let dxf_zero = render_dxf(&explicit_zero).expect("dxf zero");
+        assert_eq!(dxf_none, dxf_zero);
+
+        // 2. Round-trip exact physical coords at 1:1, 1:2, and 2:1 including negative coords.
+        let base_px_per_mm = 96.0 / 25.4;
+        for (scale_factor, ox, oy, hole_w, neg_pt) in [
+            (1.0_f64, 35.0_f64, 35.0_f64, [25.0, 30.0], [-10.0, -5.0]),
+            (0.5_f64, 70.0_f64, 70.0_f64, [25.0, 30.0], [-15.0, -20.0]),
+            (2.0_f64, 17.5_f64, 17.5_f64, [25.0, 30.0], [-5.0, -2.5]),
+        ] {
+            let unit_scale = base_px_per_mm * scale_factor;
+            let world_w = 297.0 / scale_factor;
+            let world_h = 210.0 / scale_factor;
+            let scene_w = world_w * unit_scale;
+            let scene_h = world_h * unit_scale;
+            let to_render =
+                |w: [f64; 2]| [(w[0] + ox) * unit_scale, scene_h - (w[1] + oy) * unit_scale];
+
+            let scene = Scene2D {
+                units: String::from("mm"),
+                unit_scale,
+                world_origin: Some([ox, oy]),
+                width: scene_w,
+                height: scene_h,
+                canvas_pad: 10.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                labels: Vec::new(),
+                graphics: vec![
+                    SceneGraphic::Circle {
+                        id: String::from("g_bore"),
+                        layer: String::from("HOLES"),
+                        center: to_render(hole_w),
+                        radius: 6.0 * unit_scale,
+                        stroke: tokens.primary_ink,
+                        fill: None,
+                        stroke_width: 1.5,
+                        style: StrokeStyle::Solid,
+                        provenance: SourceProvenance::default(),
+                    },
+                    SceneGraphic::Line {
+                        id: String::from("g_neg"),
+                        layer: String::from("GEOM"),
+                        p0: to_render(neg_pt),
+                        p1: to_render([100.0, 0.0]),
+                        stroke: tokens.primary_ink,
+                        stroke_width: 1.5,
+                        style: StrokeStyle::Solid,
+                        provenance: SourceProvenance::default(),
+                    },
+                ],
+            };
+            let diags = lint_scene(&scene);
+            assert!(
+                diags.iter().all(|d| d.severity != Severity::Error),
+                "scale={scale_factor} expected clean lint, got {diags:?}"
+            );
+
+            let dxf = render_dxf(&scene).expect("render dxf");
+            let summary = parse_dxf_summary(&dxf).expect("valid dxf");
+            assert_eq!(summary.insunits, 4);
+            assert_eq!(summary.entity_counts.get("CIRCLE"), Some(&1));
+            assert_eq!(summary.entity_counts.get("LINE"), Some(&1));
+
+            // Parse exact CIRCLE center and LINE endpoints from ENTITIES.
+            let pairs = dxf_pairs(&dxf);
+            let mut in_entities = false;
+            let mut ent = "";
+            let mut circ = [f64::NAN; 3];
+            let mut line = [f64::NAN; 4];
+            for (code, val) in &pairs {
+                if *code == 2 && val == "ENTITIES" {
+                    in_entities = true;
+                    continue;
+                }
+                if !in_entities {
+                    continue;
+                }
+                if *code == 0 {
+                    ent = val.as_str();
+                    if ent == "ENDSEC" {
+                        break;
+                    }
+                    continue;
+                }
+                if ent == "CIRCLE" {
+                    match *code {
+                        10 => circ[0] = val.parse().expect("cx"),
+                        20 => circ[1] = val.parse().expect("cy"),
+                        40 => circ[2] = val.parse().expect("r"),
+                        _ => {}
+                    }
+                } else if ent == "LINE" {
+                    match *code {
+                        10 => line[0] = val.parse().expect("x0"),
+                        20 => line[1] = val.parse().expect("y0"),
+                        11 => line[2] = val.parse().expect("x1"),
+                        21 => line[3] = val.parse().expect("y1"),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                (circ[0] - hole_w[0]).abs() < 1e-4,
+                "scale={scale_factor} cx={}",
+                circ[0]
+            );
+            assert!(
+                (circ[1] - hole_w[1]).abs() < 1e-4,
+                "scale={scale_factor} cy={}",
+                circ[1]
+            );
+            assert!(
+                (circ[2] - 6.0).abs() < 1e-4,
+                "scale={scale_factor} r={}",
+                circ[2]
+            );
+            assert!(
+                (line[0] - neg_pt[0]).abs() < 1e-4,
+                "scale={scale_factor} x0={}",
+                line[0]
+            );
+            assert!(
+                (line[1] - neg_pt[1]).abs() < 1e-4,
+                "scale={scale_factor} y0={}",
+                line[1]
+            );
+            assert!(
+                (line[2] - 100.0).abs() < 1e-4,
+                "scale={scale_factor} x1={}",
+                line[2]
+            );
+            assert!(
+                (line[3] - 0.0).abs() < 1e-4,
+                "scale={scale_factor} y1={}",
+                line[3]
+            );
+        }
+
+        // 3. Empty scene extents respect world_origin.
+        let empty = Scene2D {
+            units: String::from("mm"),
+            unit_scale: 2.0,
+            world_origin: Some([35.0, 20.0]),
+            width: 400.0,  // 200 mm
+            height: 200.0, // 100 mm
+            canvas_pad: 10.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            labels: Vec::new(),
+            graphics: Vec::new(),
+        };
+        let empty_dxf = render_dxf(&empty).expect("empty shifted dxf");
+        let (extmin, extmax) = header_extents(&empty_dxf);
+        assert!((extmin[0] - (-35.0)).abs() < 1e-5);
+        assert!((extmin[1] - (-20.0)).abs() < 1e-5);
+        assert!((extmax[0] - 165.0).abs() < 1e-5);
+        assert!((extmax[1] - 80.0).abs() < 1e-5);
+
+        // 4. Non-finite world_origin rejected by both DXF and lint.
+        let mut bad_origin = empty;
+        bad_origin.world_origin = Some([f64::NAN, 10.0]);
+        assert!(matches!(
+            render_dxf(&bad_origin),
+            Err(crate::RenderError::InvalidScene(_))
+        ));
+        let bad_diags = lint_scene(&bad_origin);
+        assert!(bad_diags.iter().any(|d| {
+            d.code == DiagnosticCode::Clipping
+                && d.severity == Severity::Error
+                && d.target.as_deref() == Some("canvas")
+        }));
+    }
+
+    #[test]
+    fn dimension_kind_diameter_svg_dxf_and_clean_lint() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        let scale = 4.0_f64; // 4 px/mm
+        let r_mm = 6.0_f64;
+        let cx_px = 160.0_f64;
+        let cy_px = 120.0_f64;
+        let r_px = r_mm * scale;
+        let diag = std::f64::consts::FRAC_1_SQRT_2;
+        // Opposite circumference points at 225° and 45° (Y-up) => (-diag, +diag) and (+diag, -diag) in Y-down.
+        let p0 = [cx_px - r_px * diag, cy_px + r_px * diag];
+        let p1 = [cx_px + r_px * diag, cy_px - r_px * diag];
+
+        let scene = Scene2D {
+            units: String::from("mm"),
+            unit_scale: scale,
+            world_origin: Some([10.0, 10.0]),
+            width: 360.0,
+            height: 240.0,
+            canvas_pad: 12.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            labels: Vec::new(),
+            graphics: vec![
+                SceneGraphic::Circle {
+                    id: String::from("g_hole"),
+                    layer: String::from("HOLES"),
+                    center: [cx_px, cy_px],
+                    radius: r_px,
+                    stroke: tokens.primary_ink,
+                    fill: None,
+                    stroke_width: 1.5,
+                    style: StrokeStyle::Solid,
+                    provenance: SourceProvenance::default(),
+                },
+                SceneGraphic::Dimension {
+                    id: String::from("g_diam"),
+                    layer: String::from("DIMENSIONS"),
+                    kind: DimensionKind::Diameter,
+                    p0,
+                    p1,
+                    offset: 18.0,
+                    label: String::from("Ø12.0"),
+                    stroke: tokens.edge_stroke,
+                    text_color: tokens.primary_ink,
+                    font_size: 10.0,
+                    stroke_width: 1.0,
+                    provenance: SourceProvenance::default(),
+                },
+            ],
+        };
+
+        let diags = lint_scene(&scene);
+        assert!(
+            diags.is_empty(),
+            "diameter scene must lint clean: {diags:?}"
+        );
+
+        let svg = render_svg(&scene);
+        assert!(svg.contains("data-role=\"dimension-diameter\""));
+        assert!(svg.contains("Ø12.0"));
+        // Two opposing arrowhead wedge polygons.
+        let dim_block = svg
+            .split("data-role=\"dimension-diameter\"")
+            .nth(1)
+            .and_then(|s| s.split("</g>").next())
+            .expect("diameter group");
+        assert_eq!(dim_block.matches("<polygon").count(), 2);
+
+        let dxf = render_dxf(&scene).expect("diameter DXF");
+        let summary = parse_dxf_summary(&dxf).expect("valid diameter DXF");
+        assert_eq!(summary.entity_counts.get("DIMENSION"), Some(&1));
+        assert!(summary.blocks.contains("*D0"));
+
+        let pairs = dxf_pairs(&dxf);
+        let dim_start = pairs
+            .iter()
+            .position(|(c, v)| *c == 0 && v == "DIMENSION")
+            .expect("DIMENSION entity");
+        let dim_slice = &pairs[dim_start..];
+        let dim_end = dim_slice
+            .iter()
+            .skip(1)
+            .position(|(c, _)| *c == 0)
+            .map_or(dim_slice.len(), |idx| idx + 1);
+        let dim_pairs = &dim_slice[..dim_end];
+
+        assert!(dim_pairs.iter().any(|(c, v)| *c == 70 && v == "35"));
+        assert!(
+            dim_pairs
+                .iter()
+                .any(|(c, v)| *c == 100 && v == "AcDbDiametricDimension")
+        );
+        let g42: f64 = dim_pairs
+            .iter()
+            .find(|(c, _)| *c == 42)
+            .expect("group 42")
+            .1
+            .parse()
+            .expect("float 42");
+        assert!((g42 - 12.0).abs() < 1e-4, "expected 42=12.0, got {g42}");
+
+        // Also verify downward-pointing leader (uy > 0) and zero-leader (offset = 0) lint cleanly.
+        for (dp0, dp1, off) in [
+            ([160.0, 96.0], [160.0, 144.0], 16.0),
+            ([136.0, 120.0], [184.0, 120.0], 0.0),
+        ] {
+            let mut s2 = scene.clone();
+            s2.graphics = vec![SceneGraphic::Dimension {
+                id: String::from("g_diam_angle"),
+                layer: String::from("DIMENSIONS"),
+                kind: DimensionKind::Diameter,
+                p0: dp0,
+                p1: dp1,
+                offset: off,
+                label: String::from("Ø12.0"),
+                stroke: tokens.edge_stroke,
+                text_color: tokens.primary_ink,
+                font_size: 10.0,
+                stroke_width: 1.0,
+                provenance: SourceProvenance::default(),
+            }];
+            let d2 = lint_scene(&s2);
+            assert!(d2.is_empty(), "diameter off={off} must lint clean: {d2:?}");
+            let dxf2 = render_dxf(&s2).expect("diameter dxf");
+            assert!(parse_dxf_summary(&dxf2).is_ok());
+        }
+    }
+
+    #[test]
+    fn measure_graphic_ink_bounds_covers_dimensions_multiline_rotated_text_and_strokes() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        #[cfg(feature = "bundled-fonts")]
+        let bundled = crate::FontRegistry::bundled();
+        #[cfg(feature = "bundled-fonts")]
+        let fonts_opt = Some(&bundled);
+        #[cfg(not(feature = "bundled-fonts"))]
+        let fonts_opt: Option<&crate::FontRegistry> = None;
+
+        // 1. Stroked Line and Circle include stroke half-width.
+        let line = SceneGraphic::Line {
+            id: String::from("l1"),
+            layer: String::from("GEOM"),
+            p0: [10.0, 20.0],
+            p1: [50.0, 20.0],
+            stroke: tokens.primary_ink,
+            stroke_width: 4.0,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        };
+        let lb = measure_graphic_ink_bounds(&line, "mm", fonts_opt).expect("line bounds");
+        assert!((lb.x0 - 8.0).abs() < 1e-6);
+        assert!((lb.y0 - 18.0).abs() < 1e-6);
+        assert!((lb.x1 - 52.0).abs() < 1e-6);
+        assert!((lb.y1 - 22.0).abs() < 1e-6);
+
+        let circle = SceneGraphic::Circle {
+            id: String::from("c1"),
+            layer: String::from("HOLES"),
+            center: [30.0, 40.0],
+            radius: 10.0,
+            stroke: tokens.primary_ink,
+            fill: None,
+            stroke_width: 2.0,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        };
+        let cb = measure_graphic_ink_bounds(&circle, "mm", fonts_opt).expect("circle bounds");
+        assert!((cb.x0 - 19.0).abs() < 1e-6 && (cb.x1 - 41.0).abs() < 1e-6);
+        assert!((cb.y0 - 29.0).abs() < 1e-6 && (cb.y1 - 51.0).abs() < 1e-6);
+
+        // 2. Linear, Radial, and Diameter dimensions include text ink beyond raw endpoints.
+        for (kind, p0, p1, offset, label) in [
+            (
+                DimensionKind::Linear,
+                [100.0, 50.0],
+                [100.0, 250.0],
+                20.0,
+                "Nominal height 200.0 mm",
+            ),
+            (
+                DimensionKind::Radial,
+                [100.0, 100.0],
+                [120.0, 100.0],
+                15.0,
+                "R20.0 H7",
+            ),
+            (
+                DimensionKind::Diameter,
+                [80.0, 100.0],
+                [120.0, 100.0],
+                15.0,
+                "Through hole Ø40.0 H7",
+            ),
+        ] {
+            let dim = SceneGraphic::Dimension {
+                id: String::from("d1"),
+                layer: String::from("DIMENSIONS"),
+                kind,
+                p0,
+                p1,
+                offset,
+                label: String::from(label),
+                stroke: tokens.edge_stroke,
+                text_color: tokens.primary_ink,
+                font_size: 11.0,
+                stroke_width: 1.0,
+                provenance: SourceProvenance::default(),
+            };
+            let db = measure_graphic_ink_bounds(&dim, "mm", fonts_opt).expect("dim bounds");
+            let raw_max_x = p0[0].max(p1[0]);
+            assert!(
+                db.x1 > raw_max_x + 15.0,
+                "{kind:?} bounds must include wide text ink: {db:?}"
+            );
+        }
+
+        // 3. Multiline and rotated Text bounds expand vertically/horizontally accurately.
+        let multi_txt = SceneGraphic::Text {
+            id: String::from("t_multi"),
+            layer: String::from("NOTES"),
+            pos: [50.0, 50.0],
+            text: String::from("Line One\nLine Two\nLine Three"),
+            font_size: 12.0,
+            color: tokens.primary_ink,
+            anchor: TextAnchor::Start,
+            rotation_deg: 0.0,
+            monospace: false,
+            provenance: SourceProvenance::default(),
+        };
+        let mb = measure_graphic_ink_bounds(&multi_txt, "px", fonts_opt).expect("multiline bounds");
+        assert!(mb.height() > 28.0, "3 lines at 12px must be tall: {mb:?}");
+        assert!(mb.width() > 35.0, "text width must be positive: {mb:?}");
+
+        let rot_txt = SceneGraphic::Text {
+            id: String::from("t_rot"),
+            layer: String::from("NOTES"),
+            pos: [50.0, 50.0],
+            text: String::from("VERTICAL LABEL"),
+            font_size: 12.0,
+            color: tokens.primary_ink,
+            anchor: TextAnchor::Start,
+            rotation_deg: 90.0,
+            monospace: false,
+            provenance: SourceProvenance::default(),
+        };
+        let rb = measure_graphic_ink_bounds(&rot_txt, "px", fonts_opt).expect("rotated bounds");
+        assert!(
+            rb.height() > rb.width() * 2.0,
+            "90-deg rotated text should be taller than wide: {rb:?}"
+        );
+
+        // 4. Degenerate / non-finite graphics return None.
+        let bad_dim = SceneGraphic::Dimension {
+            id: String::from("d_bad"),
+            layer: String::from("DIMENSIONS"),
+            kind: DimensionKind::Diameter,
+            p0: [10.0, 10.0],
+            p1: [10.0, 10.0],
+            offset: 10.0,
+            label: String::from("Ø0"),
+            stroke: tokens.edge_stroke,
+            text_color: tokens.primary_ink,
+            font_size: 10.0,
+            stroke_width: 1.0,
+            provenance: SourceProvenance::default(),
+        };
+        assert_eq!(measure_graphic_ink_bounds(&bad_dim, "mm", fonts_opt), None);
+
+        let bad_line = SceneGraphic::Line {
+            id: String::from("l_nan"),
+            layer: String::from("GEOM"),
+            p0: [f64::NAN, 0.0],
+            p1: [10.0, 0.0],
+            stroke: tokens.primary_ink,
+            stroke_width: 1.0,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        };
+        assert_eq!(measure_graphic_ink_bounds(&bad_line, "mm", fonts_opt), None);
+    }
+
+    #[test]
+    fn f13_universal_clipping_reports_world_units_across_nodes_edges_graphics_and_labels() {
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        let scale = 4.0_f64; // e.g., 4 render px per 1 mm
+
+        let node = make_node(
+            "n_out",
+            NodeKind::Node,
+            "N",
+            Rect2D::new(40.0, 40.0, 420.0, 120.0), // exceeds inner.x1 = 380 by 40 px = 10 mm
+            None,
+            tokens,
+        );
+        let edge = SceneEdge {
+            id: String::from("e_out"),
+            source_id: String::from("a"),
+            source_port: String::from("east"),
+            target_id: String::from("b"),
+            target_port: String::from("west"),
+            points: vec![[40.0, 100.0], [440.0, 100.0]], // exceeds inner.x1 = 380 by 60 px = 15 mm
+            label: None,
+            label_rect: None,
+            role: EdgeRole::Flow,
+            style: StrokeStyle::Solid,
+            bidirectional: false,
+            stroke: tokens.edge_stroke,
+            provenance: SourceProvenance::default(),
+        };
+        let graphic = SceneGraphic::Line {
+            id: String::from("g_out"),
+            layer: String::from("GEOM"),
+            p0: [40.0, 150.0],
+            p1: [459.0, 150.0], // stroke_width=2.0 -> half-stroke=1.0 -> visual x1=460 -> exceeds inner.x1=380 by 80 px = 20 mm
+            stroke: tokens.primary_ink,
+            stroke_width: 2.0,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        };
+        let label = SceneLabel {
+            id: String::from("l_out"),
+            owner_id: String::from("e_out"),
+            text: String::from("Lbl"),
+            rect: Rect2D::new(360.0, 200.0, 480.0, 220.0), // exceeds inner.x1 = 380 by 100 px = 25 mm
+            color: tokens.primary_ink,
+            bg_color: tokens.surface,
+            font_size: 10.0,
+            provenance: SourceProvenance::default(),
+        };
+
+        let scene_mm = Scene2D {
+            units: String::from("mm"),
+            unit_scale: scale,
+            world_origin: None,
+            width: 400.0,
+            height: 300.0,
+            canvas_pad: 20.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![node.clone()],
+            edges: vec![edge],
+            labels: vec![label],
+            graphics: vec![graphic],
+        };
+        let diags_mm = lint_scene(&scene_mm);
+        for (target, expected_mm, expected_render_x1) in [
+            ("n_out", 10.0_f64, 420.0_f64),
+            ("e_out", 15.0_f64, 440.0_f64),
+            ("g_out", 20.0_f64, 460.0_f64),
+            ("l_out", 25.0_f64, 480.0_f64),
+        ] {
+            let d = diags_mm
+                .iter()
+                .find(|d| d.code == DiagnosticCode::Clipping && d.target.as_deref() == Some(target))
+                .unwrap_or_else(|| panic!("missing Clipping diag for {target}: {diags_mm:?}"));
+            assert!(
+                (d.measured.expect("measured") - expected_mm).abs() < 1e-6,
+                "{target}: expected {expected_mm} mm, got {:?}",
+                d.measured
+            );
+            assert!(
+                (d.limit.expect("limit") - 0.5 / scale).abs() < 1e-6,
+                "{target}: expected limit {} mm, got {:?}",
+                0.5 / scale,
+                d.limit
+            );
+            assert!(
+                d.message.contains(" mm ") && !d.message.contains(" units "),
+                "{target}: expected mm unit label, got {}",
+                d.message
+            );
+            // Location bbox remains in render space.
+            let loc_bbox = d.location.as_ref().and_then(|l| l.bbox).expect("bbox");
+            assert!(
+                (loc_bbox[2] - expected_render_x1).abs() < 1e-6,
+                "{target}: location bbox must stay in render space, got {loc_bbox:?}"
+            );
+        }
+
+        // For px/pt (world_scale == 1.0), numeric values are preserved and unit name matches scene.units.
+        for unit in ["px", "pt"] {
+            let scene_u = Scene2D {
+                units: String::from(unit),
+                unit_scale: 1.0,
+                world_origin: None,
+                width: 400.0,
+                height: 300.0,
+                canvas_pad: 20.0,
+                theme: ThemeId::CleanLight,
+                title: None,
+                nodes: vec![node.clone()],
+                edges: Vec::new(),
+                labels: Vec::new(),
+                graphics: Vec::new(),
+            };
+            let d = lint_scene(&scene_u)
+                .into_iter()
+                .find(|d| {
+                    d.code == DiagnosticCode::Clipping && d.target.as_deref() == Some("n_out")
+                })
+                .expect("px/pt node clipping");
+            assert!((d.measured.expect("measured") - 40.0).abs() < 1e-6);
+            assert!((d.limit.expect("limit") - 0.5).abs() < 1e-6);
+            assert!(
+                d.message.contains(&format!(" {unit} ")),
+                "unit={unit}: message={}",
+                d.message
+            );
+        }
+
+        // Small positive clipping distances across all 4 sites must never display as "0.0",
+        // while ordinary-scale distances remain unchanged at 1 decimal place.
+        let extract_printed = |msg: &str| -> (String, f64) {
+            let after = msg
+                .split(" extends ")
+                .nth(1)
+                .expect("clipping message must contain ` extends `");
+            let token = after.split_whitespace().next().expect("distance token");
+            let parsed: f64 = token.parse().expect("printed distance must parse as f64");
+            (token.to_owned(), parsed)
+        };
+
+        // Plan m (80 px/m, 5x5 m canvas, pad=0.3 m -> safe [0.3, 0.3, 4.7, 4.7] m):
+        // - node a: x=1.71, w=3 -> x1=4.71 -> overflow 0.01 m
+        // - node b: x=1.74, w=3 -> x1=4.74 -> overflow 0.04 m
+        // - node c: x=4.0, w=3 -> x1=7.0 -> overflow 2.3 m (ordinary control)
+        // - edge e_small: x1=4.715 -> overflow 0.015 m
+        // - label l_small: x1=4.72 -> overflow 0.02 m
+        let plan_scale = 80.0_f64;
+        let small_plan_scene = Scene2D {
+            units: String::from("m"),
+            unit_scale: plan_scale,
+            world_origin: None,
+            width: 5.0 * plan_scale,
+            height: 5.0 * plan_scale,
+            canvas_pad: 0.3 * plan_scale,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![
+                make_node(
+                    "a",
+                    NodeKind::Node,
+                    "A",
+                    Rect2D::new(
+                        1.71 * plan_scale,
+                        1.0 * plan_scale,
+                        4.71 * plan_scale,
+                        4.0 * plan_scale,
+                    ),
+                    None,
+                    tokens,
+                ),
+                make_node(
+                    "b",
+                    NodeKind::Node,
+                    "B",
+                    Rect2D::new(
+                        1.74 * plan_scale,
+                        1.0 * plan_scale,
+                        4.74 * plan_scale,
+                        4.0 * plan_scale,
+                    ),
+                    None,
+                    tokens,
+                ),
+                make_node(
+                    "c",
+                    NodeKind::Node,
+                    "C",
+                    Rect2D::new(
+                        4.0 * plan_scale,
+                        1.0 * plan_scale,
+                        7.0 * plan_scale,
+                        4.0 * plan_scale,
+                    ),
+                    None,
+                    tokens,
+                ),
+            ],
+            edges: vec![SceneEdge {
+                id: String::from("e_small"),
+                source_id: String::from("a"),
+                source_port: String::from("east"),
+                target_id: String::from("b"),
+                target_port: String::from("west"),
+                points: vec![
+                    [1.0 * plan_scale, 2.0 * plan_scale],
+                    [4.715 * plan_scale, 2.0 * plan_scale],
+                ],
+                label: None,
+                label_rect: None,
+                role: EdgeRole::Flow,
+                style: StrokeStyle::Solid,
+                bidirectional: false,
+                stroke: tokens.edge_stroke,
+                provenance: SourceProvenance::default(),
+            }],
+            labels: vec![SceneLabel {
+                id: String::from("l_small"),
+                owner_id: String::from("e_small"),
+                text: String::from("S"),
+                rect: Rect2D::new(
+                    4.5 * plan_scale,
+                    2.5 * plan_scale,
+                    4.72 * plan_scale,
+                    2.75 * plan_scale,
+                ),
+                color: tokens.primary_ink,
+                bg_color: tokens.surface,
+                font_size: 10.0,
+                provenance: SourceProvenance::default(),
+            }],
+            graphics: Vec::new(),
+        };
+        let plan_diags = lint_scene(&small_plan_scene);
+        for (target, expected_str, tol) in [
+            ("a", "0.01", 1e-3),
+            ("b", "0.04", 1e-3),
+            ("c", "2.3", 1e-2),
+            ("e_small", "0.015", 1e-4),
+            ("l_small", "0.02", 1e-3),
+        ] {
+            let d = plan_diags
+                .iter()
+                .find(|d| d.code == DiagnosticCode::Clipping && d.target.as_deref() == Some(target))
+                .unwrap_or_else(|| panic!("missing Clipping diag for {target}: {plan_diags:?}"));
+            let (printed_str, printed_val) = extract_printed(&d.message);
+            assert_eq!(printed_str, expected_str, "{target}: message={}", d.message);
+            assert!(
+                printed_val > 0.0,
+                "{target}: printed distance must be positive"
+            );
+            assert!(
+                (printed_val - d.measured.expect("measured")).abs() <= tol,
+                "{target}: printed {printed_val} disagrees with measured {:?}",
+                d.measured
+            );
+        }
+
+        // Graphic in inches (A4 1:1 in `in`, 96 px/in): stroke_width=1.0 px adds 0.5 px half-stroke,
+        // so setting safe_x1_in to (9.94 + 0.5 / in_scale - 0.0265526574803161) yields exact overflow
+        // 0.0265526574803161 in -> "0.027 in".
+        let in_scale = 96.0_f64;
+        let stroke_w = 1.0_f64;
+        let safe_x1_in = 9.94 + (0.5 * stroke_w) / in_scale - 0.0265526574803161;
+        let pad_in = 0.4;
+        let g_small_in = Scene2D {
+            units: String::from("in"),
+            unit_scale: in_scale,
+            world_origin: None,
+            width: (safe_x1_in + pad_in) * in_scale,
+            height: 8.0 * in_scale,
+            canvas_pad: pad_in * in_scale,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            labels: Vec::new(),
+            graphics: vec![SceneGraphic::Polyline {
+                id: String::from("g_small_in"),
+                layer: String::from("GEOM"),
+                points: vec![
+                    [pad_in * in_scale, 1.0 * in_scale],
+                    [9.94 * in_scale, 1.0 * in_scale],
+                    [9.94 * in_scale, 2.0 * in_scale],
+                ],
+                closed: true,
+                stroke: tokens.primary_ink,
+                fill: None,
+                stroke_width: stroke_w,
+                style: StrokeStyle::Solid,
+                provenance: SourceProvenance::default(),
+            }],
+        };
+        let d_in = lint_scene(&g_small_in)
+            .into_iter()
+            .find(|d| {
+                d.code == DiagnosticCode::Clipping && d.target.as_deref() == Some("g_small_in")
+            })
+            .expect("small inch graphic clipping");
+        let (in_str, in_val) = extract_printed(&d_in.message);
+        assert_eq!(in_str, "0.027", "message={}", d_in.message);
+        assert!(in_val > 0.0);
+        assert!((in_val - d_in.measured.expect("measured")).abs() <= 0.001);
+
+        // Ordinary-scale controls: 148.2 mm and 78.0 px remain 1-decimal formatted.
+        let mm_scale = 96.0 / 25.4;
+        let ord_mm = Scene2D {
+            units: String::from("mm"),
+            unit_scale: mm_scale,
+            world_origin: None,
+            width: 297.0 * mm_scale,
+            height: 210.0 * mm_scale,
+            canvas_pad: 10.0 * mm_scale,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![make_node(
+                "n_a4",
+                NodeKind::Node,
+                "A4",
+                Rect2D::new(
+                    10.0 * mm_scale,
+                    10.0 * mm_scale,
+                    (287.0 + 148.1984375) * mm_scale,
+                    100.0 * mm_scale,
+                ),
+                None,
+                tokens,
+            )],
+            edges: Vec::new(),
+            labels: Vec::new(),
+            graphics: Vec::new(),
+        };
+        let d_a4 = lint_scene(&ord_mm)
+            .into_iter()
+            .find(|d| d.code == DiagnosticCode::Clipping && d.target.as_deref() == Some("n_a4"))
+            .expect("A4 mm clipping");
+        assert!(
+            d_a4.message.contains(" extends 148.2 mm "),
+            "ordinary A4 mm message changed: {}",
+            d_a4.message
+        );
+
+        let ord_px = Scene2D {
+            units: String::from("px"),
+            unit_scale: 1.0,
+            world_origin: None,
+            width: 150.0,
+            height: 150.0,
+            canvas_pad: 24.0,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![make_node(
+                "n_px",
+                NodeKind::Node,
+                "PX",
+                Rect2D::new(24.0, 24.0, 204.0, 80.0),
+                None,
+                tokens,
+            )],
+            edges: Vec::new(),
+            labels: Vec::new(),
+            graphics: Vec::new(),
+        };
+        let d_px = lint_scene(&ord_px)
+            .into_iter()
+            .find(|d| d.code == DiagnosticCode::Clipping && d.target.as_deref() == Some("n_px"))
+            .expect("px clipping");
+        assert!(
+            d_px.message.contains(" extends 78.0 px "),
+            "ordinary px message changed: {}",
+            d_px.message
         );
     }
 }

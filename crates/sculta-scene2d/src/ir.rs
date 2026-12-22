@@ -178,8 +178,10 @@ pub enum DimensionKind {
     /// Linear point-to-point dimension with extension lines.
     #[default]
     Linear,
-    /// Radial or diameter dimension from center to circumference.
+    /// Radial dimension from center (`p0`) to circumference (`p1`).
     Radial,
+    /// Diametric dimension between opposite circumference points (`p0` and `p1`, `|p1 - p0| = 2r`).
+    Diameter,
 }
 
 impl DimensionKind {
@@ -189,6 +191,7 @@ impl DimensionKind {
         match self {
             Self::Linear => "linear",
             Self::Radial => "radial",
+            Self::Diameter => "diameter",
         }
     }
 }
@@ -467,19 +470,19 @@ pub enum SceneGraphic {
         #[serde(default)]
         provenance: SourceProvenance,
     },
-    /// Linear or radial CAD/architectural dimension annotation.
+    /// Linear, radial, or diametric CAD/architectural dimension annotation.
     Dimension {
         /// Unique graphic identifier.
         id: String,
         /// Target CAD/export layer name.
         layer: String,
-        /// Linear or radial dimension style.
+        /// Linear, radial, or diametric dimension style.
         kind: DimensionKind,
-        /// First measured point (`Linear`) or center (`Radial`) in render coordinates.
+        /// First measured point (`Linear`), center (`Radial`), or first circumference point (`Diameter`) in render coordinates.
         p0: [f64; 2],
-        /// Second measured point (`Linear`) or circumference point (`Radial`) in render coordinates.
+        /// Second measured point (`Linear`), circumference point (`Radial`), or opposite circumference point (`Diameter`) in render coordinates.
         p1: [f64; 2],
-        /// Perpendicular dimension-line offset (`Linear`) or leader extension (`Radial`) in render units.
+        /// Perpendicular dimension-line offset (`Linear`) or leader extension (`Radial`/`Diameter`) in render units.
         offset: f64,
         /// Formatted measurement text.
         label: String,
@@ -579,6 +582,10 @@ pub struct Scene2D {
     /// Render-space units per declared world unit (`1.0` for `"px"`/`"pt"`).
     #[serde(default = "default_unit_scale")]
     pub unit_scale: f64,
+    /// Optional world-unit offset `[ox, oy]` subtracted by DXF projection so
+    /// render-space `[(wx + ox) * s, H - (wy + oy) * s]` round-trips to exact `[wx, wy]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_origin: Option<[f64; 2]>,
     /// Artboard width in render space (`px` or `pt`).
     pub width: f64,
     /// Artboard height in render space (`px` or `pt`).

@@ -158,12 +158,12 @@ struct WorldExtents {
 }
 
 impl WorldExtents {
-    fn new(world_w: f64, world_h: f64) -> Self {
+    fn new(world_w: f64, world_h: f64, origin: [f64; 2]) -> Self {
         Self {
-            min_x: 0.0,
-            min_y: 0.0,
-            max_x: world_w,
-            max_y: world_h,
+            min_x: clean_zero(-origin[0]),
+            min_y: clean_zero(-origin[1]),
+            max_x: clean_zero(world_w - origin[0]),
+            max_y: clean_zero(world_h - origin[1]),
         }
     }
 
@@ -255,10 +255,15 @@ fn normalize_deg(deg: f64) -> f64 {
 }
 
 /// Converts render-space Y-down `(x, y)` to physical Y-up world coordinates
-/// `(x / s, (H - y) / s)`, rejecting overflow to `±inf` or `NaN`.
-fn to_world_checked(pt: [f64; 2], scene_h: f64, scale: f64) -> Result<[f64; 2], RenderError> {
-    let wx = clean_zero(pt[0] / scale);
-    let wy = clean_zero((scene_h - pt[1]) / scale);
+/// `(x / s - origin[0], (H - y) / s - origin[1])`, rejecting overflow to `±inf` or `NaN`.
+fn to_world_checked(
+    pt: [f64; 2],
+    scene_h: f64,
+    scale: f64,
+    origin: [f64; 2],
+) -> Result<[f64; 2], RenderError> {
+    let wx = clean_zero(pt[0] / scale - origin[0]);
+    let wy = clean_zero((scene_h - pt[1]) / scale - origin[1]);
     if !wx.is_finite() || !wy.is_finite() {
         return Err(RenderError::InvalidScene(format!(
             "projected DXF coordinate [{}, {}] overflows finite range at unit_scale={scale}",
@@ -670,12 +675,13 @@ fn prepare_dimension(
     geom: &DimensionGeometry,
     scene_h: f64,
     scale: f64,
+    origin: [f64; 2],
     extents: &mut WorldExtents,
 ) -> Result<PreparedDimension, RenderError> {
-    let wp0 = to_world_checked(p0, scene_h, scale)?;
-    let wp1 = to_world_checked(p1, scene_h, scale)?;
-    let wdef = to_world_checked(geom.def_point, scene_h, scale)?;
-    let wtext = to_world_checked(geom.text_pos, scene_h, scale)?;
+    let wp0 = to_world_checked(p0, scene_h, scale, origin)?;
+    let wp1 = to_world_checked(p1, scene_h, scale, origin)?;
+    let wdef = to_world_checked(geom.def_point, scene_h, scale, origin)?;
+    let wtext = to_world_checked(geom.text_pos, scene_h, scale, origin)?;
     let measurement = scale_positive_checked(geom.measurement_render, scale, "dimension length")?;
     let leader_len = scale_nonneg_checked(geom.leader_len_render, scale, "radial leader length")?;
     let text_height = scale_positive_checked(font_size, scale, "dimension text height")?;
@@ -687,24 +693,24 @@ fn prepare_dimension(
 
     let mut w_extension_lines = Vec::with_capacity(geom.extension_lines.len());
     for &(a, b) in &geom.extension_lines {
-        let wa = to_world_checked(a, scene_h, scale)?;
-        let wb = to_world_checked(b, scene_h, scale)?;
+        let wa = to_world_checked(a, scene_h, scale, origin)?;
+        let wb = to_world_checked(b, scene_h, scale, origin)?;
         extents.include_point(wa)?;
         extents.include_point(wb)?;
         w_extension_lines.push((wa, wb));
     }
 
     let w_main_line = (
-        to_world_checked(geom.main_line.0, scene_h, scale)?,
-        to_world_checked(geom.main_line.1, scene_h, scale)?,
+        to_world_checked(geom.main_line.0, scene_h, scale, origin)?,
+        to_world_checked(geom.main_line.1, scene_h, scale, origin)?,
     );
     extents.include_point(w_main_line.0)?;
     extents.include_point(w_main_line.1)?;
 
     let mut w_center_marks = Vec::with_capacity(geom.center_marks.len());
     for &(a, b) in &geom.center_marks {
-        let wa = to_world_checked(a, scene_h, scale)?;
-        let wb = to_world_checked(b, scene_h, scale)?;
+        let wa = to_world_checked(a, scene_h, scale, origin)?;
+        let wb = to_world_checked(b, scene_h, scale, origin)?;
         extents.include_point(wa)?;
         extents.include_point(wb)?;
         w_center_marks.push((wa, wb));
@@ -712,9 +718,9 @@ fn prepare_dimension(
 
     let mut w_wedges = Vec::with_capacity(geom.wedges.len());
     for wedge in &geom.wedges {
-        let w0 = to_world_checked(wedge[0], scene_h, scale)?;
-        let w1 = to_world_checked(wedge[1], scene_h, scale)?;
-        let w2 = to_world_checked(wedge[2], scene_h, scale)?;
+        let w0 = to_world_checked(wedge[0], scene_h, scale, origin)?;
+        let w1 = to_world_checked(wedge[1], scene_h, scale, origin)?;
+        let w2 = to_world_checked(wedge[2], scene_h, scale, origin)?;
         extents.include_point(w0)?;
         extents.include_point(w1)?;
         extents.include_point(w2)?;
@@ -881,6 +887,17 @@ fn write_dimension_entity(
             write_float_pair(out, 35, 0.0);
             write_float_pair(out, 40, dim.leader_len);
         }
+        DimensionKind::Diameter => {
+            write_int_pair(out, 70, 35);
+            write_pair(out, 1, &dim_text);
+            write_float_pair(out, 42, dim.measurement);
+            write_pair(out, 3, "STANDARD");
+            write_pair(out, 100, "AcDbDiametricDimension");
+            write_float_pair(out, 15, dim.wp1[0]);
+            write_float_pair(out, 25, dim.wp1[1]);
+            write_float_pair(out, 35, 0.0);
+            write_float_pair(out, 40, dim.leader_len);
+        }
     }
 }
 
@@ -935,11 +952,27 @@ fn validate_scene_for_dxf(scene: &Scene2D) -> Result<(), RenderError> {
         )));
     }
     let scale = scene.world_scale();
-    if !(scene.width / scale).is_finite() || !(scene.height / scale).is_finite() {
+    let world_w = scene.width / scale;
+    let world_h = scene.height / scale;
+    if !world_w.is_finite() || !world_h.is_finite() {
         return Err(RenderError::InvalidScene(format!(
             "projected canvas bounds overflow finite range for {}x{} at unit_scale={scale}",
             scene.width, scene.height
         )));
+    }
+    if let Some(origin) = scene.world_origin {
+        if !origin[0].is_finite() || !origin[1].is_finite() {
+            return Err(RenderError::InvalidScene(format!(
+                "scene world_origin must have finite components, got [{}, {}]",
+                origin[0], origin[1]
+            )));
+        }
+        if !(world_w - origin[0]).is_finite() || !(world_h - origin[1]).is_finite() {
+            return Err(RenderError::InvalidScene(format!(
+                "projected canvas extents overflow finite range with world_origin=[{}, {}]",
+                origin[0], origin[1]
+            )));
+        }
     }
 
     for node in &scene.nodes {
@@ -989,11 +1022,12 @@ fn validate_scene_for_dxf(scene: &Scene2D) -> Result<(), RenderError> {
 }
 
 /// Renders `scene` into a deterministic AutoCAD R2010 (`AC1024`) ASCII DXF document in
-/// Y-up physical world coordinates (`(x / unit_scale, (height - y) / unit_scale)`).
+/// Y-up physical world coordinates (`(x / unit_scale - ox, (height - y) / unit_scale - oy)`).
 pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
     validate_scene_for_dxf(scene)?;
 
     let scale = scene.world_scale();
+    let origin = scene.world_origin.unwrap_or([0.0, 0.0]);
     let scene_h = scene.height;
     let world_w = scene.width / scale;
     let world_h = scene.height / scale;
@@ -1044,7 +1078,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
     }
 
     let layers: BTreeSet<String> = layer_by_lower.into_values().collect();
-    let mut extents = WorldExtents::new(world_w, world_h);
+    let mut extents = WorldExtents::new(world_w, world_h, origin);
 
     // Pre-compute and validate all dimension blocks in deterministic sorted graphic order.
     let mut prepared_dims: Vec<PreparedDimension> = Vec::new();
@@ -1083,6 +1117,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 &geom,
                 scene_h,
                 scale,
+                origin,
                 &mut extents,
             )?;
             prepared_dims.push(prepared);
@@ -1279,10 +1314,10 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
     for node in nodes_sorted {
         if node.kind != NodeKind::Projection {
             let corners = [
-                to_world_checked([node.rect.x0, node.rect.y0], scene_h, scale)?,
-                to_world_checked([node.rect.x1, node.rect.y0], scene_h, scale)?,
-                to_world_checked([node.rect.x1, node.rect.y1], scene_h, scale)?,
-                to_world_checked([node.rect.x0, node.rect.y1], scene_h, scale)?,
+                to_world_checked([node.rect.x0, node.rect.y0], scene_h, scale, origin)?,
+                to_world_checked([node.rect.x1, node.rect.y0], scene_h, scale, origin)?,
+                to_world_checked([node.rect.x1, node.rect.y1], scene_h, scale, origin)?,
+                to_world_checked([node.rect.x0, node.rect.y1], scene_h, scale, origin)?,
             ];
             for &c in &corners {
                 extents.include_point(c)?;
@@ -1319,7 +1354,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
             let tx = node.rect.x0 + 12.0;
             let label_y0 = node.rect.y0 + node.font_size + 7.0;
             if has_visible_content(&sanitized_lines(&node.label)) {
-                let wpos = to_world_checked([tx, label_y0], scene_h, scale)?;
+                let wpos = to_world_checked([tx, label_y0], scene_h, scale, origin)?;
                 let h = scale_positive_checked(node.font_size, scale, "node label height")?;
                 extents.include_point(wpos)?;
                 write_text_or_mtext_entity(
@@ -1348,7 +1383,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 } else {
                     node.rect.y0 + sub_size + 7.0
                 };
-                let wpos = to_world_checked([tx, sub_y0], scene_h, scale)?;
+                let wpos = to_world_checked([tx, sub_y0], scene_h, scale, origin)?;
                 let h = scale_positive_checked(sub_size, scale, "node sublabel height")?;
                 extents.include_point(wpos)?;
                 write_text_or_mtext_entity(
@@ -1387,7 +1422,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
 
             if has_visible_content(&sanitized_lines(&node.label)) {
                 let label_y0 = top_y + label_lh * 0.5 + node.font_size * 0.35;
-                let wpos = to_world_checked([cx, label_y0], scene_h, scale)?;
+                let wpos = to_world_checked([cx, label_y0], scene_h, scale, origin)?;
                 let h = scale_positive_checked(node.font_size, scale, "node label height")?;
                 extents.include_point(wpos)?;
                 write_text_or_mtext_entity(
@@ -1408,7 +1443,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 && has_visible_content(&sanitized_lines(sub))
             {
                 let sub_y0 = top_y + label_h + gap + sub_lh * 0.5 + sub_size * 0.35;
-                let wpos = to_world_checked([cx, sub_y0], scene_h, scale)?;
+                let wpos = to_world_checked([cx, sub_y0], scene_h, scale, origin)?;
                 let h = scale_positive_checked(sub_size, scale, "node sublabel height")?;
                 extents.include_point(wpos)?;
                 write_text_or_mtext_entity(
@@ -1434,7 +1469,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
         }
         let mut world_pts = Vec::with_capacity(edge.points.len());
         for &pt in &edge.points {
-            let wp = to_world_checked(pt, scene_h, scale)?;
+            let wp = to_world_checked(pt, scene_h, scale, origin)?;
             extents.include_point(wp)?;
             world_pts.push(wp);
         }
@@ -1460,7 +1495,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
         let lh = label.font_size * 1.3;
         let total_h = (lines.len() as f64) * lh;
         let y0 = cy - total_h * 0.5 + lh * 0.5 + label.font_size * 0.35;
-        let wpos = to_world_checked([cx, y0], scene_h, scale)?;
+        let wpos = to_world_checked([cx, y0], scene_h, scale, origin)?;
         let h = scale_positive_checked(label.font_size, scale, "edge label height")?;
         extents.include_point(wpos)?;
         write_text_or_mtext_entity(
@@ -1488,8 +1523,8 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 style,
                 ..
             } => {
-                let wp0 = to_world_checked(*p0, scene_h, scale)?;
-                let wp1 = to_world_checked(*p1, scene_h, scale)?;
+                let wp0 = to_world_checked(*p0, scene_h, scale, origin)?;
+                let wp1 = to_world_checked(*p1, scene_h, scale, origin)?;
                 extents.include_point(wp0)?;
                 extents.include_point(wp1)?;
                 write_line_entity(
@@ -1512,7 +1547,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
             } => {
                 let mut world_pts = Vec::with_capacity(points.len());
                 for &pt in points {
-                    let wp = to_world_checked(pt, scene_h, scale)?;
+                    let wp = to_world_checked(pt, scene_h, scale, origin)?;
                     extents.include_point(wp)?;
                     world_pts.push(wp);
                 }
@@ -1537,7 +1572,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 style,
                 ..
             } => {
-                let wcenter = to_world_checked(*center, scene_h, scale)?;
+                let wcenter = to_world_checked(*center, scene_h, scale, origin)?;
                 let wradius = scale_positive_checked(*radius, scale, "arc radius")?;
                 extents.include_circle(wcenter, wradius)?;
                 let lt = linetype_for_style(*style);
@@ -1575,7 +1610,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 style,
                 ..
             } => {
-                let wcenter = to_world_checked(*center, scene_h, scale)?;
+                let wcenter = to_world_checked(*center, scene_h, scale, origin)?;
                 let wradius = scale_positive_checked(*radius, scale, "circle radius")?;
                 extents.include_circle(wcenter, wradius)?;
                 write_circle_entity(
@@ -1608,7 +1643,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
                 rotation_deg,
                 ..
             } => {
-                let wpos = to_world_checked(*pos, scene_h, scale)?;
+                let wpos = to_world_checked(*pos, scene_h, scale, origin)?;
                 let height = scale_positive_checked(*font_size, scale, "text height")?;
                 extents.include_point(wpos)?;
                 write_text_or_mtext_entity(

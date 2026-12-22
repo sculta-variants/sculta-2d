@@ -456,6 +456,13 @@ fn lint_arch_rules(diagram: &ResolvedDiagram, scene: &Scene2D) -> Vec<Diagnostic
     diagnostics
 }
 
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "short-lived local build attempt holding the resolved Scene2D"
+    )
+)]
 enum ArchBuildAttempt {
     Solved {
         scene: Scene2D,

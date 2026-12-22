@@ -1294,6 +1294,7 @@ s = screen("App", device="mobile") {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 500.0,
             height: 500.0,
             canvas_pad: 10.0,

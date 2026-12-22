@@ -466,6 +466,7 @@ mod tests {
         let scene = Scene2D {
             units: String::from("px"),
             unit_scale: 1.0,
+            world_origin: None,
             width: 100.0,
             height: 100.0,
             canvas_pad: 0.0,

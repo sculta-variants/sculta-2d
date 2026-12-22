@@ -385,6 +385,7 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
             "pack": "plan",
             "units": ["m", "mm", "px"],
             "default_units": "m",
+            "area_units": "min_area, max_area, and target_area are in declared units² (m² for units(\"m\"), mm² for units(\"mm\"), px² for units(\"px\"))",
             "entities": {
                 "room": "min_area=NUM, max_area=NUM, target_area=NUM, x=NUM, y=NUM, w=NUM, h=NUM { ... }",
                 "corridor": "min_width=NUM, x=NUM, y=NUM, w=NUM, h=NUM { ... }",
@@ -392,15 +393,15 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "fixture": "x=NUM, y=NUM, w=NUM, h=NUM, clearance=NUM"
             },
             "items": {
-                "door": "between=[a,b]|on=a, side=north|south|east|west, at=NUM, width=NUM, swing=STR, egress=BOOL",
+                "door": "between=[a,b]|on=a, side=north|south|east|west, at=NUM, width=NUM, swing=\"in\"|\"out\"|\"in_right\"|\"out_right\"|\"none\"|\"sliding\", egress=BOOL (egress=true requires exterior on= door)",
                 "window": "on=a, side=north|south|east|west, at=NUM, width=NUM",
                 "dim": "endpoint(s), label=STR, offset=NUM"
             },
             "layer_1_lints": [
-                "Non-adjacent or undersized shared wall for door (UNCONNECTED)",
-                "door < 0.81 m or corridor < min_width (default 0.91 m) (CLEARANCE)",
-                "Quarter-circle hinged door-swing occlusion (COLLISION)",
-                "Inflated-radius (0.38 m) BFS egress reachability from egress=true doors (UNCONNECTED/CLEARANCE)",
+                "Non-adjacent, undersized, invalid wall port, or shared-wall on= door (UNCONNECTED)",
+                "door < 0.81 m, corridor < min_width (default 0.91 m), or fixture clearance breach (CLEARANCE)",
+                "Quarter-circle hinged door-swing occlusion, opposing swing overlap, or swing outside receiving space (COLLISION)",
+                "Inflated-radius (0.38 m) swept-segment BFS egress reachability from verified exterior egress=true doors (UNCONNECTED/CLEARANCE)",
                 "min_area / max_area breach (EVIDENCE_COMPLETENESS)"
             ],
             "layer_2_lints": [
@@ -415,6 +416,7 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
             "units": ["mm", "in", "px"],
             "default_units": "mm",
             "coordinate_frame": "Cartesian Y-up physical authoring frame (origin bottom-left of sheet working area + margin), lowered to Y-down render space for SVG/PNG and round-tripped back to Y-up physical coordinates in DXF",
+            "dimension_notes": "Explicit numeric dimension labels with recognizable length units (mm, cm, m, in, ft, pt, px) are verified against geometry; reference conventions like \"(90)\", \"90*\", or \"≈90\" are treated as descriptive.",
             "canvas": "canvas(sheet=\"A4\"|\"A3\"|\"Letter\", scale=\"1:1\"|\"1:2\"|\"1:5\"|\"2:1\", w=NUM, h=NUM, pad=NUM)",
             "items": {
                 "poly": "points=[[x,y],...], closed=BOOL, fillet=NUM, layer=STR",
@@ -612,6 +614,17 @@ mod tests {
         assert!(anchors_doc.contains("Y-down") && anchors_doc.contains("SVG/render"));
 
         let plan = topic_reference("pack:plan").expect("pack:plan topic");
+        assert!(
+            plan["area_units"]
+                .as_str()
+                .is_some_and(|s| s.contains("declared units²")),
+            "pack:plan must document declared area units: {plan}"
+        );
+        let door_doc = plan["items"]["door"].as_str().expect("pack:plan door doc");
+        assert!(
+            door_doc.contains("sliding") && door_doc.contains("exterior"),
+            "pack:plan.door must document swing vocabulary and exterior egress: {door_doc}"
+        );
         for entity in ["room", "corridor", "wall", "fixture"] {
             let doc = plan["entities"][entity]
                 .as_str()
@@ -623,6 +636,12 @@ mod tests {
         }
 
         let cad = topic_reference("pack:cad2d").expect("pack:cad2d topic");
+        assert!(
+            cad["dimension_notes"]
+                .as_str()
+                .is_some_and(|s| s.contains("(90)") && s.contains("descriptive")),
+            "pack:cad2d must document reference dimension conventions: {cad}"
+        );
         let cad_frame = cad["coordinate_frame"]
             .as_str()
             .expect("pack:cad2d coordinate_frame");
