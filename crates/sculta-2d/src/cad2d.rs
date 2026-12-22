@@ -2367,7 +2367,7 @@ pub fn compile_cad2d(
         let h = get_num(&item.named_args, "h");
         let scale = get_num(&item.named_args, "scale");
         let rec = load_projection(
-            id.clone(),
+            id,
             false,
             label,
             path,
@@ -2528,7 +2528,7 @@ pub fn compile_cad2d(
                 }
 
                 let rec = PolyRecord {
-                    id: id.clone(),
+                    id,
                     explicit_id: item.id.clone(),
                     points: pts,
                     closed,
@@ -2586,7 +2586,7 @@ pub fn compile_cad2d(
                 }
 
                 let rec = ArcRecord {
-                    id: id.clone(),
+                    id,
                     explicit_id: item.id.clone(),
                     cx,
                     cy,
@@ -2626,7 +2626,7 @@ pub fn compile_cad2d(
                 let target = parse_explicit_target(&item.named_args, "target");
 
                 let rec = HoleRecord {
-                    id: id.clone(),
+                    id,
                     explicit_id: item.id.clone(),
                     cx,
                     cy,
