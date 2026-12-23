@@ -356,6 +356,10 @@ fn lint_arch_rules(diagram: &ResolvedDiagram, scene: &Scene2D) -> Vec<Diagnostic
         });
     }
 
+    // Physical conflicts depend on the final slots of both directions. Keep
+    // them independent of the logical source-only fan-out budget below.
+    diagnostics.extend(crate::lint::terminal_diagnostics(scene));
+
     // Layer 2: Directed port fan-out > 4 across routed source ports.
     let mut fanout: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for edge in &scene.edges {

@@ -1,0 +1,58 @@
+pack("figure")
+units("px")
+theme("clean-light")
+
+front_end = zone("Front-End", sublabel="in-order fetch & decode") {
+    fetch = node("Fetch", sublabel="I-Cache + BPU")
+    decode = box("Decode", sublabel="4-wide x86->uop") | east_of(fetch, gap=72) | align_y(fetch)
+    rename = box("Rename", sublabel="RAT + Free List") | east_of(decode, gap=72) | align_y(decode)
+}
+
+ooo_core = zone("OoO Core", sublabel="dynamic scheduling window") | south_of(front_end, gap=76) | align_left(front_end) {
+    iq = box("Issue Queue", sublabel="64-entry wake/select")
+    rob = box("Reorder Buffer", sublabel="192-entry circular") | east_of(iq, gap=80) | align_y(iq)
+    arf = box("Arch Reg File", sublabel="int + fp + vec") | east_of(rob, gap=68) | align_y(rob)
+}
+
+exec_lanes = zone("Execution Lanes", sublabel="3 parallel asymmetric pipes") | south_of(ooo_core, gap=84) | align_left(ooo_core) {
+    alu = box("ALU", sublabel="Int / Branch / Shift")
+    fpu = box("FPU", sublabel="FMAC / Div / SIMD") | east_of(alu, gap=72) | align_y(alu)
+    lsu = box("Load/Store", sublabel="AGU + LSQ") | east_of(fpu, gap=72) | align_y(fpu)
+}
+
+mem_commit = zone("Memory / Commit", sublabel="coherent cache & retire") | south_of(exec_lanes, gap=84) | align_left(exec_lanes) {
+    retire = box("Commit / Retire", sublabel="in-order graduation")
+    l1d = node("L1D Cache", sublabel="32 KiB 8-way VIPT") | east_of(retire, gap=120) | align_y(retire)
+}
+
+note_ooo = callout("Speculative window:\nout-of-order issue,\nin-order retire") | east_of(ooo_core, gap=40) | align_top(ooo_core)
+
+# Front-end pipeline with multi-lane parallel bus bundling
+arrow(fetch.east -> decode.west, role="flow", label="inst_pkt")
+arrow(fetch.east -> decode.west, role="flow", label="pred_pc")
+arrow(decode.east -> rename.west, role="flow", label="uops[4]")
+arrow(decode.east -> rename.west, role="assoc", label="br_meta")
+
+# True north-port entries from Front-End into OoO Core
+route(rename.south -> iq.north, role="flow", label="dispatch")
+route(rename.south -> rob.north, role="flow", label="rob_alloc")
+arrow(rob.east -> arf.west, role="assoc", label="src_read")
+
+# 1->3 asymmetric fan-out into Execution Lanes (true north-port entries)
+route(iq.south -> alu.north, role="flow", label="int_uop")
+route(iq.south -> fpu.north, role="flow", label="fp_uop")
+route(iq.south -> lsu.north, role="flow", label="mem_uop")
+
+# 3->1 reconvergence into Memory / Commit (true north-port entries)
+route(alu.south -> retire.north, role="flow", label="alu_done")
+route(fpu.south -> retire.north, role="flow", label="fp_done")
+route(lsu.south -> l1d.north, role="flow", label="ld_req")
+route(lsu.south -> l1d.north, role="flow", label="st_data")
+route(l1d.north -> lsu.south, role="flow", label="ld_resp")
+route(lsu.south -> retire.north, role="flow", label="mem_done")
+
+# Long return / feedback loops
+route(alu.west -> iq.west, role="causal", style="dashed", label="alu_fwd")
+route(lsu.east -> iq.west, role="causal", style="dashed", label="lsu_fwd")
+route(retire.east -> arf.south, role="flow", style="solid", label="wb_commit")
+route(retire.west -> fetch.west, role="causal", style="dashed", label="br_flush")

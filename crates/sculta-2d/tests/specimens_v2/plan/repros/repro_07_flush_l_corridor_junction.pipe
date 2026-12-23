@@ -1,0 +1,9 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+gallery = corridor("Gallery Hall", x=4.0, y=0.0, w=1.4, h=4.0, min_width=1.0)
+foyer = corridor("Entry Foyer", w=4.0, h=1.4, min_width=1.0) | west_of(gallery, flush=true) | align_bottom(gallery)
+
+# Only Gallery Hall has an exterior egress door; Entry Foyer is flush at a 90-deg L-junction.
+door(on=gallery, side="north", at=0.22, width=0.92, swing="out", egress=true)

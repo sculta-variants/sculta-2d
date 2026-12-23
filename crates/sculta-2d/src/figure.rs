@@ -7,13 +7,14 @@ use std::fmt;
 
 use sculta_core::lint::Rect2D;
 use sculta_route::{
-    EdgeRouter, HananAStarRouter, LayeredSugiyamaSeeder, Obstacle, PortAnchor, PortSide,
-    RouteConfig, RouteRequest,
+    FrameClass, HananAStarRouter, LayeredSugiyamaSeeder, Obstacle, PortAnchor, PortSide,
+    RouteConfig, RouteFrame, RouteRequest,
 };
 use sculta_scene2d::{
-    EdgeSegmentObstacle, FontError, FontRegistry, LabelCandidateRequest, LabelObstacle,
-    LabelerConfig, Scene2D, SceneEdge, SceneLabel, SceneNode, SourceProvenance, SourceSpan,
-    TextLayout, TextMeasurer, ThemeTokens, place_edge_labels,
+    EdgeSegmentObstacle, FontError, FontInkMeasurer, FontRegistry, LabelCandidateRequest,
+    LabelObstacle, LabelerConfig, NodeKind, Scene2D, SceneEdge, SceneLabel, SceneNode,
+    SourceProvenance, SourceSpan, TextLayout, TextMeasurer, ThemeTokens,
+    container_header_obstacles, frame_stroke_rects, labeler::place_edge_labels_with_exclusions,
 };
 
 use crate::sema::{self, ConstraintOp, LayoutDir, LayoutMode, ResolvedDiagram, ResolvedNode};
@@ -37,7 +38,7 @@ const MIN_CONTAINER_H: f64 = 48.0;
 const CONTAINER_HEADER_PAD_X: f64 = 24.0;
 
 /// Clearance margin kept around placed edge labels when avoiding obstacles and sibling labels.
-const LABEL_CLEARANCE: f64 = 4.0;
+pub(crate) const LABEL_CLEARANCE: f64 = 4.0;
 
 /// Routing obstacle margin around container header strips.
 const CONTAINER_HEADER_ROUTE_MARGIN: f64 = 4.0;
@@ -103,9 +104,6 @@ struct MeasuredNode {
     rendered_label: String,
     rendered_sublabel: Option<String>,
     font_size: f64,
-    sub_size: f64,
-    label_lines_count: usize,
-    sub_lines_count: usize,
     pad: f64,
     min_w: f64,
     min_h: f64,
@@ -309,9 +307,6 @@ fn measure_node(
         rendered_label,
         rendered_sublabel,
         font_size,
-        sub_size,
-        label_lines_count,
-        sub_lines_count,
         pad: container_pad,
         min_w,
         min_h,
@@ -355,44 +350,124 @@ fn pick_allowed_port(allowed: &BTreeSet<String>, preferred: PortSide) -> PortSid
     preferred
 }
 
-fn container_header_obstacle(
-    rect: Rect2D,
-    font_size: f64,
-    sub_size: f64,
-    label_lines_count: usize,
-    sub_lines_count: usize,
-) -> Option<Rect2D> {
-    if label_lines_count == 0 && sub_lines_count == 0 {
-        return None;
+/// Derive the same transitive access policy before routing and after canvas fitting.
+pub(crate) fn route_frames(nodes: &[SceneNode]) -> Vec<RouteFrame<'_>> {
+    let parents: BTreeMap<_, _> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.parent_id.as_deref()))
+        .collect();
+    let mut frames: BTreeMap<_, _> = nodes
+        .iter()
+        .filter(|n| n.kind.is_container())
+        .map(|n| {
+            let id = n.id.as_str();
+            (
+                id,
+                RouteFrame {
+                    id,
+                    rect: n.rect,
+                    class: if matches!(n.kind, NodeKind::Screen | NodeKind::Modal) {
+                        FrameClass::Solid
+                    } else {
+                        FrameClass::Permeable
+                    },
+                    descendants: BTreeSet::new(),
+                },
+            )
+        })
+        .collect();
+    for n in nodes {
+        let mut parent = n.parent_id.as_deref();
+        while let Some(id) = parent {
+            let Some(frame) = frames.get_mut(id) else {
+                break;
+            };
+            if !frame.descendants.insert(n.id.as_str()) {
+                break;
+            }
+            parent = parents.get(id).copied().flatten();
+        }
     }
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    if label_lines_count > 0 {
-        let label_y0 = rect.y0 + font_size + 7.0;
-        let label_lh = font_size * 1.3;
-        min_y = min_y.min(label_y0 - font_size);
-        max_y = max_y.max(label_y0 + ((label_lines_count - 1) as f64) * label_lh + font_size * 0.3);
+    frames.into_values().collect()
+}
+
+// Resolve slots from the original midpoints at both ends. Never feed a prior
+// allocation back into sorting a reverse bus or another shared endpoint.
+fn distribute_terminals(requests: &mut [RouteRequest], nodes: &[SceneNode]) {
+    struct End<'a> {
+        idx: usize,
+        target: bool,
+        tangent: f64,
+        opposite: (&'a str, &'a str),
+        id: &'a str,
     }
-    if sub_lines_count > 0 {
-        let sub_lh = sub_size * 1.3;
-        let sub_y0 = if label_lines_count > 0 {
-            let label_y0 = rect.y0 + font_size + 7.0;
-            label_y0 + ((label_lines_count - 1) as f64) * (font_size * 1.3) + sub_lh + 2.0
+    let mut groups: BTreeMap<(&str, &str), Vec<End<'_>>> = BTreeMap::new();
+    for (idx, req) in requests.iter().enumerate() {
+        for (target, here, there) in [
+            (false, &req.source, &req.target),
+            (true, &req.target, &req.source),
+        ] {
+            if here.normal == [0.0, 0.0] {
+                continue;
+            }
+            let axis = usize::from(here.normal[0] != 0.0);
+            groups
+                .entry((&here.node_id, &here.port_name))
+                .or_default()
+                .push(End {
+                    idx,
+                    target,
+                    tangent: there.point[axis],
+                    opposite: (&there.node_id, &there.port_name),
+                    id: &req.id,
+                });
+        }
+    }
+    let by_id: BTreeMap<_, _> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut slots = Vec::new();
+    for ((id, _), mut ends) in groups {
+        if ends.len() < 2 {
+            continue;
+        }
+        let node = by_id[id];
+        // With this face fixed, the opposite key orders canonical port pairs.
+        ends.sort_by(|a, b| {
+            a.tangent
+                .total_cmp(&b.tangent)
+                .then(a.opposite.cmp(&b.opposite))
+                .then(a.id.cmp(b.id))
+                .then(a.target.cmp(&b.target))
+        });
+        let first = &requests[ends[0].idx];
+        let anchor = if ends[0].target {
+            &first.target
         } else {
-            rect.y0 + sub_size + 7.0
+            &first.source
         };
-        min_y = min_y.min(sub_y0 - sub_size);
-        max_y = max_y.max(sub_y0 + ((sub_lines_count - 1) as f64) * sub_lh + sub_size * 0.3);
+        let axis = usize::from(anchor.normal[0] != 0.0);
+        let span = [node.rect.width(), node.rect.height()][axis];
+        // Leave the rounded corners and half the marker footprint unobstructed.
+        let guard = node.radius.max(5.0);
+        let intervals = (ends.len() - 1) as f64;
+        let pitch = ((span - 2.0 * guard).max(0.0) / intervals).min(14.0);
+        for (rank, end) in ends.into_iter().enumerate() {
+            slots.push((
+                end.idx,
+                end.target,
+                axis,
+                (rank as f64 - intervals * 0.5) * pitch,
+            ));
+        }
     }
-    if !min_y.is_finite() || !max_y.is_finite() {
-        return None;
+    for (idx, target, axis, offset) in slots {
+        let req = &mut requests[idx];
+        let anchor = if target {
+            &mut req.target
+        } else {
+            &mut req.source
+        };
+        anchor.point[axis] += offset;
     }
-    let y0 = min_y.max(rect.y0).min(rect.y1);
-    let y1 = max_y.min(rect.y1).max(y0);
-    if rect.x1 <= rect.x0 || y1 <= y0 {
-        return None;
-    }
-    Some(Rect2D::new(rect.x0, y0, rect.x1, y1))
 }
 
 fn ancestor_under_scope<'a>(
@@ -687,7 +762,7 @@ pub fn compile_figure(
     };
 
     let soft_seed = build_soft_layout_seed(diagram);
-    let solved =
+    let mut solved =
         solve_layout_with_seed(&solver_input, soft_seed.as_ref()).map_err(|err| match err {
             SolverError::Overconstrained { conflicts } => {
                 FigureBuildError::Overconstrained(conflicts)
@@ -697,9 +772,21 @@ pub fn compile_figure(
             }
         })?;
 
+    // Solver addition order can shift a face by a few ulps, flipping both
+    // tangent ties and half-cent SVG rounding. Canonicalize well below the
+    // router tolerance before deriving ports, obstacles and label stations.
+    if !diagram.edges.is_empty() {
+        for r in solved.rects.values_mut() {
+            for v in [&mut r.x0, &mut r.y0, &mut r.x1, &mut r.y1] {
+                *v = clean_zero((*v * 1e9).round() / 1e9);
+            }
+        }
+    }
+
     // 3. Build SceneNodes with nesting-aware z_order and allowed ports.
     let depths = compute_depths(&diagram.nodes);
     let mut scene_nodes: Vec<SceneNode> = Vec::with_capacity(diagram.nodes.len());
+    let ink_measurer = FontInkMeasurer::new(fonts).map_err(FigureBuildError::Font)?;
     let mut obstacles: Vec<Obstacle> = Vec::new();
     let mut label_obstacles: Vec<LabelObstacle> = Vec::new();
 
@@ -728,37 +815,8 @@ pub fn compile_figure(
         let stroke = node.kind.default_stroke(tokens);
         let radius = node.kind.default_radius(tokens);
 
-        if node.kind.is_container() {
-            if let Some(header_rect) = container_header_obstacle(
-                rect,
-                m.font_size,
-                m.sub_size,
-                m.label_lines_count,
-                m.sub_lines_count,
-            ) {
-                obstacles.push(Obstacle {
-                    id: node.id.clone(),
-                    rect: header_rect,
-                    margin: CONTAINER_HEADER_ROUTE_MARGIN,
-                });
-                label_obstacles.push(LabelObstacle {
-                    id: node.id.clone(),
-                    rect: header_rect,
-                });
-            }
-        } else {
-            obstacles.push(Obstacle {
-                id: node.id.clone(),
-                rect,
-                margin: 10.0,
-            });
-            label_obstacles.push(LabelObstacle {
-                id: node.id.clone(),
-                rect,
-            });
-        }
-
-        scene_nodes.push(SceneNode {
+        let mut scene_node = SceneNode {
+            presentation: Default::default(),
             id: node.id.clone(),
             kind: node.kind,
             label: m.rendered_label.clone(),
@@ -774,7 +832,45 @@ pub fn compile_figure(
             dashed: node.dashed,
             ports: filtered_ports,
             provenance: node.provenance.clone(),
-        });
+        };
+        if node.kind.is_container() {
+            if node.kind == NodeKind::Modal
+                && let Some(crate::ast::Value::Bool(value)) = node.extra_args.get("dismissible")
+            {
+                scene_node.presentation.dismissible = Some(*value);
+            }
+            scene_node.presentation.header_ink = ink_measurer.measure_header_ink(&scene_node);
+            for header_rect in container_header_obstacles(&scene_node, Some(&ink_measurer)) {
+                obstacles.push(Obstacle {
+                    // Header ink remains solid even for a center port on this frame.
+                    id: format!("{}.header", node.id),
+                    rect: header_rect,
+                    margin: CONTAINER_HEADER_ROUTE_MARGIN,
+                });
+                label_obstacles.push(LabelObstacle {
+                    id: node.id.clone(),
+                    rect: header_rect,
+                });
+            }
+            for strip in frame_stroke_rects(&scene_node, tokens) {
+                label_obstacles.push(LabelObstacle {
+                    id: format!("{}.frame", node.id),
+                    rect: strip,
+                });
+            }
+        } else {
+            obstacles.push(Obstacle {
+                id: node.id.clone(),
+                rect,
+                margin: 10.0,
+            });
+            label_obstacles.push(LabelObstacle {
+                id: node.id.clone(),
+                rect,
+            });
+        }
+
+        scene_nodes.push(scene_node);
     }
 
     // 4. Resolve facing ports and route all valid edges via HananAStarRouter.
@@ -850,7 +946,9 @@ pub fn compile_figure(
 
     let router = HananAStarRouter::default();
     let route_cfg = RouteConfig::default();
-    let routed = router.route_all(&obstacles, &requests, &route_cfg);
+    distribute_terminals(&mut requests, &scene_nodes);
+    let frames = route_frames(&scene_nodes);
+    let routed = router.route_all_constrained(&obstacles, &requests, &route_cfg, &frames);
 
     let mut edge_crossings: Vec<(String, usize, SourceProvenance)> =
         Vec::with_capacity(routed.len());
@@ -1001,11 +1099,25 @@ pub fn compile_figure(
         clearance: LABEL_CLEARANCE,
         canvas_bounds,
     };
-    let placed_map = place_edge_labels(
+    let mut exclusions = BTreeMap::new();
+    for &idx in &labeled_indices {
+        let edge = &scene_edges[idx];
+        for frame in &frames {
+            if frame.class == FrameClass::Solid && !frame.permits(&edge.source_id, &edge.target_id)
+            {
+                exclusions
+                    .entry(edge.id.as_str())
+                    .or_insert_with(Vec::new)
+                    .push(frame.rect);
+            }
+        }
+    }
+    let placed_map = place_edge_labels_with_exclusions(
         &label_requests,
         &label_obstacles,
         &edge_segments,
         &labeler_cfg,
+        &exclusions,
     );
 
     let mut scene_labels: Vec<SceneLabel> = Vec::with_capacity(label_records.len());

@@ -3,11 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
+use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Rect2D, Severity};
+use sculta_route::{FrameClass, frame_proximity, shared_rail};
+use sculta_scene2d::labeler::{near_limit, owner_gap};
 use sculta_scene2d::{
-    EdgeRole, FontRegistry, Scene2D, SceneEdge, SourceProvenance, lint_scene_with_fonts,
+    EdgeRole, FontRegistry, Scene2D, SceneEdge, SourceProvenance, container_header_obstacles,
+    lint_scene_with_fonts,
 };
 
+use crate::figure::{LABEL_CLEARANCE, route_frames};
 use crate::sema::{DanglingEndpoint, ResolvedDiagram};
 use crate::solver::{ConflictStatement, OverflowAxis, OverflowHint};
 
@@ -393,6 +397,241 @@ pub fn check_arrow_semantics(scene: &Scene2D) -> Vec<Diagnostic> {
     diagnostics
 }
 
+// Detect physical terminal conflicts independently of the logical directed
+// fan-out budget. A bidirectional edge contributes both roles at each end,
+// but cannot conflict with itself.
+pub(crate) fn terminal_diagnostics(scene: &Scene2D) -> Vec<Diagnostic> {
+    struct End<'a> {
+        edge: &'a SceneEdge,
+        point: [f64; 2],
+        inbound: bool,
+        outbound: bool,
+    }
+    let mut ports: BTreeMap<(&str, &str), Vec<End<'_>>> = BTreeMap::new();
+    for edge in &scene.edges {
+        for (node, side, point, inbound) in [
+            (
+                &edge.source_id,
+                &edge.source_port,
+                edge.points.first(),
+                false,
+            ),
+            (&edge.target_id, &edge.target_port, edge.points.last(), true),
+        ] {
+            if let Some(&point) = point {
+                ports.entry((node, side)).or_default().push(End {
+                    edge,
+                    point,
+                    inbound: inbound || edge.bidirectional,
+                    outbound: !inbound || edge.bidirectional,
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for ((node, side), mut ends) in ports {
+        ends.sort_by_key(|end| &end.edge.id);
+        let mut conflict = None;
+        for (i, a) in ends.iter().enumerate() {
+            for b in &ends[..i] {
+                if a.edge.id == b.edge.id {
+                    continue;
+                }
+                let gap = (a.point[0] - b.point[0]).hypot(a.point[1] - b.point[1]);
+                let mixed = (a.inbound && b.outbound) || (b.inbound && a.outbound);
+                if gap < 0.01 && (conflict.is_none() || mixed) {
+                    conflict = Some((a, b, mixed, gap));
+                }
+            }
+        }
+        if let Some((a, b, mixed, gap)) = conflict {
+            let role = if mixed {
+                "inbound and outbound"
+            } else {
+                "shared"
+            };
+            out.push(Diagnostic {
+                code: DiagnosticCode::Clearance,
+                severity: Severity::Warning,
+                target: Some(format!("{node}.{side}")),
+                location: Some(Location {
+                    page: None,
+                    line: line_opt(&a.edge.provenance),
+                    bbox: None,
+                }),
+                message: format!(
+                    "Port `{node}.{side}` has coincident {role} terminals on `{}` and `{}`.",
+                    b.edge.id, a.edge.id
+                ),
+                measured: Some(gap),
+                limit: Some(0.01),
+                hint: Some("Choose another side or enlarge the usable port face.".into()),
+            });
+        }
+    }
+    out
+}
+
+fn pierces(edge: &SceneEdge, r: Rect2D) -> bool {
+    let eps = 1e-6;
+    r.width() > 2.0 * eps
+        && r.height() > 2.0 * eps
+        && owner_gap(
+            Rect2D::new(r.x0 + eps, r.y0 + eps, r.x1 - eps, r.y1 - eps),
+            &edge.points,
+        ) == 0.0
+}
+
+fn route_collision(edge: &SceneEdge, owner: &str, rect: Rect2D, part: &str) -> Diagnostic {
+    Diagnostic {
+        code: DiagnosticCode::Collision,
+        severity: Severity::Error,
+        target: Some(format!("{} <-> {owner}", edge.id)),
+        location: Some(Location {
+            page: None,
+            line: line_opt(&edge.provenance),
+            bbox: Some([rect.x0, rect.y0, rect.x1, rect.y1]),
+        }),
+        message: format!(
+            "Edge `{}` {part} enters the protected area of `{owner}`.",
+            edge.id
+        ),
+        measured: None,
+        limit: None,
+        hint: Some("Move the intervening obstacle or choose a free port.".into()),
+    }
+}
+
+fn route_diagnostics(scene: &Scene2D) -> Vec<Diagnostic> {
+    let frames = route_frames(&scene.nodes);
+    // Validate the actual output, including the stub fallback. Use the cached
+    // node-local ink translated to the final fitted canvas.
+    let headers: BTreeMap<_, _> = scene
+        .nodes
+        .iter()
+        .filter(|node| node.kind.is_container())
+        .map(|node| (node.id.as_str(), container_header_obstacles(node, None)))
+        .collect();
+    let mut edges: Vec<_> = scene.edges.iter().collect();
+    edges.sort_by_key(|edge| &edge.id);
+    let labels: BTreeMap<_, _> = scene
+        .labels
+        .iter()
+        .map(|l| (l.owner_id.as_str(), l.rect))
+        .collect();
+    let mut out = Vec::new();
+    for (i, edge) in edges.iter().enumerate() {
+        let label = labels.get(edge.id.as_str()).copied().or(edge.label_rect);
+        let location = |bbox| {
+            Some(Location {
+                page: None,
+                line: line_opt(&edge.provenance),
+                bbox,
+            })
+        };
+        if let Some(rect) = label {
+            let gap = owner_gap(rect, &edge.points);
+            let limit = near_limit(rect.height(), LABEL_CLEARANCE);
+            if gap.is_finite() && gap > limit + 1e-6 {
+                out.push(Diagnostic {
+                    code: DiagnosticCode::NearGap,
+                    severity: Severity::Warning,
+                    target: Some(edge.id.clone()),
+                    location: location(Some([rect.x0, rect.y0, rect.x1, rect.y1])),
+                    message: format!(
+                        "Label on `{}` is detached from its nearest segment by {gap:.1} units.",
+                        edge.id
+                    ),
+                    measured: Some(gap),
+                    limit: Some(limit),
+                    hint: Some(
+                        "Shorten the caption or increase the free space alongside its route."
+                            .into(),
+                    ),
+                });
+            }
+        }
+        for node in &scene.nodes {
+            if !node.kind.is_container()
+                && node.id != edge.source_id
+                && node.id != edge.target_id
+                && pierces(edge, node.rect)
+            {
+                out.push(route_collision(edge, &node.id, node.rect, "route"));
+            }
+        }
+        for frame in &frames {
+            let r = frame.rect;
+            if frame.class == FrameClass::Solid && !frame.permits(&edge.source_id, &edge.target_id)
+            {
+                let pierced = pierces(edge, r);
+                if pierced || label.is_some_and(|rect| rect.intersection_area(&r) > 1e-6) {
+                    let part = if pierced { "route" } else { "label" };
+                    out.push(route_collision(edge, frame.id, r, part));
+                    continue;
+                }
+            }
+            if let Some(&ink) = headers[frame.id].iter().find(|&&ink| pierces(edge, ink)) {
+                out.push(route_collision(
+                    edge,
+                    &format!("{}.header", frame.id),
+                    ink,
+                    "route",
+                ));
+            }
+            let hug = edge
+                .points
+                .windows(2)
+                .map(|s| frame_proximity(s[0], s[1], r))
+                .filter(|&(length, gap)| length >= 24.0 && gap <= 4.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((length, gap)) = hug {
+                out.push(Diagnostic {
+                    code: DiagnosticCode::NearGap,
+                    severity: Severity::Warning,
+                    target: Some(format!("{} <-> {}.frame", edge.id, frame.id)),
+                    location: location(None),
+                    message: format!(
+                        "Edge `{}` runs {length:.1} units alongside frame `{}` at a gap of {gap:.1}.",
+                        edge.id, frame.id
+                    ),
+                    measured: Some(gap),
+                    limit: Some(4.0),
+                    hint: Some("Increase frame padding or move the parallel route away from the border.".into()),
+                });
+            }
+        }
+        for other in &edges[..i] {
+            let length = edge
+                .points
+                .windows(2)
+                .flat_map(|s| {
+                    other
+                        .points
+                        .windows(2)
+                        .map(move |t| shared_rail(s[0], s[1], t[0], t[1]))
+                })
+                .fold(0.0, f64::max);
+            if length >= 4.0 {
+                out.push(Diagnostic {
+                    code: DiagnosticCode::Clearance,
+                    severity: Severity::Warning,
+                    target: Some(format!("{} <-> {}", other.id, edge.id)),
+                    location: location(None),
+                    message: format!(
+                        "Edges `{}` and `{}` overlap on a shared rail for {length:.1} units.",
+                        other.id, edge.id
+                    ),
+                    measured: Some(length),
+                    limit: Some(4.0),
+                    hint: Some("Separate the lanes or choose different ports.".into()),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Runs the complete `figure` pack lint suite over a compiled [`Scene2D`].
 #[must_use]
 pub fn lint_figure_scene(
@@ -420,6 +659,10 @@ pub fn lint_figure_scene_with_fonts(
         &diagram.dangling_endpoints,
     ));
     diagnostics.extend(diagnostics_for_crossings(edge_crossings));
+    diagnostics.extend(route_diagnostics(scene));
+    if diagram.pack_id != crate::PackId::Arch {
+        diagnostics.extend(terminal_diagnostics(scene));
+    }
     diagnostics.extend(check_inventory_parity(
         &diagram.declared_node_ids,
         &diagram.valid_declared_edges,

@@ -8,8 +8,10 @@ use kasuari::{
 };
 use sculta_core::lint::{Diagnostic, DiagnosticCode, Location, Rect2D, Severity};
 use sculta_scene2d::{
-    DimensionKind, FontRegistry, NodeKind, Scene2D, SceneGraphic, SceneNode, SourceProvenance,
-    StrokeStyle, TextAnchor, TextLayout, TextMeasurer, ThemeTokens, lint_scene_with_fonts,
+    DimensionKind, FontInkMeasurer, FontRegistry, NodeKind, Scene2D, SceneGraphic, SceneNode,
+    SourceProvenance, StrokeStyle, TextAnchor, TextLayout, TextMeasurer, ThemeTokens,
+    compute_dimension_geometry, lint_scene_with_fonts, measure_graphic_ink_bounds,
+    room_title_is_clear,
 };
 
 use crate::ast::{Endpoint, Value};
@@ -74,6 +76,23 @@ const MIN_CALLOUT_H_PX: f64 = 32.0;
 
 /// Horizontal padding inside room/corridor header titles.
 const CONTAINER_HEADER_PAD_X: f64 = 24.0;
+
+/// Far edge of the renderer's corridor inner trim from the wall line (3 px inset plus half
+/// of its 0.75 px stroke). Corridor openings erase at least this far on both sides.
+const CORRIDOR_TRIM_REACH_PX: f64 = 3.375;
+
+/// Vertical inset reserved around fixed fixture titles (px, both sides combined).
+const FIXTURE_TEXT_INSET_Y_PX: f64 = 4.0;
+
+/// Minimum clearance between a relocated room title's ink and the room's own frame (px).
+const TITLE_INSET_PX: f64 = 4.0;
+
+/// Grid steps (px) for bounded in-room title candidates.
+const TITLE_STEP_X_PX: f64 = 8.0;
+const TITLE_STEP_Y_PX: f64 = 6.0;
+
+/// Maximum candidate title origins submitted to the strict painted-geometry test per room.
+const TITLE_MAX_CHECKS: usize = 96;
 
 #[derive(Debug, Clone, Copy)]
 struct PlanScale {
@@ -739,12 +758,14 @@ fn node_physical_size_px(
     }
 }
 
+/// Returns `(label, sublabel, font_size, fits)`. Fixed fixture titles wrap at word
+/// boundaries first, recovering padding and at most two px of size before breaking a word.
 fn layout_node_labels(
     node: &ResolvedNode,
     rect: Rect2D,
     tokens: ThemeTokens,
     measurer: &mut TextMeasurer,
-) -> (String, Option<String>, f64) {
+) -> (String, Option<String>, f64, bool) {
     let font_size = node.font_size.unwrap_or(if node.kind.is_container() {
         tokens.zone_label_pt
     } else {
@@ -757,6 +778,28 @@ fn layout_node_labels(
         16.0
     };
     let max_w = positive_wrap_width(rect.width() - inner_pad);
+    let sub_layout = node
+        .sublabel
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| measurer.layout_text(s, sub_size as f32, 400, true, max_w))
+        .filter(|l| !l.lines.is_empty());
+    let sublabel = sub_layout.as_ref().map(|l| l.lines.join("\n"));
+    if node.kind == NodeKind::Fixture && !node.label.is_empty() {
+        let sub_block = sub_layout.as_ref().map_or(0.0, |l| l.height + 2.0);
+        let fit = measurer.fit_fixture_text(
+            &node.label,
+            font_size,
+            rect.width(),
+            (rect.height() - FIXTURE_TEXT_INSET_Y_PX - sub_block).max(0.0),
+        );
+        return (
+            fit.layout.lines.join("\n"),
+            sublabel,
+            fit.font_size,
+            fit.fits,
+        );
+    }
     let label = if node.label.is_empty() {
         String::new()
     } else {
@@ -765,18 +808,7 @@ fn layout_node_labels(
             .lines
             .join("\n")
     };
-    let sublabel = node
-        .sublabel
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            measurer
-                .layout_text(s, sub_size as f32, 400, true, max_w)
-                .lines
-                .join("\n")
-        })
-        .filter(|s| !s.is_empty());
-    (label, sublabel, font_size)
+    (label, sublabel, font_size, true)
 }
 
 fn constraint_target_id(op: &ConstraintOp) -> &str {
@@ -2279,11 +2311,12 @@ fn resolve_port_point(
     }
 }
 
+/// Returns `(p0, p1, default_offset_px, vertical_wall)` for a single named wall.
 fn resolve_wall_dim_segment(
     val: &Value,
     node_rects: &BTreeMap<String, Rect2D>,
     default_off_px: f64,
-) -> Result<([f64; 2], [f64; 2], f64), String> {
+) -> Result<([f64; 2], [f64; 2], f64, bool), String> {
     match val {
         Value::PortRef(ep) => {
             let rect = node_rects
@@ -2300,17 +2333,20 @@ fn resolve_wall_dim_segment(
                         ep.node_id
                     )
                 })?;
-            Ok(wall_segment_for_side(*rect, side, default_off_px))
+            let (p0, p1, off) = wall_segment_for_side(*rect, side, default_off_px);
+            Ok((
+                p0,
+                p1,
+                off,
+                matches!(side, CardinalSide::West | CardinalSide::East),
+            ))
         }
         Value::Ident(id) => {
             let rect = node_rects
                 .get(id)
                 .ok_or_else(|| format!("unknown node `{id}` in dim()"))?;
-            Ok(wall_segment_for_side(
-                *rect,
-                CardinalSide::North,
-                default_off_px,
-            ))
+            let (p0, p1, off) = wall_segment_for_side(*rect, CardinalSide::North, default_off_px);
+            Ok((p0, p1, off, false))
         }
         _ => Err(String::from(
             "dim() single-endpoint form requires a wall port reference (e.g. lab.north_wall)",
@@ -2333,179 +2369,139 @@ fn wall_segment_for_side(
     }
 }
 
-fn estimate_graphic_bounds(graphic: &SceneGraphic, measurer: &mut TextMeasurer) -> Option<Rect2D> {
-    match graphic {
-        SceneGraphic::Line {
-            p0,
-            p1,
-            stroke_width,
-            ..
-        } => {
-            let pad = *stroke_width * 0.5 + 1.0;
-            Some(Rect2D::new(
-                p0[0].min(p1[0]) - pad,
-                p0[1].min(p1[1]) - pad,
-                p0[0].max(p1[0]) + pad,
-                p0[1].max(p1[1]) + pad,
-            ))
-        }
-        SceneGraphic::Polyline {
-            points,
-            stroke_width,
-            ..
-        } => {
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for pt in points {
-                min_x = min_x.min(pt[0]);
-                min_y = min_y.min(pt[1]);
-                max_x = max_x.max(pt[0]);
-                max_y = max_y.max(pt[1]);
-            }
-            let pad = *stroke_width * 0.5 + 1.0;
-            min_x
-                .is_finite()
-                .then(|| Rect2D::new(min_x - pad, min_y - pad, max_x + pad, max_y + pad))
-        }
-        SceneGraphic::Arc {
-            center,
-            radius,
-            start_deg,
-            end_deg,
-            ccw,
-            stroke_width,
-            ..
-        } => {
-            let s = start_deg.to_radians();
-            let e = end_deg.to_radians();
-            let mut pts = vec![
-                [center[0] + radius * s.cos(), center[1] + radius * s.sin()],
-                [center[0] + radius * e.cos(), center[1] + radius * e.sin()],
-            ];
-            let sweep = if *ccw {
-                (start_deg - end_deg).rem_euclid(360.0)
-            } else {
-                (end_deg - start_deg).rem_euclid(360.0)
-            };
-            for card in [0.0_f64, 90.0, 180.0, 270.0] {
-                let dist = if *ccw {
-                    (start_deg - card).rem_euclid(360.0)
-                } else {
-                    (card - start_deg).rem_euclid(360.0)
-                };
-                if dist <= sweep + 1e-9 {
-                    let rad = card.to_radians();
-                    pts.push([
-                        center[0] + radius * rad.cos(),
-                        center[1] + radius * rad.sin(),
-                    ]);
-                }
-            }
-            let pad = *stroke_width * 0.5 + 1.0;
-            let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - pad;
-            let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - pad;
-            let max_x = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) + pad;
-            let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) + pad;
-            Some(Rect2D::new(min_x, min_y, max_x, max_y))
-        }
-        SceneGraphic::Circle {
-            center,
-            radius,
-            stroke_width,
-            ..
-        } => {
-            let ext = *radius + *stroke_width * 0.5 + 1.0;
-            Some(Rect2D::new(
-                center[0] - ext,
-                center[1] - ext,
-                center[0] + ext,
-                center[1] + ext,
-            ))
-        }
-        SceneGraphic::Dimension {
-            kind,
-            p0,
-            p1,
-            offset,
-            label,
-            font_size,
-            stroke_width,
-            ..
-        } => {
-            let dx = p1[0] - p0[0];
-            let dy = p1[1] - p0[1];
-            let len = dx.hypot(dy);
-            if len <= 1e-9 {
-                return None;
-            }
-            let ux = dx / len;
-            let uy = dy / len;
-            let (d0, d1, text_pos) = match kind {
-                DimensionKind::Linear => {
-                    let nx = -uy;
-                    let ny = ux;
-                    let d0 = [p0[0] + nx * *offset, p0[1] + ny * *offset];
-                    let d1 = [p1[0] + nx * *offset, p1[1] + ny * *offset];
-                    let mid = [(d0[0] + d1[0]) * 0.5, (d0[1] + d1[1]) * 0.5];
-                    let shift = if *offset > 0.0 { 4.0 } else { -4.0 };
-                    let text_pos = if uy.abs() <= ux.abs() {
-                        [mid[0], mid[1] - 4.0]
-                    } else {
-                        [mid[0] + nx * shift, mid[1] + ny * shift]
-                    };
-                    (d0, d1, text_pos)
-                }
-                DimensionKind::Radial | DimensionKind::Diameter => {
-                    let end = [p1[0] + ux * offset.abs(), p1[1] + uy * offset.abs()];
-                    let text_pos = [end[0] + ux * 4.0, end[1] - 4.0];
-                    (*p0, end, text_pos)
-                }
-            };
-            let pad = *stroke_width * 0.5 + 4.0;
-            let mut acc = Rect2D::new(
-                p0[0].min(p1[0]).min(d0[0]).min(d1[0]) - pad,
-                p0[1].min(p1[1]).min(d0[1]).min(d1[1]) - pad,
-                p0[0].max(p1[0]).max(d0[0]).max(d1[0]) + pad,
-                p0[1].max(p1[1]).max(d0[1]).max(d1[1]) + pad,
+/// Scene-space bounding boxes of every dimension's measured text ink.
+fn dimension_text_boxes(scene: &Scene2D) -> Vec<Rect2D> {
+    scene
+        .graphics
+        .iter()
+        .filter_map(compute_dimension_geometry)
+        .flat_map(|geom| geom.text_ink)
+        .filter_map(|quad| {
+            let xs = quad.iter().map(|p| p[0]);
+            let ys = quad.iter().map(|p| p[1]);
+            let r = Rect2D::new(
+                xs.clone().fold(f64::INFINITY, f64::min),
+                ys.clone().fold(f64::INFINITY, f64::min),
+                xs.fold(f64::NEG_INFINITY, f64::max),
+                ys.fold(f64::NEG_INFINITY, f64::max),
             );
-            if !label.is_empty() {
-                let measured = measurer.layout_text(label, *font_size as f32, 500, true, None);
-                let half_w = measured.width * 0.5 + 4.0;
-                let text_rect = Rect2D::new(
-                    text_pos[0] - half_w,
-                    text_pos[1] - *font_size * 1.15 - 2.0,
-                    text_pos[0] + half_w,
-                    text_pos[1] + *font_size * 0.4 + 2.0,
-                );
-                acc = union_rect(Some(acc), text_rect);
-            }
-            Some(acc)
+            (r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite())
+                .then_some(r)
+        })
+        .collect()
+}
+
+fn local_ink_clear_of(node: &SceneNode, ink: &[Rect2D], boxes: &[Rect2D]) -> bool {
+    ink.iter().all(|r| {
+        let r = shift_rect(*r, node.rect.x0, node.rect.y0);
+        boxes.iter().all(|b| r.intersection_area(b) <= 0.0)
+    })
+}
+
+/// Resolve each room and corridor title to the first clear slot among bounded in-room
+/// candidates. The default top-left origin is kept whenever it is clear. Candidates are
+/// ordered by Manhattan distance from the default origin with deterministic ties and only
+/// translate the measured header ink; authored room and fixture geometry never moves. When
+/// no candidate is clear the default stays, so strict lint still reports `COLLISION`.
+fn relocate_room_titles(scene: &mut Scene2D, ink: &FontInkMeasurer) {
+    let dim_text = dimension_text_boxes(scene);
+    for i in 0..scene.nodes.len() {
+        let node = &scene.nodes[i];
+        if !matches!(node.kind, NodeKind::Room | NodeKind::Corridor)
+            || (node.label.trim().is_empty()
+                && node.sublabel.as_deref().is_none_or(|s| s.trim().is_empty()))
+        {
+            continue;
         }
-        SceneGraphic::Text {
-            pos,
-            text,
-            font_size,
-            anchor,
-            monospace,
-            ..
-        } => {
-            let measured = measurer.layout_text(text, *font_size as f32, 400, *monospace, None);
-            let w = measured.width + 4.0;
-            let (x0, x1) = match anchor {
-                TextAnchor::Start => (pos[0] - 2.0, pos[0] + w),
-                TextAnchor::Middle => (pos[0] - w * 0.5, pos[0] + w * 0.5),
-                TextAnchor::End => (pos[0] - w, pos[0] + 2.0),
-            };
-            Some(Rect2D::new(
-                x0,
-                pos[1] - *font_size * 1.15 - 2.0,
-                x1,
-                pos[1] + measured.height.max(*font_size) * 0.4 + 2.0,
-            ))
+        let base = ink.measure_header_ink(node);
+        if base.is_empty()
+            || (room_title_is_clear(node, scene, Some(ink))
+                && local_ink_clear_of(node, &base, &dim_text))
+        {
+            continue;
+        }
+        if let Some(moved) = find_clear_title_slot(node, &base, scene, ink, &dim_text) {
+            scene.nodes[i] = moved;
         }
     }
+}
+
+fn find_clear_title_slot(
+    node: &SceneNode,
+    base: &[Rect2D],
+    scene: &Scene2D,
+    ink: &FontInkMeasurer,
+    dim_text: &[Rect2D],
+) -> Option<SceneNode> {
+    let [ox, oy] = node
+        .presentation
+        .header_origin
+        .unwrap_or([12.0, node.font_size + 7.0]);
+    let bounds = base.iter().copied().reduce(|a, b| union_rect(Some(a), b))?;
+    let (w, h) = (node.rect.width(), node.rect.height());
+    let (dx_lo, dx_hi) = (TITLE_INSET_PX - bounds.x0, w - TITLE_INSET_PX - bounds.x1);
+    let (dy_lo, dy_hi) = (TITLE_INSET_PX - bounds.y0, h - TITLE_INSET_PX - bounds.y1);
+    if !(dx_lo <= dx_hi && dy_lo <= dy_hi) {
+        return None;
+    }
+    let axis = |lo: f64, hi: f64, step: f64| -> Vec<f64> {
+        let mut v = vec![lo, hi];
+        if lo <= 0.0 && 0.0 <= hi {
+            v.push(0.0);
+        }
+        let n = ((hi - lo) / step).floor().min(4096.0) as usize;
+        v.extend((1..=n).map(|k| lo + k as f64 * step).filter(|x| *x < hi));
+        v.sort_by(f64::total_cmp);
+        v.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        v
+    };
+    let xs = axis(dx_lo, dx_hi, TITLE_STEP_X_PX);
+    let ys = axis(dy_lo, dy_hi, TITLE_STEP_Y_PX);
+    let mut candidates: Vec<(f64, f64)> = ys
+        .iter()
+        .flat_map(|dy| xs.iter().map(move |dx| (*dx, *dy)))
+        .collect();
+    candidates.sort_by(|a, b| {
+        (a.0.abs() + a.1.abs())
+            .total_cmp(&(b.0.abs() + b.1.abs()))
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.0.total_cmp(&b.0))
+    });
+    // Filled child fixtures and walls always obstruct; reject those cheaply before the
+    // strict painted-geometry test, which also covers doors, swings and annotations.
+    let solids: Vec<Rect2D> = scene
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Fixture | NodeKind::Wall))
+        .map(|n| n.rect)
+        .collect();
+    let mut checks = 0usize;
+    for (dx, dy) in candidates {
+        let moved_ink: Vec<Rect2D> = base.iter().map(|r| shift_rect(*r, dx, dy)).collect();
+        if !local_ink_clear_of(node, &moved_ink, &solids)
+            || !local_ink_clear_of(node, &moved_ink, dim_text)
+        {
+            continue;
+        }
+        if checks >= TITLE_MAX_CHECKS {
+            return None;
+        }
+        checks += 1;
+        let mut moved = node.clone();
+        moved.presentation.header_origin = Some([ox + dx, oy + dy]);
+        moved.presentation.header_ink = moved_ink;
+        if !room_title_is_clear(&moved, scene, Some(ink)) {
+            continue;
+        }
+        // Publish freshly measured ink at the chosen origin and confirm it once more.
+        moved.presentation.header_ink = ink.measure_header_ink(&moved);
+        if room_title_is_clear(&moved, scene, Some(ink))
+            && local_ink_clear_of(&moved, &moved.presentation.header_ink, dim_text)
+        {
+            return Some(moved);
+        }
+    }
+    None
 }
 
 fn rect_to_rect_distance(a: Rect2D, b: Rect2D) -> f64 {
@@ -3355,6 +3351,7 @@ pub fn compile_plan(
     cfg: CompileConfig,
 ) -> Result<CompileOutput, CompileError> {
     let mut measurer = TextMeasurer::new(fonts).map_err(CompileError::Font)?;
+    let ink_measurer = FontInkMeasurer::new(fonts).map_err(CompileError::Font)?;
     let tokens = ThemeTokens::for_theme(diagram.theme);
     let scale = PlanScale::for_units(&diagram.units);
     let canvas_pad = diagram
@@ -3667,14 +3664,30 @@ pub fn compile_plan(
                     p_start[1] + span.tangent[1] * width_px,
                 ];
 
-                // Wall break line over the wall stroke.
+                // Wall break line over the wall stroke. A corridor also paints an inner trim
+                // just inside its walls, so the opening erases that too and matches the
+                // physical BFS portal exactly (`p_start..p_end`).
+                let touches_corridor = [Some(room_a.as_str()), room_b.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| {
+                        node_by_id
+                            .get(id)
+                            .is_some_and(|n| n.kind == NodeKind::Corridor)
+                    });
+                let base_break = (tokens.stroke_width * 2.2).max(3.5);
+                let break_width = if touches_corridor {
+                    base_break.max(2.0 * (CORRIDOR_TRIM_REACH_PX + 0.5))
+                } else {
+                    base_break
+                };
                 graphics.push(SceneGraphic::Line {
                     id: format!("{door_id}_break"),
                     layer: String::from("DOORS"),
                     p0: p_start,
                     p1: p_end,
                     stroke: tokens.background,
-                    stroke_width: (tokens.stroke_width * 2.2).max(3.5),
+                    stroke_width: break_width,
                     style: StrokeStyle::Solid,
                     provenance: item.provenance.clone(),
                 });
@@ -3956,12 +3969,12 @@ pub fn compile_plan(
                 {
                     resolve_point_value(from_v, &rects, scale).and_then(|p0| {
                         resolve_point_value(to_v, &rects, scale)
-                            .map(|p1| (p0, p1, -default_dim_off_px))
+                            .map(|p1| (p0, p1, -default_dim_off_px, false))
                     })
                 } else if item.positional_args.len() == 2 {
                     resolve_point_value(&item.positional_args[0], &rects, scale).and_then(|p0| {
                         resolve_point_value(&item.positional_args[1], &rects, scale)
-                            .map(|p1| (p0, p1, -default_dim_off_px))
+                            .map(|p1| (p0, p1, -default_dim_off_px, false))
                     })
                 } else if let Some(target_v) = item
                     .named_args
@@ -3973,7 +3986,7 @@ pub fn compile_plan(
                     Err(String::from("dim() missing endpoint specification"))
                 };
 
-                let (p0, p1, default_off) = match resolved {
+                let (p0, p1, default_off, vertical_wall) = match resolved {
                     Ok(v) => v,
                     Err(msg) => {
                         diagnostics.push(unconnected_diag(
@@ -3999,15 +4012,23 @@ pub fn compile_plan(
                     continue;
                 }
 
-                let offset_px =
-                    item_num(item, "offset").map_or(default_off, |v| scale.world_to_render(v));
+                // Single named walls use screen axes: positive offsets go down (south) or
+                // right (east), negative go up or left. Vertical walls run top to bottom, so
+                // their dimension normal points left and explicit offsets are negated here.
+                // Two-point dimensions keep their directed normal.
+                let offset_px = item_num(item, "offset").map_or(default_off, |v| {
+                    let px = scale.world_to_render(v);
+                    if vertical_wall { -px } else { px }
+                });
                 let len_world = scale.render_to_world(len_px);
                 let label = item_str(item, "label").map_or_else(
                     || scale.format_world_length(&diagram.units, len_world),
                     str::to_owned,
                 );
 
+                let font_size = tokens.edge_label_pt;
                 graphics.push(SceneGraphic::Dimension {
+                    label_ink: ink_measurer.measure_dimension_ink(&label, font_size),
                     id: dim_id,
                     layer: String::from("DIMS"),
                     kind: DimensionKind::Linear,
@@ -4017,7 +4038,7 @@ pub fn compile_plan(
                     label,
                     stroke: tokens.accent,
                     text_color: tokens.primary_ink,
-                    font_size: tokens.edge_label_pt,
+                    font_size,
                     stroke_width: 1.0,
                     provenance: item.provenance.clone(),
                 });
@@ -4032,8 +4053,9 @@ pub fn compile_plan(
     for rect in rects.values() {
         content_bounds = Some(union_rect(content_bounds, *rect));
     }
+    // The same painted-ink bounds as strict CLIPPING lint, so auto-fit never clips labels.
     for g in &graphics {
-        if let Some(gb) = estimate_graphic_bounds(g, &mut measurer) {
+        if let Some(gb) = measure_graphic_ink_bounds(g, &diagram.units, Some(fonts)) {
             content_bounds = Some(union_rect(content_bounds, gb));
         }
     }
@@ -4090,8 +4112,32 @@ pub fn compile_plan(
                 node.id
             )));
         };
-        let (rendered_label, rendered_sublabel, font_size) =
+        let (rendered_label, rendered_sublabel, font_size, label_fits) =
             layout_node_labels(node, rect, tokens, &mut measurer);
+        if !label_fits {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Overflow,
+                severity: Severity::Error,
+                target: Some(node.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line: line_opt(&node.provenance),
+                    bbox: Some([rect.x0, rect.y0, rect.x1, rect.y1]),
+                }),
+                message: format!(
+                    "Fixture `{}` title `{}` does not fit inside its {:.0}x{:.0} px footprint.",
+                    node.id,
+                    node.label,
+                    rect.width(),
+                    rect.height()
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Shorten the fixture label or enlarge the fixture.",
+                )),
+            });
+        }
         let z_order = match node.kind {
             NodeKind::Room | NodeKind::Corridor => 0,
             NodeKind::Wall => 50,
@@ -4109,6 +4155,7 @@ pub fn compile_plan(
         let ports = plan_node_ports(node.kind, rect, &node.allowed_ports);
 
         scene_nodes.push(SceneNode {
+            presentation: Default::default(),
             id: node.id.clone(),
             kind: node.kind,
             label: rendered_label,
@@ -4129,7 +4176,7 @@ pub fn compile_plan(
 
     graphics.sort_by(|a, b| a.id().cmp(b.id()));
 
-    let scene = Scene2D {
+    let mut scene = Scene2D {
         units: diagram.units.clone(),
         unit_scale: scale.unit_scale,
         world_origin: None,
@@ -4143,6 +4190,9 @@ pub fn compile_plan(
         labels: Vec::new(),
         graphics,
     };
+
+    // 5b. Move room/corridor titles off painted fixtures, walls, doors and annotations.
+    relocate_room_titles(&mut scene, &ink_measurer);
 
     // 6. Plan-specific Layer 1 & Layer 2 lints.
     let mut scene_node_map: BTreeMap<&str, &SceneNode> = BTreeMap::new();

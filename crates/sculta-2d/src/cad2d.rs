@@ -28,6 +28,7 @@ const DEFAULT_LINEAR_DIM_OFFSET_MM: f64 = 10.0;
 const DEFAULT_RADIAL_DIM_OFFSET_MM: f64 = 8.0;
 const MAX_HATCH_LINES_TOTAL: usize = 2000;
 const MAX_HATCH_SCANLINES_COUNT: usize = 10_000;
+const CUTOUT_SNAP_EPS: f64 = 1e-5;
 const MAX_IMPORTS_PER_PROGRAM: usize = 32;
 const MAX_AGGREGATE_IMPORT_POLYLINES: usize = 4_096;
 const MAX_AGGREGATE_IMPORT_POINTS: usize = 32_768;
@@ -413,8 +414,9 @@ fn angle_on_world_arc(angle_deg: f64, start_deg: f64, end_deg: f64, ccw: bool) -
     angle_on_world_arc_tol(angle_deg, start_deg, end_deg, ccw, 1e-6)
 }
 
-/// Analytic segment–arc intersection test in CAD Y-up world coordinates.
-fn segment_intersects_arc(
+/// Computes all exact analytic intersection points (0, 1, or 2) between segment `a..b`
+/// and an arc in CAD Y-up world coordinates.
+fn line_arc_intersection_points(
     a: [f64; 2],
     b: [f64; 2],
     center: [f64; 2],
@@ -422,17 +424,20 @@ fn segment_intersects_arc(
     start_deg: f64,
     end_deg: f64,
     ccw: bool,
-) -> bool {
+) -> Vec<[f64; 2]> {
+    let mut pts = Vec::with_capacity(2);
     let d = [b[0] - a[0], b[1] - a[1]];
     let seg_len = d[0].hypot(d[1]);
     let tol = 1e-7 * radius.max(seg_len).max(1.0);
 
     if seg_len <= DEDUP_EPS {
-        if (dist2d(a, center) - radius).abs() > tol {
-            return false;
+        if (dist2d(a, center) - radius).abs() <= tol {
+            let ang = (a[1] - center[1]).atan2(a[0] - center[0]).to_degrees();
+            if angle_on_world_arc_tol(ang, start_deg, end_deg, ccw, 1e-5) {
+                pts.push(a);
+            }
         }
-        let ang = (a[1] - center[1]).atan2(a[0] - center[0]).to_degrees();
-        return angle_on_world_arc_tol(ang, start_deg, end_deg, ccw, 1e-5);
+        return pts;
     }
 
     let u = [d[0] / seg_len, d[1] / seg_len];
@@ -441,7 +446,7 @@ fn segment_intersects_arc(
     let closest = [a[0] + u[0] * t_mid, a[1] + u[1] * t_mid];
     let perp = dist2d(closest, center);
     if perp > radius + tol {
-        return false;
+        return pts;
     }
 
     let half_chord = (radius * radius - perp * perp).max(0.0).sqrt();
@@ -454,12 +459,25 @@ fn segment_intersects_arc(
             if (dist2d(pt, center) - radius).abs() <= tol * 10.0 {
                 let ang = (pt[1] - center[1]).atan2(pt[0] - center[0]).to_degrees();
                 if angle_on_world_arc_tol(ang, start_deg, end_deg, ccw, 1e-5) {
-                    return true;
+                    pts.push(pt);
                 }
             }
         }
     }
-    false
+    pts
+}
+
+/// Analytic segment–arc intersection test in CAD Y-up world coordinates.
+fn segment_intersects_arc(
+    a: [f64; 2],
+    b: [f64; 2],
+    center: [f64; 2],
+    radius: f64,
+    start_deg: f64,
+    end_deg: f64,
+    ccw: bool,
+) -> bool {
+    !line_arc_intersection_points(a, b, center, radius, start_deg, end_deg, ccw).is_empty()
 }
 
 /// Analytic arc–arc intersection test in CAD Y-up world coordinates (including coincident
@@ -564,20 +582,194 @@ fn contour_elems_intersect(a: &ContourElem, b: &ContourElem) -> bool {
     }
 }
 
-/// Checks a finalized mixed line/arc contour for any non-adjacent self-intersection or overlap,
-/// allowing shared tangent endpoints between adjacent elements.
+fn bboxes_overlap(a: [f64; 4], b: [f64; 4], pad: f64) -> bool {
+    a[2] + pad >= b[0] && b[2] + pad >= a[0] && a[3] + pad >= b[1] && b[3] + pad >= a[1]
+}
+
+fn union_bbox(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+fn bbox_pad(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let span = (a[2] - a[0])
+        .max(a[3] - a[1])
+        .max(b[2] - b[0])
+        .max(b[3] - b[1])
+        .max(1.0);
+    (2.0 * CUTOUT_SNAP_EPS).max(1e-6 * span)
+}
+
+fn elem_char_scale(elem: &ContourElem) -> f64 {
+    match *elem {
+        ContourElem::Line(a, b) => dist2d(a, b).max(1.0),
+        ContourElem::Arc { radius, .. } => radius.max(1.0),
+    }
+}
+
+/// Returns `true` if `a` and `b` overlap or intersect at any point outside `allowed_shared`.
+fn contour_elems_have_extra_contact(
+    a: &ContourElem,
+    b: &ContourElem,
+    allowed_shared: &[[f64; 2]],
+) -> bool {
+    if allowed_shared.is_empty() {
+        return contour_elems_intersect(a, b);
+    }
+
+    let scale = elem_char_scale(a).max(elem_char_scale(b));
+    let allowed_tol = (2.0 * CUTOUT_SNAP_EPS).max(1e-7 * scale);
+    let matches_allowed =
+        |pt: [f64; 2]| allowed_shared.iter().any(|&s| dist2d(pt, s) <= allowed_tol);
+
+    match (a, b) {
+        (ContourElem::Line(_, _), ContourElem::Line(_, _)) => {
+            if allowed_shared.len() >= 2 {
+                // Two straight edges sharing both endpoints always coincide.
+                return true;
+            }
+            contour_elements_overlap_at_shared_vertex(a, b, allowed_shared[0])
+        }
+        (
+            ContourElem::Line(p0, p1),
+            ContourElem::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            },
+        )
+        | (
+            ContourElem::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            },
+            ContourElem::Line(p0, p1),
+        ) => line_arc_intersection_points(*p0, *p1, *center, *radius, *start_deg, *end_deg, *ccw)
+            .into_iter()
+            .any(|pt| !matches_allowed(pt)),
+        (
+            ContourElem::Arc {
+                center: c1,
+                radius: r1,
+                start_deg: s1,
+                end_deg: e1,
+                ccw: ccw1,
+            },
+            ContourElem::Arc {
+                center: c2,
+                radius: r2,
+                start_deg: s2,
+                end_deg: e2,
+                ccw: ccw2,
+            },
+        ) => {
+            let (c1, r1, s1, e1, ccw1) = (*c1, *r1, *s1, *e1, *ccw1);
+            let (c2, r2, s2, e2, ccw2) = (*c2, *r2, *s2, *e2, *ccw2);
+            let d = dist2d(c1, c2);
+            let tol = 1e-7 * r1.max(r2).max(1.0);
+
+            if d <= tol {
+                if (r1 - r2).abs() > tol {
+                    return false;
+                }
+                // Concentric same-radius arcs: reject any interior overlap.
+                let m1 = a.midpoint();
+                let m2 = b.midpoint();
+                let a1 = (m1[1] - c2[1]).atan2(m1[0] - c2[0]).to_degrees();
+                let a2 = (m2[1] - c1[1]).atan2(m2[0] - c1[0]).to_degrees();
+                if angle_on_world_arc_tol(a1, s2, e2, ccw2, 1e-5)
+                    || angle_on_world_arc_tol(a2, s1, e1, ccw1, 1e-5)
+                {
+                    return true;
+                }
+                // Also reject any endpoint touching the other arc outside allowed_shared.
+                for pt in [a.start_point(), a.end_point()] {
+                    let ang = (pt[1] - c2[1]).atan2(pt[0] - c2[0]).to_degrees();
+                    if angle_on_world_arc_tol(ang, s2, e2, ccw2, 1e-5) && !matches_allowed(pt) {
+                        return true;
+                    }
+                }
+                for pt in [b.start_point(), b.end_point()] {
+                    let ang = (pt[1] - c1[1]).atan2(pt[0] - c1[0]).to_degrees();
+                    if angle_on_world_arc_tol(ang, s1, e1, ccw1, 1e-5) && !matches_allowed(pt) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if d > r1 + r2 + tol || d < (r1 - r2).abs() - tol {
+                return false;
+            }
+
+            let a_dist = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+            let h = (r1 * r1 - a_dist * a_dist).max(0.0).sqrt();
+            let ux = (c2[0] - c1[0]) / d;
+            let uy = (c2[1] - c1[1]) / d;
+            let vx = -uy;
+            let vy = ux;
+            let mx = c1[0] + a_dist * ux;
+            let my = c1[1] + a_dist * uy;
+
+            for sign in [1.0_f64, -1.0_f64] {
+                let pt = [mx + sign * h * vx, my + sign * h * vy];
+                let ang1 = (pt[1] - c1[1]).atan2(pt[0] - c1[0]).to_degrees();
+                let ang2 = (pt[1] - c2[1]).atan2(pt[0] - c2[0]).to_degrees();
+                if angle_on_world_arc_tol(ang1, s1, e1, ccw1, 1e-5)
+                    && angle_on_world_arc_tol(ang2, s2, e2, ccw2, 1e-5)
+                    && !matches_allowed(pt)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Checks a finalized mixed line/arc contour for any self-intersection, overlap, or extra
+/// intersection between both adjacent and non-adjacent elements. Adjacent elements may share
+/// only their intended connecting endpoint (or both connecting endpoints in a closed 2-edge loop).
 fn contour_has_self_intersection(contour: &[ContourElem], closed: bool) -> bool {
     let m = contour.len();
-    if m < 3 {
+    if m < 2 {
         return false;
     }
+    if m == 2 {
+        return if closed {
+            let allowed = [contour[0].start_point(), contour[0].end_point()];
+            contour_elems_have_extra_contact(&contour[0], &contour[1], &allowed)
+        } else {
+            let allowed = [contour[0].end_point()];
+            contour_elems_have_extra_contact(&contour[0], &contour[1], &allowed)
+        };
+    }
+
+    let bboxes: Vec<[f64; 4]> = contour.iter().map(ContourElem::bbox).collect();
     for i in 0..m {
         for j in (i + 1)..m {
-            let adjacent = j == i + 1 || (closed && i == 0 && j == m - 1);
-            if adjacent {
-                continue;
-            }
-            if contour_elems_intersect(&contour[i], &contour[j]) {
+            if j == i + 1 {
+                let allowed = [contour[i].end_point()];
+                if contour_elems_have_extra_contact(&contour[i], &contour[j], &allowed) {
+                    return true;
+                }
+            } else if closed && i == 0 && j == m - 1 {
+                let allowed = [contour[m - 1].end_point()];
+                if contour_elems_have_extra_contact(&contour[i], &contour[j], &allowed) {
+                    return true;
+                }
+            } else if bboxes_overlap(bboxes[i], bboxes[j], bbox_pad(bboxes[i], bboxes[j]))
+                && contour_elems_intersect(&contour[i], &contour[j])
+            {
                 return true;
             }
         }
@@ -694,6 +886,1106 @@ impl ContourElem {
             }
         }
     }
+
+    fn start_point(&self) -> [f64; 2] {
+        match *self {
+            Self::Line(a, _) => a,
+            Self::Arc {
+                center,
+                radius,
+                start_deg,
+                ..
+            } => {
+                let rad = start_deg.to_radians();
+                [
+                    center[0] + radius * rad.cos(),
+                    center[1] + radius * rad.sin(),
+                ]
+            }
+        }
+    }
+
+    fn end_point(&self) -> [f64; 2] {
+        match *self {
+            Self::Line(_, b) => b,
+            Self::Arc {
+                center,
+                radius,
+                end_deg,
+                ..
+            } => {
+                let rad = end_deg.to_radians();
+                [
+                    center[0] + radius * rad.cos(),
+                    center[1] + radius * rad.sin(),
+                ]
+            }
+        }
+    }
+
+    fn midpoint(&self) -> [f64; 2] {
+        match *self {
+            Self::Line(a, b) => [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
+            Self::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            } => {
+                let sweep = world_arc_sweep_deg(start_deg, end_deg, ccw);
+                let mid_deg = if ccw {
+                    start_deg + sweep * 0.5
+                } else {
+                    start_deg - sweep * 0.5
+                };
+                let rad = mid_deg.to_radians();
+                [
+                    center[0] + radius * rad.cos(),
+                    center[1] + radius * rad.sin(),
+                ]
+            }
+        }
+    }
+
+    fn bbox(&self) -> [f64; 4] {
+        match *self {
+            Self::Line(a, b) => [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ],
+            Self::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            } => {
+                let p0 = self.start_point();
+                let p1 = self.end_point();
+                let mut min_x = p0[0].min(p1[0]);
+                let mut max_x = p0[0].max(p1[0]);
+                let mut min_y = p0[1].min(p1[1]);
+                let mut max_y = p0[1].max(p1[1]);
+                for (ang, pt) in [
+                    (0.0, [center[0] + radius, center[1]]),
+                    (90.0, [center[0], center[1] + radius]),
+                    (180.0, [center[0] - radius, center[1]]),
+                    (270.0, [center[0], center[1] - radius]),
+                ] {
+                    if angle_on_world_arc(ang, start_deg, end_deg, ccw) {
+                        min_x = min_x.min(pt[0]);
+                        max_x = max_x.max(pt[0]);
+                        min_y = min_y.min(pt[1]);
+                        max_y = max_y.max(pt[1]);
+                    }
+                }
+                [min_x, min_y, max_x, max_y]
+            }
+        }
+    }
+
+    fn reversed(&self) -> Self {
+        match *self {
+            Self::Line(a, b) => Self::Line(b, a),
+            Self::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            } => Self::Arc {
+                center,
+                radius,
+                start_deg: end_deg,
+                end_deg: start_deg,
+                ccw: !ccw,
+            },
+        }
+    }
+}
+
+/// Exact normal-monotone primitive for analytic scanline clipping.
+#[derive(Debug, Clone, Copy)]
+enum MonotoneElem {
+    Line([f64; 2], [f64; 2]),
+    Arc {
+        center: [f64; 2],
+        radius: f64,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        /// `+1.0` when `dot(p - center, dir) >= 0` across the sub-arc interior, else `-1.0`.
+        dir_sign: f64,
+    },
+}
+
+fn signed_delta_along_arc(start_deg: f64, target_deg: f64, ccw: bool) -> f64 {
+    if ccw {
+        (target_deg - start_deg).rem_euclid(360.0)
+    } else {
+        (start_deg - target_deg).rem_euclid(360.0)
+    }
+}
+
+/// Converts a closed sequence of analytic lines/arcs into `norm`-monotone primitives with
+/// bit-identical shared vertices across consecutive segments and exact turning points.
+fn contour_to_monotone(
+    contour: &[ContourElem],
+    angle_deg: f64,
+    norm: [f64; 2],
+) -> Vec<MonotoneElem> {
+    let mut out = Vec::with_capacity(contour.len() + 8);
+    let m = contour.len();
+    if m == 0 {
+        return out;
+    }
+
+    // Collect canonical shared endpoints between adjacent elements so floating-point trig
+    // noise never opens a hairline gap at a vertex lying on a scanline.
+    let shared_starts: Vec<[f64; 2]> = contour.iter().map(ContourElem::start_point).collect();
+
+    let pos_norm_deg = angle_deg + 90.0;
+    let neg_norm_deg = angle_deg - 90.0;
+
+    for (i, elem) in contour.iter().enumerate() {
+        let p_start = shared_starts[i];
+        let p_end = if i + 1 < m {
+            let next_start = shared_starts[i + 1];
+            if dist2d(elem.end_point(), next_start) <= 1e-5 {
+                next_start
+            } else {
+                elem.end_point()
+            }
+        } else {
+            let first_start = shared_starts[0];
+            if dist2d(elem.end_point(), first_start) <= 1e-5 {
+                first_start
+            } else {
+                elem.end_point()
+            }
+        };
+
+        match *elem {
+            ContourElem::Line(_, _) => {
+                if dist2d(p_start, p_end) > DEDUP_EPS {
+                    out.push(MonotoneElem::Line(p_start, p_end));
+                }
+            }
+            ContourElem::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            } => {
+                let sweep = world_arc_sweep_deg(start_deg, end_deg, ccw);
+                if sweep <= GEOM_EPS || radius <= DEDUP_EPS {
+                    continue;
+                }
+                let dir_mul = if ccw { 1.0 } else { -1.0 };
+                let mut stops: Vec<(f64, [f64; 2])> = Vec::with_capacity(4);
+                stops.push((0.0, p_start));
+
+                let mut splits: Vec<(f64, [f64; 2])> = Vec::with_capacity(2);
+                for (cand_deg, sign) in [(pos_norm_deg, 1.0_f64), (neg_norm_deg, -1.0_f64)] {
+                    let off = signed_delta_along_arc(start_deg, cand_deg, ccw);
+                    if off > 1e-7 && off < sweep - 1e-7 {
+                        let tp = [
+                            center[0] + sign * radius * norm[0],
+                            center[1] + sign * radius * norm[1],
+                        ];
+                        splits.push((off, tp));
+                    }
+                }
+                splits.sort_by(|a, b| a.0.total_cmp(&b.0));
+                stops.extend(splits);
+                stops.push((sweep, p_end));
+
+                for win in stops.windows(2) {
+                    let (off0, pt0) = win[0];
+                    let (off1, pt1) = win[1];
+                    if off1 - off0 <= 1e-9 {
+                        continue;
+                    }
+                    let mid_ang_deg = start_deg + dir_mul * (off0 + off1) * 0.5;
+                    let dir_sign = if (mid_ang_deg - angle_deg).to_radians().cos() >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    out.push(MonotoneElem::Arc {
+                        center,
+                        radius,
+                        p0: pt0,
+                        p1: pt1,
+                        dir_sign,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes exact `[n_min, n_max]` projection extrema of an analytic contour along `norm`.
+fn contour_normal_bounds(contour: &[ContourElem], angle_deg: f64, norm: [f64; 2]) -> (f64, f64) {
+    let mut n_min = f64::INFINITY;
+    let mut n_max = f64::NEG_INFINITY;
+    let pos_norm_deg = angle_deg + 90.0;
+    let neg_norm_deg = angle_deg - 90.0;
+
+    for elem in contour {
+        let p0 = elem.start_point();
+        let p1 = elem.end_point();
+        let n0 = dot2d(p0, norm);
+        let n1 = dot2d(p1, norm);
+        n_min = n_min.min(n0).min(n1);
+        n_max = n_max.max(n0).max(n1);
+        if let ContourElem::Arc {
+            center,
+            radius,
+            start_deg,
+            end_deg,
+            ccw,
+        } = *elem
+        {
+            let nc = dot2d(center, norm);
+            if angle_on_world_arc(pos_norm_deg, start_deg, end_deg, ccw) {
+                n_max = n_max.max(nc + radius);
+            }
+            if angle_on_world_arc(neg_norm_deg, start_deg, end_deg, ccw) {
+                n_min = n_min.min(nc - radius);
+            }
+        }
+    }
+    (n_min, n_max)
+}
+
+/// Computes sorted analytic scanline intersection coordinates along `dir` at offset `c`.
+fn contour_scanline_hits(
+    monotone: &[MonotoneElem],
+    dir: [f64; 2],
+    norm: [f64; 2],
+    c: f64,
+    hits: &mut Vec<f64>,
+) {
+    hits.clear();
+    for elem in monotone {
+        match *elem {
+            MonotoneElem::Line(a, b) => {
+                let na = dot2d(a, norm) - c;
+                let nb = dot2d(b, norm) - c;
+                if (na <= 0.0 && nb > 0.0) || (nb <= 0.0 && na > 0.0) {
+                    let alpha = -na / (nb - na);
+                    let pt = [a[0] + alpha * (b[0] - a[0]), a[1] + alpha * (b[1] - a[1])];
+                    hits.push(dot2d(pt, dir));
+                }
+            }
+            MonotoneElem::Arc {
+                center,
+                radius,
+                p0,
+                p1,
+                dir_sign,
+            } => {
+                let n0 = dot2d(p0, norm) - c;
+                let n1 = dot2d(p1, norm) - c;
+                if (n0 <= 0.0 && n1 > 0.0) || (n1 <= 0.0 && n0 > 0.0) {
+                    let perp = c - dot2d(center, norm);
+                    let half_chord = (radius * radius - perp * perp).max(0.0).sqrt();
+                    hits.push(dot2d(center, dir) + dir_sign * half_chord);
+                }
+            }
+        }
+    }
+    hits.sort_by(f64::total_cmp);
+}
+
+fn subtract_interval(intervals: &mut Vec<(f64, f64)>, cut_lo: f64, cut_hi: f64, min_piece: f64) {
+    if cut_hi <= cut_lo + DEDUP_EPS || intervals.is_empty() {
+        return;
+    }
+    let mut next_intervals = Vec::with_capacity(intervals.len() + 1);
+    for &(a, b) in intervals.iter() {
+        if cut_hi <= a || cut_lo >= b {
+            next_intervals.push((a, b));
+        } else {
+            if cut_lo - a > min_piece {
+                next_intervals.push((a, cut_lo));
+            }
+            if b - cut_hi > min_piece {
+                next_intervals.push((cut_hi, b));
+            }
+        }
+    }
+    *intervals = next_intervals;
+}
+
+/// Exact analytic point-in-contour test via horizontal even-odd ray casting.
+fn point_in_contour_exact(p: [f64; 2], monotone_h: &[MonotoneElem]) -> bool {
+    let mut hits = Vec::new();
+    contour_scanline_hits(monotone_h, [1.0, 0.0], [0.0, 1.0], p[1], &mut hits);
+    let mut inside = false;
+    for hx in hits {
+        if hx > p[0] {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Exact signed area of a closed line/arc contour via Green's theorem (`0.5 ∮ (x dy - y dx)`).
+fn contour_signed_area(contour: &[ContourElem]) -> f64 {
+    let mut area = 0.0;
+    for elem in contour {
+        match *elem {
+            ContourElem::Line(a, b) => {
+                area += 0.5 * (a[0] * b[1] - b[0] * a[1]);
+            }
+            ContourElem::Arc {
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+            } => {
+                let sweep = world_arc_sweep_deg(start_deg, end_deg, ccw);
+                let signed_rad = if ccw {
+                    sweep.to_radians()
+                } else {
+                    -sweep.to_radians()
+                };
+                let t0 = start_deg.to_radians();
+                let t1 = t0 + signed_rad;
+                area += 0.5
+                    * (radius * radius * signed_rad
+                        + radius
+                            * (center[0] * (t1.sin() - t0.sin())
+                                - center[1] * (t1.cos() - t0.cos())));
+            }
+        }
+    }
+    area
+}
+
+fn circle_intersects_contour(center: [f64; 2], radius: f64, contour: &[ContourElem]) -> bool {
+    for elem in contour {
+        match *elem {
+            ContourElem::Line(a, b) => {
+                let tol = 1e-7 * radius.max(dist2d(a, b)).max(1.0);
+                let d_min = dist_point_to_segment(center, a, b);
+                let d_max = dist2d(center, a).max(dist2d(center, b));
+                if d_min <= radius + tol && d_max >= radius - tol {
+                    return true;
+                }
+            }
+            ContourElem::Arc {
+                center: c2,
+                radius: r2,
+                start_deg,
+                end_deg,
+                ccw,
+            } => {
+                if arcs_intersect(
+                    center, radius, 0.0, 360.0, true, c2, r2, start_deg, end_deg, ccw,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_non_profile_layer(layer: &str) -> bool {
+    let up = layer.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CENTERLINE"
+            | "DIMS"
+            | "DIMENSION"
+            | "HATCH"
+            | "PROJECTION"
+            | "ANNOTATIONS"
+            | "CONSTRUCTION"
+            | "DEFPOINTS"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ProfileElem {
+    elem: ContourElem,
+    bbox: [f64; 4],
+    owner_id: String,
+    comp_id: Option<usize>,
+    candidate_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct CutoutCycle {
+    comp_id: usize,
+    layer: String,
+    contour: Vec<ContourElem>,
+    elem_bboxes: Vec<[f64; 4]>,
+    bbox: [f64; 4],
+    monotone_h: Vec<MonotoneElem>,
+    prov: SourceProvenance,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct RejectedCutoutComponent {
+    contour: Vec<ContourElem>,
+    bbox: [f64; 4],
+    prov: SourceProvenance,
+    label: String,
+    reason: &'static str,
+}
+
+#[derive(Debug, Default)]
+struct CutoutAnalysis {
+    candidates: Vec<CutoutCycle>,
+    rejected_components: Vec<RejectedCutoutComponent>,
+    profile_elems_by_layer: BTreeMap<String, Vec<ProfileElem>>,
+}
+
+fn contour_elements_bbox(elems: &[ContourElem]) -> Option<[f64; 4]> {
+    let first = elems.first()?.bbox();
+    Some(
+        elems[1..]
+            .iter()
+            .fold(first, |acc, elem| union_bbox(acc, elem.bbox())),
+    )
+}
+
+fn contour_elements_overlap_at_shared_vertex(
+    a: &ContourElem,
+    b: &ContourElem,
+    shared: [f64; 2],
+) -> bool {
+    match (a, b) {
+        (ContourElem::Line(p0, p1), ContourElem::Line(q0, q1)) => {
+            let (p0, p1, q0, q1) = (*p0, *p1, *q0, *q1);
+            let other_a = if dist2d(p0, shared) < dist2d(p1, shared) {
+                p1
+            } else {
+                p0
+            };
+            let other_b = if dist2d(q0, shared) < dist2d(q1, shared) {
+                q1
+            } else {
+                q0
+            };
+            let l1 = dist2d(shared, other_a);
+            let l2 = dist2d(shared, other_b);
+            if l1 <= DEDUP_EPS || l2 <= DEDUP_EPS {
+                return true;
+            }
+            let u1 = [(other_a[0] - shared[0]) / l1, (other_a[1] - shared[1]) / l1];
+            let u2 = [(other_b[0] - shared[0]) / l2, (other_b[1] - shared[1]) / l2];
+            dot2d(u1, u2) > 1.0 - 1e-6
+        }
+        (
+            ContourElem::Arc {
+                center: c1,
+                radius: r1,
+                start_deg: s1,
+                end_deg: e1,
+                ccw: ccw1,
+            },
+            ContourElem::Arc {
+                center: c2,
+                radius: r2,
+                start_deg: s2,
+                end_deg: e2,
+                ccw: ccw2,
+            },
+        ) => {
+            let (c1, r1, s1, e1, ccw1) = (*c1, *r1, *s1, *e1, *ccw1);
+            let (c2, r2, s2, e2, ccw2) = (*c2, *r2, *s2, *e2, *ccw2);
+            let tol = 1e-7 * r1.max(r2).max(1.0);
+            if dist2d(c1, c2) <= tol && (r1 - r2).abs() <= tol {
+                let m1 = a.midpoint();
+                let m2 = b.midpoint();
+                let a1 = (m1[1] - c2[1]).atan2(m1[0] - c2[0]).to_degrees();
+                let a2 = (m2[1] - c1[1]).atan2(m2[0] - c1[0]).to_degrees();
+                angle_on_world_arc_tol(a1, s2, e2, ccw2, 1e-5)
+                    || angle_on_world_arc_tol(a2, s1, e1, ccw1, 1e-5)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn cycle_is_simple(cycle: &[ContourElem]) -> bool {
+    cycle.len() >= 2 && !contour_has_self_intersection(cycle, true)
+}
+
+/// Extracts simple, strictly degree-2 closed cycles assembled from open profile polylines
+/// and standalone non-full arcs grouped by common profile layer (independent of declaration
+/// order, winding, or literal layer name), while retaining all profile elements by layer and
+/// recording ambiguous branching/non-simple components for warning emission.
+fn collect_cutout_analysis(polys: &[PolyRecord], arcs: &[ArcRecord]) -> CutoutAnalysis {
+    struct RawEdge {
+        elem: ContourElem,
+        bbox: [f64; 4],
+        prov: SourceProvenance,
+        src_id: String,
+        profile_elem_idx: usize,
+    }
+
+    let mut by_layer: BTreeMap<String, Vec<RawEdge>> = BTreeMap::new();
+    let mut profile_elems_by_layer: BTreeMap<String, Vec<ProfileElem>> = BTreeMap::new();
+
+    for poly in polys {
+        if is_non_profile_layer(&poly.layer) {
+            continue;
+        }
+        if poly.closed {
+            let prof_elems = profile_elems_by_layer
+                .entry(poly.layer.clone())
+                .or_default();
+            if !poly.contour.is_empty() {
+                for elem in &poly.contour {
+                    prof_elems.push(ProfileElem {
+                        elem: elem.clone(),
+                        bbox: elem.bbox(),
+                        owner_id: poly.id.clone(),
+                        comp_id: None,
+                        candidate_idx: None,
+                    });
+                }
+            } else if poly.points.len() >= 2 {
+                let n = poly.points.len();
+                for i in 0..n {
+                    let elem = ContourElem::Line(poly.points[i], poly.points[(i + 1) % n]);
+                    prof_elems.push(ProfileElem {
+                        bbox: elem.bbox(),
+                        elem,
+                        owner_id: poly.id.clone(),
+                        comp_id: None,
+                        candidate_idx: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let edges = by_layer.entry(poly.layer.clone()).or_default();
+        let prof_elems = profile_elems_by_layer
+            .entry(poly.layer.clone())
+            .or_default();
+        if !poly.contour.is_empty() {
+            for elem in &poly.contour {
+                if dist2d(elem.start_point(), elem.end_point()) > GEOM_EPS {
+                    let bbox = elem.bbox();
+                    let profile_elem_idx = prof_elems.len();
+                    prof_elems.push(ProfileElem {
+                        elem: elem.clone(),
+                        bbox,
+                        owner_id: poly.id.clone(),
+                        comp_id: None,
+                        candidate_idx: None,
+                    });
+                    edges.push(RawEdge {
+                        elem: elem.clone(),
+                        bbox,
+                        prov: poly.provenance.clone(),
+                        src_id: poly.id.clone(),
+                        profile_elem_idx,
+                    });
+                }
+            }
+        } else {
+            for win in poly.points.windows(2) {
+                if dist2d(win[0], win[1]) > GEOM_EPS {
+                    let elem = ContourElem::Line(win[0], win[1]);
+                    let bbox = elem.bbox();
+                    let profile_elem_idx = prof_elems.len();
+                    prof_elems.push(ProfileElem {
+                        elem: elem.clone(),
+                        bbox,
+                        owner_id: poly.id.clone(),
+                        comp_id: None,
+                        candidate_idx: None,
+                    });
+                    edges.push(RawEdge {
+                        elem,
+                        bbox,
+                        prov: poly.provenance.clone(),
+                        src_id: poly.id.clone(),
+                        profile_elem_idx,
+                    });
+                }
+            }
+        }
+    }
+
+    for arc in arcs {
+        if is_non_profile_layer(&arc.layer) || arc.r <= GEOM_EPS {
+            continue;
+        }
+        let sweep = world_arc_sweep_deg(arc.start_deg, arc.end_deg, arc.ccw);
+        if sweep <= GEOM_EPS {
+            continue;
+        }
+        let elem = ContourElem::Arc {
+            center: [arc.cx, arc.cy],
+            radius: arc.r,
+            start_deg: arc.start_deg,
+            end_deg: arc.end_deg,
+            ccw: arc.ccw,
+        };
+        let bbox = elem.bbox();
+        let prof_elems = profile_elems_by_layer.entry(arc.layer.clone()).or_default();
+        if sweep >= 360.0 - GEOM_EPS {
+            // Full circles cannot join an open composite cycle, but still block touching cycles.
+            prof_elems.push(ProfileElem {
+                elem,
+                bbox,
+                owner_id: arc.id.clone(),
+                comp_id: None,
+                candidate_idx: None,
+            });
+            continue;
+        }
+        let profile_elem_idx = prof_elems.len();
+        prof_elems.push(ProfileElem {
+            elem: elem.clone(),
+            bbox,
+            owner_id: arc.id.clone(),
+            comp_id: None,
+            candidate_idx: None,
+        });
+        by_layer
+            .entry(arc.layer.clone())
+            .or_default()
+            .push(RawEdge {
+                elem,
+                bbox,
+                prov: arc.provenance.clone(),
+                src_id: arc.id.clone(),
+                profile_elem_idx,
+            });
+    }
+
+    let mut candidates = Vec::new();
+    let mut rejected_components = Vec::new();
+    let mut next_comp_id = 0usize;
+
+    for (layer, raw_edges) in by_layer {
+        if raw_edges.is_empty() {
+            continue;
+        }
+        let layer_prof_elems = profile_elems_by_layer
+            .get_mut(&layer)
+            .expect("layer profile elems populated");
+
+        // Cluster endpoints within tight tolerance `CUTOUT_SNAP_EPS`.
+        let mut nodes: Vec<[f64; 2]> = Vec::new();
+        let mut find_or_insert = |pt: [f64; 2]| -> usize {
+            if let Some(idx) = nodes.iter().position(|&n| dist2d(n, pt) <= CUTOUT_SNAP_EPS) {
+                idx
+            } else {
+                let idx = nodes.len();
+                nodes.push(pt);
+                idx
+            }
+        };
+
+        let mut edge_nodes: Vec<(usize, usize)> = Vec::with_capacity(raw_edges.len());
+        let mut adj: Vec<Vec<(usize, usize)>> = Vec::new();
+        for (e_idx, edge) in raw_edges.iter().enumerate() {
+            let u = find_or_insert(edge.elem.start_point());
+            let v = find_or_insert(edge.elem.end_point());
+            let needed = u.max(v) + 1;
+            while adj.len() < needed {
+                adj.push(Vec::new());
+            }
+            edge_nodes.push((u, v));
+            adj[u].push((e_idx, v));
+            if u != v {
+                adj[v].push((e_idx, u));
+            } else {
+                // Self-loop edge gets degree 2 on its single vertex; push again so it's rejected
+                // as a degenerate component rather than masquerading as a valid degree-2 cycle.
+                adj[u].push((e_idx, v));
+                adj[u].push((e_idx, v));
+            }
+        }
+
+        let mut visited_nodes = vec![false; nodes.len()];
+        for start_node in 0..nodes.len() {
+            if visited_nodes[start_node] || adj[start_node].is_empty() {
+                continue;
+            }
+            // BFS connected component.
+            let mut comp_nodes = Vec::new();
+            let mut comp_edge_set = BTreeSet::new();
+            let mut stack = vec![start_node];
+            visited_nodes[start_node] = true;
+            while let Some(u) = stack.pop() {
+                comp_nodes.push(u);
+                for &(e_idx, v) in &adj[u] {
+                    comp_edge_set.insert(e_idx);
+                    if !visited_nodes[v] {
+                        visited_nodes[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+
+            let comp_id = next_comp_id;
+            next_comp_id += 1;
+            for &e_idx in &comp_edge_set {
+                layer_prof_elems[raw_edges[e_idx].profile_elem_idx].comp_id = Some(comp_id);
+            }
+
+            let mut label_ids: Vec<&str> = comp_edge_set
+                .iter()
+                .map(|&e| raw_edges[e].src_id.as_str())
+                .collect();
+            label_ids.sort_unstable();
+            label_ids.dedup();
+            let label = label_ids.join("+");
+            let first_prov = comp_edge_set
+                .iter()
+                .next()
+                .map(|&e| raw_edges[e].prov.clone())
+                .unwrap_or_default();
+
+            let has_branch = comp_nodes.iter().any(|&u| adj[u].len() >= 3);
+            let has_self_loop = comp_edge_set
+                .iter()
+                .any(|&e| edge_nodes[e].0 == edge_nodes[e].1);
+
+            // Require strict degree-2 at every vertex and no self-loops.
+            if comp_nodes.len() < 2
+                || comp_edge_set.len() != comp_nodes.len()
+                || comp_nodes.iter().any(|&u| adj[u].len() != 2)
+                || has_self_loop
+            {
+                if has_branch || has_self_loop {
+                    let contour: Vec<ContourElem> = comp_edge_set
+                        .iter()
+                        .map(|&e| raw_edges[e].elem.clone())
+                        .collect();
+                    if let Some(bbox) = contour_elements_bbox(&contour) {
+                        rejected_components.push(RejectedCutoutComponent {
+                            contour,
+                            bbox,
+                            prov: first_prov,
+                            label,
+                            reason: if has_branch {
+                                "contains a branch junction (degree >= 3)"
+                            } else {
+                                "contains a degenerate self-loop edge"
+                            },
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // Walk the unique simple topological cycle.
+            let mut used_edges = vec![false; raw_edges.len()];
+            let mut cycle_elems: Vec<ContourElem> = Vec::with_capacity(comp_edge_set.len());
+            let mut elem_bboxes: Vec<[f64; 4]> = Vec::with_capacity(comp_edge_set.len());
+            let mut curr = start_node;
+
+            while let Some(&(e_idx, next_v)) = adj[curr].iter().find(|&&(e, _)| !used_edges[e]) {
+                used_edges[e_idx] = true;
+                let (u, _v) = edge_nodes[e_idx];
+                let elem = if u == curr {
+                    raw_edges[e_idx].elem.clone()
+                } else {
+                    raw_edges[e_idx].elem.reversed()
+                };
+                cycle_elems.push(elem);
+                elem_bboxes.push(raw_edges[e_idx].bbox);
+                curr = next_v;
+                if curr == start_node {
+                    break;
+                }
+            }
+
+            if cycle_elems.len() != comp_edge_set.len() || curr != start_node {
+                continue;
+            }
+            let Some(bbox) = contour_elements_bbox(&cycle_elems) else {
+                continue;
+            };
+            if !cycle_is_simple(&cycle_elems) {
+                rejected_components.push(RejectedCutoutComponent {
+                    contour: cycle_elems,
+                    bbox,
+                    prov: first_prov,
+                    label,
+                    reason: "self-intersects or overlaps an adjacent element",
+                });
+                continue;
+            }
+            if contour_signed_area(&cycle_elems).abs() <= GEOM_EPS {
+                rejected_components.push(RejectedCutoutComponent {
+                    contour: cycle_elems,
+                    bbox,
+                    prov: first_prov,
+                    label,
+                    reason: "has zero enclosed area",
+                });
+                continue;
+            }
+
+            let cand_idx = candidates.len();
+            for &e_idx in &comp_edge_set {
+                layer_prof_elems[raw_edges[e_idx].profile_elem_idx].candidate_idx = Some(cand_idx);
+            }
+            let monotone_h = contour_to_monotone(&cycle_elems, 0.0, [0.0, 1.0]);
+            candidates.push(CutoutCycle {
+                comp_id,
+                layer: layer.clone(),
+                contour: cycle_elems,
+                elem_bboxes,
+                bbox,
+                monotone_h,
+                prov: first_prov,
+                label,
+            });
+        }
+    }
+
+    CutoutAnalysis {
+        candidates,
+        rejected_components,
+        profile_elems_by_layer,
+    }
+}
+
+fn contour_elements_disjoint_bbox(
+    a: &[ContourElem],
+    a_bboxes: &[[f64; 4]],
+    b: &[ContourElem],
+    b_bboxes: &[[f64; 4]],
+) -> bool {
+    for (ea, ba) in a.iter().zip(a_bboxes) {
+        for (eb, bb) in b.iter().zip(b_bboxes) {
+            if bboxes_overlap(*ba, *bb, bbox_pad(*ba, *bb)) && contour_elems_intersect(ea, eb) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Filters candidate composite cutout cycles to those strictly contained inside `poly`,
+/// isolated from all remaining same-layer profile elements (including open and rejected
+/// components), mutually disjoint, non-nested, and disjoint from circular holes inside `poly`.
+/// Emits one Layer 2 warning per ambiguous component without erasing material.
+fn resolve_cutouts_for_poly<'a>(
+    poly: &PolyRecord,
+    outer_contour: &[ContourElem],
+    holes: &[([f64; 2], f64)],
+    analysis: &'a CutoutAnalysis,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<&'a CutoutCycle> {
+    let outer_mono_h = contour_to_monotone(outer_contour, 0.0, [0.0, 1.0]);
+    let outer_elem_bboxes: Vec<[f64; 4]> = outer_contour.iter().map(ContourElem::bbox).collect();
+    let Some(outer_bbox) = contour_elements_bbox(outer_contour) else {
+        return Vec::new();
+    };
+
+    // Step 0: warn once per rejected ambiguous component (branching, self-loop, non-simple,
+    // or zero-area cycle) located inside `poly`.
+    for rej in &analysis.rejected_components {
+        if !bboxes_overlap(rej.bbox, outer_bbox, bbox_pad(rej.bbox, outer_bbox)) {
+            continue;
+        }
+        let inside = rej.contour.iter().any(|elem| {
+            point_in_contour_exact(elem.start_point(), &outer_mono_h)
+                || point_in_contour_exact(elem.midpoint(), &outer_mono_h)
+        });
+        if inside {
+            diagnostics.push(make_diag(
+                DiagnosticCode::DataInkHygiene,
+                Severity::Warning,
+                Some(rej.label.clone()),
+                &rej.prov,
+                format!(
+                    "Composite cutout candidate `{}` inside `{}` {}; skipping cutout hatch subtraction.",
+                    rej.label, poly.id, rej.reason
+                ),
+                None,
+                None,
+                Some(String::from(
+                    "Use a simple, strictly closed, non-branching loop for composite cutout hatch subtraction.",
+                )),
+            ));
+        }
+    }
+
+    // Step 1: strict geometric containment (disjoint from outer boundary + all sample points inside).
+    let mut contained: Vec<(usize, &'a CutoutCycle)> = Vec::new();
+    for (cand_idx, cand) in analysis.candidates.iter().enumerate() {
+        if !bboxes_overlap(cand.bbox, outer_bbox, bbox_pad(cand.bbox, outer_bbox)) {
+            continue;
+        }
+        if !contour_elements_disjoint_bbox(
+            &cand.contour,
+            &cand.elem_bboxes,
+            outer_contour,
+            &outer_elem_bboxes,
+        ) {
+            continue;
+        }
+        let all_inside = cand.contour.iter().all(|elem| {
+            point_in_contour_exact(elem.start_point(), &outer_mono_h)
+                && point_in_contour_exact(elem.midpoint(), &outer_mono_h)
+        });
+        if all_inside {
+            contained.push((cand_idx, cand));
+        }
+    }
+    if contained.is_empty() {
+        return Vec::new();
+    }
+
+    let contained_cand_indices: BTreeSet<usize> = contained.iter().map(|&(idx, _)| idx).collect();
+    let mut ambiguous = vec![false; contained.len()];
+
+    // Step 2: reject any candidate cycle touched or crossed by any remaining same-layer profile
+    // element (including open branches, rejected components, full circles, and other closed polys).
+    for (i, &(_, cand)) in contained.iter().enumerate() {
+        let Some(layer_elems) = analysis.profile_elems_by_layer.get(&cand.layer) else {
+            continue;
+        };
+        let mut touching_ids: Vec<&str> = Vec::new();
+        for pe in layer_elems {
+            if pe.comp_id == Some(cand.comp_id) || pe.owner_id == poly.id {
+                continue;
+            }
+            if pe
+                .candidate_idx
+                .is_some_and(|idx| contained_cand_indices.contains(&idx))
+            {
+                // Mutual contact between contained candidate cycles is handled in Step 3 so each
+                // ambiguous pair emits only one warning.
+                continue;
+            }
+            if !bboxes_overlap(pe.bbox, cand.bbox, bbox_pad(pe.bbox, cand.bbox)) {
+                continue;
+            }
+            let hits = cand.contour.iter().zip(&cand.elem_bboxes).any(|(ea, ba)| {
+                bboxes_overlap(pe.bbox, *ba, bbox_pad(pe.bbox, *ba))
+                    && contour_elems_intersect(ea, &pe.elem)
+            });
+            if hits {
+                touching_ids.push(pe.owner_id.as_str());
+            }
+        }
+        if !touching_ids.is_empty() {
+            touching_ids.sort_unstable();
+            touching_ids.dedup();
+            let touched = touching_ids.join("+");
+            ambiguous[i] = true;
+            diagnostics.push(make_diag(
+                DiagnosticCode::DataInkHygiene,
+                Severity::Warning,
+                Some(format!("{} <-> {touched}", cand.label)),
+                &cand.prov,
+                format!(
+                    "Composite cutout candidate `{}` inside `{}` touches or crosses same-layer profile element `{touched}`; skipping cutout hatch subtraction.",
+                    cand.label, poly.id
+                ),
+                None,
+                None,
+                Some(String::from(
+                    "Isolate composite cutout loops from open branches and other same-layer profile elements.",
+                )),
+            ));
+        }
+    }
+
+    // Step 3: reject any pair that touches, intersects, or nests inside another candidate cycle.
+    for i in 0..contained.len() {
+        for j in (i + 1)..contained.len() {
+            let a = contained[i].1;
+            let b = contained[j].1;
+            let touches = bboxes_overlap(a.bbox, b.bbox, bbox_pad(a.bbox, b.bbox))
+                && !contour_elements_disjoint_bbox(
+                    &a.contour,
+                    &a.elem_bboxes,
+                    &b.contour,
+                    &b.elem_bboxes,
+                );
+            let nested = if touches {
+                false
+            } else {
+                let p_b = b.contour[0].midpoint();
+                let p_a = a.contour[0].midpoint();
+                point_in_contour_exact(p_b, &a.monotone_h)
+                    || point_in_contour_exact(p_a, &b.monotone_h)
+            };
+            if touches || nested {
+                ambiguous[i] = true;
+                ambiguous[j] = true;
+                diagnostics.push(make_diag(
+                    DiagnosticCode::DataInkHygiene,
+                    Severity::Warning,
+                    Some(format!("{} <-> {}", a.label, b.label)),
+                    &b.prov,
+                    format!(
+                        "Composite cutout candidates `{}` and `{}` inside `{}` touch, overlap, or nest; skipping both for hatch subtraction.",
+                        a.label, b.label, poly.id
+                    ),
+                    None,
+                    None,
+                    Some(String::from(
+                        "Separate composite cutout loops so they are strictly disjoint inside the hatched profile.",
+                    )),
+                ));
+            }
+        }
+    }
+
+    // Step 4: reject any candidate cycle touching, crossing, or enclosing a circular hole.
+    for (i, &(_, cand)) in contained.iter().enumerate() {
+        if ambiguous[i] {
+            continue;
+        }
+        for &(hc, hr) in holes {
+            let hits_boundary = circle_intersects_contour(hc, hr, &cand.contour);
+            let encloses_hole = !hits_boundary && point_in_contour_exact(hc, &cand.monotone_h);
+            if hits_boundary || encloses_hole {
+                ambiguous[i] = true;
+                diagnostics.push(make_diag(
+                    DiagnosticCode::DataInkHygiene,
+                    Severity::Warning,
+                    Some(cand.label.clone()),
+                    &cand.prov,
+                    format!(
+                        "Composite cutout candidate `{}` inside `{}` touches or encloses a circular hole; skipping cutout hatch subtraction.",
+                        cand.label, poly.id
+                    ),
+                    None,
+                    None,
+                    Some(String::from(
+                        "Separate the composite cutout from circular bores inside the hatched profile.",
+                    )),
+                ));
+                break;
+            }
+        }
+    }
+
+    contained
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (_, c))| (!ambiguous[i]).then_some(c))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1104,53 +2396,78 @@ fn build_poly_contour(poly: &mut PolyRecord, diagnostics: &mut Vec<Diagnostic>) 
 struct HatchResult {
     segments: Vec<([f64; 2], [f64; 2])>,
     required_segments: usize,
+    scanlines_checked: usize,
+    estimated_total_scanlines: usize,
     exceeded: bool,
+    scanline_exceeded: bool,
 }
 
-/// Generates clipped hatch segments in CAD Y-up world coordinates inside `boundary` minus `holes`
-/// at exact declared `spacing`, consuming from the shared global `remaining_budget`.
+/// Generates analytically clipped hatch segments in CAD Y-up world coordinates inside
+/// `outer_contour` minus circular `holes` and valid composite `cutouts` at exact declared
+/// `spacing`, consuming from the shared global `remaining_budget`.
 fn generate_hatch_segments(
-    boundary: &[[f64; 2]],
+    outer_contour: &[ContourElem],
     holes: &[([f64; 2], f64)],
+    cutouts: &[&CutoutCycle],
     angles_deg: &[f64],
     spacing: f64,
     remaining_budget: &mut usize,
 ) -> HatchResult {
-    if boundary.len() < 3 || !spacing.is_finite() || spacing <= 0.0 || angles_deg.is_empty() {
+    if outer_contour.is_empty() || !spacing.is_finite() || spacing <= 0.0 || angles_deg.is_empty() {
         return HatchResult {
             segments: Vec::new(),
             required_segments: 0,
+            scanlines_checked: 0,
+            estimated_total_scanlines: 0,
             exceeded: false,
+            scanline_exceeded: false,
         };
     }
 
     let mut out = Vec::new();
     let mut required_segments = 0usize;
     let mut exceeded = false;
+    let mut scanline_exceeded = false;
     let mut total_scanlines_checked = 0usize;
+    let mut estimated_total_scanlines = 0usize;
+    let mut hits = Vec::new();
+    let mut cut_hits = Vec::new();
 
     for &angle_deg in angles_deg {
         let rad = angle_deg.to_radians();
         let dir = [rad.cos(), rad.sin()];
         let norm = [-rad.sin(), rad.cos()];
 
-        let mut n_min = f64::INFINITY;
-        let mut n_max = f64::NEG_INFINITY;
-        for &pt in boundary {
-            let proj = dot2d(pt, norm);
-            n_min = n_min.min(proj);
-            n_max = n_max.max(proj);
-        }
+        let (n_min, n_max) = contour_normal_bounds(outer_contour, angle_deg, norm);
         let span = n_max - n_min;
         if !span.is_finite() || span <= GEOM_EPS {
             continue;
         }
+
         let total_scanlines_f = ((span / spacing) + 0.5).floor();
         let est_total_k = if total_scanlines_f.is_finite() && total_scanlines_f > 0.0 {
             total_scanlines_f.min((usize::MAX / 4) as f64) as usize
         } else {
             0usize
         };
+        estimated_total_scanlines = estimated_total_scanlines.saturating_add(est_total_k);
+
+        if scanline_exceeded {
+            if exceeded {
+                required_segments = required_segments.saturating_add(est_total_k);
+            }
+            continue;
+        }
+
+        let outer_mono = contour_to_monotone(outer_contour, angle_deg, norm);
+        let cutout_monos: Vec<(f64, f64, Vec<MonotoneElem>)> = cutouts
+            .iter()
+            .map(|c| {
+                let (c_min, c_max) = contour_normal_bounds(&c.contour, angle_deg, norm);
+                let mono = contour_to_monotone(&c.contour, angle_deg, norm);
+                (c_min, c_max, mono)
+            })
+            .collect();
 
         let mut k = 0usize;
         loop {
@@ -1158,30 +2475,21 @@ fn generate_hatch_segments(
             if c >= n_max {
                 break;
             }
-            if exceeded && total_scanlines_checked >= MAX_HATCH_SCANLINES_COUNT {
-                required_segments = required_segments.saturating_add(est_total_k.saturating_sub(k));
+            if total_scanlines_checked >= MAX_HATCH_SCANLINES_COUNT {
+                scanline_exceeded = true;
+                if exceeded {
+                    required_segments =
+                        required_segments.saturating_add(est_total_k.saturating_sub(k));
+                }
                 break;
             }
             k += 1;
             total_scanlines_checked += 1;
 
-            let mut hits = Vec::new();
-            let nb_len = boundary.len();
-            for i in 0..nb_len {
-                let a = boundary[i];
-                let b = boundary[(i + 1) % nb_len];
-                let na = dot2d(a, norm) - c;
-                let nb = dot2d(b, norm) - c;
-                if (na <= 0.0 && nb > 0.0) || (nb <= 0.0 && na > 0.0) {
-                    let alpha = -na / (nb - na);
-                    let pt = [a[0] + alpha * (b[0] - a[0]), a[1] + alpha * (b[1] - a[1])];
-                    hits.push(dot2d(pt, dir));
-                }
-            }
+            contour_scanline_hits(&outer_mono, dir, norm, c, &mut hits);
             if hits.len() < 2 {
                 continue;
             }
-            hits.sort_by(f64::total_cmp);
 
             let mut intervals: Vec<(f64, f64)> = Vec::new();
             let mut idx = 0;
@@ -1193,8 +2501,11 @@ fn generate_hatch_segments(
                 }
                 idx += 2;
             }
+            if intervals.is_empty() {
+                continue;
+            }
 
-            // Subtract circular holes.
+            // Subtract circular holes analytically.
             for &(h_center, h_r) in holes {
                 let perp = dot2d(h_center, norm) - c;
                 if perp.abs() >= h_r {
@@ -1202,25 +2513,31 @@ fn generate_hatch_segments(
                 }
                 let half_chord = (h_r * h_r - perp * perp).max(0.0).sqrt();
                 let tc = dot2d(h_center, dir);
-                let cut_lo = tc - half_chord;
-                let cut_hi = tc + half_chord;
-
-                let mut next_intervals = Vec::with_capacity(intervals.len() + 1);
-                for (a, b) in intervals {
-                    if cut_hi <= a || cut_lo >= b {
-                        next_intervals.push((a, b));
-                    } else {
-                        if cut_lo - a > 1e-4 {
-                            next_intervals.push((a, cut_lo));
-                        }
-                        if b - cut_hi > 1e-4 {
-                            next_intervals.push((cut_hi, b));
-                        }
-                    }
-                }
-                intervals = next_intervals;
+                subtract_interval(&mut intervals, tc - half_chord, tc + half_chord, 1e-4);
                 if intervals.is_empty() {
                     break;
+                }
+            }
+
+            // Subtract valid composite cutouts analytically.
+            if !intervals.is_empty() {
+                for (cut_min, cut_max, cut_mono) in &cutout_monos {
+                    if c <= *cut_min || c >= *cut_max {
+                        continue;
+                    }
+                    contour_scanline_hits(cut_mono, dir, norm, c, &mut cut_hits);
+                    let mut cidx = 0;
+                    while cidx + 1 < cut_hits.len() {
+                        let lo = cut_hits[cidx];
+                        let hi = cut_hits[cidx + 1];
+                        if hi - lo > DEDUP_EPS {
+                            subtract_interval(&mut intervals, lo, hi, 1e-4);
+                        }
+                        cidx += 2;
+                    }
+                    if intervals.is_empty() {
+                        break;
+                    }
                 }
             }
 
@@ -1241,7 +2558,10 @@ fn generate_hatch_segments(
     HatchResult {
         segments: out,
         required_segments,
+        scanlines_checked: total_scanlines_checked,
+        estimated_total_scanlines,
         exceeded,
+        scanline_exceeded,
     }
 }
 
@@ -2043,6 +3363,7 @@ fn lower_cad_scene(
                 .map(|(k, &v)| (k.clone(), frame.to_render(v)))
                 .collect();
             scene_nodes.push(SceneNode {
+                presentation: Default::default(),
                 id: proj.id.clone(),
                 kind: NodeKind::Projection,
                 label: proj.label.clone(),
@@ -2198,6 +3519,11 @@ fn lower_cad_scene(
     }
 
     // 7g. Dimensions (`Linear` negates offset to match Y-up left-normal vs Y-down `render.rs`).
+    let dim_ink_measurer = if world_dims.is_empty() {
+        None
+    } else {
+        Some(sculta_scene2d::FontInkMeasurer::new(fonts)?)
+    };
     for dim in world_dims {
         let render_offset = match dim.kind {
             DimensionKind::Linear => -frame.scale_len(dim.world_offset),
@@ -2205,7 +3531,12 @@ fn lower_cad_scene(
                 frame.scale_len(dim.world_offset.abs())
             }
         };
+        let label_ink = dim_ink_measurer
+            .as_ref()
+            .map(|m| m.measure_dimension_ink(&dim.label, tokens.mono_pt))
+            .unwrap_or_default();
         graphics.push(SceneGraphic::Dimension {
+            label_ink,
             id: dim.id.clone(),
             layer: dim.layer.clone(),
             kind: dim.kind,
@@ -2263,6 +3594,7 @@ fn lower_cad_scene(
                 (String::from("center"), [cx, cy]),
             ]);
             scene_nodes.push(SceneNode {
+                presentation: Default::default(),
                 id: cnode.id.clone(),
                 kind: NodeKind::Callout,
                 label: cnode.label.clone(),
@@ -3287,7 +4619,9 @@ pub fn compile_cad2d(
         }
     }
 
-    // 5b. Hatches (shared global segment budget, no silent spacing widening, duplicate target warning).
+    // 5b. Hatches (shared global segment budget, independent scanline work cap,
+    // no silent spacing widening, duplicate target warning).
+    let cutout_analysis = collect_cutout_analysis(&polys, &arcs);
     let mut hatch_seq = 0usize;
     let mut remaining_hatch_budget = MAX_HATCH_LINES_TOTAL;
     let mut hatched_poly_indices: BTreeSet<usize> = BTreeSet::new();
@@ -3395,10 +4729,15 @@ pub fn compile_cad2d(
             vec![base_angle]
         };
 
-        let boundary = if !poly.sampled_boundary.is_empty() {
-            &poly.sampled_boundary
+        let fallback_contour: Vec<ContourElem>;
+        let outer_contour: &[ContourElem] = if !poly.contour.is_empty() {
+            &poly.contour
         } else {
-            &poly.points
+            let n = poly.points.len();
+            fallback_contour = (0..n)
+                .map(|i| ContourElem::Line(poly.points[i], poly.points[(i + 1) % n]))
+                .collect();
+            &fallback_contour
         };
         let hole_disks: Vec<([f64; 2], f64)> = holes
             .iter()
@@ -3407,15 +4746,44 @@ pub fn compile_cad2d(
             })
             .map(|h| ([h.cx, h.cy], h.r))
             .collect();
+        let active_cutouts = resolve_cutouts_for_poly(
+            poly,
+            outer_contour,
+            &hole_disks,
+            &cutout_analysis,
+            &mut diagnostics,
+        );
 
         let used_before = MAX_HATCH_LINES_TOTAL - remaining_hatch_budget;
         let hatch_res = generate_hatch_segments(
-            boundary,
+            outer_contour,
             &hole_disks,
+            &active_cutouts,
             &angles,
             spacing,
             &mut remaining_hatch_budget,
         );
+        if hatch_res.scanline_exceeded {
+            let est = hatch_res
+                .estimated_total_scanlines
+                .max(hatch_res.scanlines_checked.saturating_add(1));
+            diagnostics.push(make_diag(
+                DiagnosticCode::Clearance,
+                Severity::Error,
+                Some(poly.id.clone()),
+                &item.provenance,
+                format!(
+                    "Hatch on `{}` at spacing={spacing:.4} requires {est} scanlines across {} direction(s), exceeding the scanline budget of {MAX_HATCH_SCANLINES_COUNT}.",
+                    poly.id,
+                    angles.len()
+                ),
+                Some(est as f64),
+                Some(MAX_HATCH_SCANLINES_COUNT as f64),
+                Some(String::from(
+                    "Increase hatch spacing= so total scanlines <= 10000.",
+                )),
+            ));
+        }
         if hatch_res.exceeded {
             let total_required = used_before.saturating_add(hatch_res.required_segments);
             diagnostics.push(make_diag(

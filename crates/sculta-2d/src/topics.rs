@@ -390,12 +390,12 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "room": "min_area=NUM, max_area=NUM, target_area=NUM, x=NUM, y=NUM, w=NUM, h=NUM { ... }",
                 "corridor": "min_width=NUM, x=NUM, y=NUM, w=NUM, h=NUM { ... }",
                 "wall": "thickness=NUM, x=NUM, y=NUM, w=NUM, h=NUM",
-                "fixture": "x=NUM, y=NUM, w=NUM, h=NUM, clearance=NUM"
+                "fixture": "x=NUM, y=NUM, w=NUM, h=NUM, clearance=NUM (min gap to every parent wall and sibling fixture/wall; equal passes)"
             },
             "items": {
-                "door": "between=[a,b]|on=a, side=north|south|east|west, at=NUM, width=NUM, swing=\"in\"|\"out\"|\"in_right\"|\"out_right\"|\"none\"|\"sliding\", egress=BOOL (egress=true requires exterior on= door)",
+                "door": "between=[a,b]|on=a, side=north|south|east|west, at=NUM, width=NUM, swing=\"in\"|\"out\"|\"in_right\"|\"out_right\"|\"none\"|\"sliding\", egress=BOOL (egress=true requires exterior on= door). Flush spaces connect only through a door; swing=\"none\" is an open portal",
                 "window": "on=a, side=north|south|east|west, at=NUM, width=NUM",
-                "dim": "endpoint(s), label=STR, offset=NUM"
+                "dim": "from=PT, to=PT | a.north_wall|south_wall|east_wall|west_wall, label=STR, offset=NUM (named wall: +down/right, -up/left; omitted = outward)"
             },
             "layer_1_lints": [
                 "Non-adjacent, undersized, invalid wall port, or shared-wall on= door (UNCONNECTED)",
@@ -452,11 +452,11 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
             "default_units": "px",
             "entities": {
                 "screen": "device=\"desktop\"|\"tablet\"|\"mobile\", w=NUM, h=NUM { ... }",
-                "modal": "dismissible=BOOL, w=NUM, h=NUM { ... }",
+                "modal": "dismissible=BOOL (false removes the close X), w=NUM, h=NUM { ... }",
                 "header": "level=NUM",
-                "nav": "items=[STR,...], orientation=\"horizontal\"|\"vertical\", focus_order=NUM",
-                "form_field": "placeholder=STR, required=BOOL, focus_order=NUM",
-                "btn": "variant=STR, disabled=BOOL, focus_order=NUM",
+                "nav": "\"Heading\"?, items=[STR,...] (heading first), orientation=\"horizontal\"|\"vertical\", focus_order=NUM",
+                "form_field": "placeholder=STR, required=BOOL (inline or corner *; OVERFLOW if neither fits), focus_order=NUM",
+                "btn": "variant=\"primary\"|\"secondary\"|\"danger\", disabled=BOOL, focus_order=NUM",
                 "callout": "label=STR"
             },
             "edges": {
@@ -471,7 +471,7 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
                 "WCAG contrast (CONTRAST)"
             ],
             "layer_2_lints": [
-                "focus_order reading-order inversion (ALIGNMENT)",
+                "Duplicate focus_order, or inversion of row-first and pane-by-pane reading order (ALIGNMENT)",
                 "Adjacent interactive target gap < 8 px (NEAR_GAP)"
             ],
             "recipe": RECIPE_PACK_WIRE
@@ -599,6 +599,52 @@ mod tests {
                 assert!(out.report.is_clean(), "pack:figure recipe must be clean");
             }
         }
+    }
+
+    #[test]
+    fn plan_and_wire_topics_document_phase3_conventions_within_budget() {
+        let plan = topic_reference("pack:plan").expect("pack:plan");
+        let dim = plan["items"]["dim"].as_str().expect("dim doc");
+        assert!(dim.contains("+down/right") && dim.contains("-up/left") && dim.contains("outward"));
+        let door = plan["items"]["door"].as_str().expect("door doc");
+        assert!(door.contains("swing=\"none\" is an open portal"));
+        let fixture = plan["entities"]["fixture"].as_str().expect("fixture doc");
+        assert!(fixture.contains("parent wall") && fixture.contains("sibling"));
+
+        let wire = topic_reference("pack:wire").expect("pack:wire");
+        assert!(
+            wire["entities"]["btn"]
+                .as_str()
+                .is_some_and(|d| d.contains("danger"))
+        );
+        assert!(
+            wire["entities"]["nav"]
+                .as_str()
+                .is_some_and(|d| d.contains("heading first"))
+        );
+        assert!(
+            wire["entities"]["modal"]
+                .as_str()
+                .is_some_and(|d| d.contains("close X"))
+        );
+        assert!(
+            wire["layer_2_lints"][0]
+                .as_str()
+                .is_some_and(|d| d.contains("pane-by-pane"))
+        );
+
+        // Lazy topics stay compact (recipes excluded), and the grammar budget is unchanged.
+        for topic in [plan, wire] {
+            let mut doc = topic.clone();
+            doc.as_object_mut().expect("object").remove("recipe");
+            let tokens = count_lexical_tokens(&doc.to_string());
+            assert!(
+                tokens < 1_000,
+                "{} topic uses {tokens} tokens",
+                topic["topic"]
+            );
+        }
+        assert!(count_lexical_tokens(grammar_text()) < 250);
     }
 
     #[test]

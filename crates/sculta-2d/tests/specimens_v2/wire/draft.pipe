@@ -1,0 +1,50 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+
+workspace = screen("Desktop / Incident workspace", device="desktop", w=822, h=548) {
+    global_nav = nav(items=["Queue", "Incidents", "Approvals", "Audit"], orientation="horizontal", w=774, h=48, focus_order=1)
+    sidebar = group("Queues", w=182, h=304, pad=16) | south_of(global_nav, gap=20) | align_left(global_nav) {
+        live = btn("Active incidents", variant="secondary", disabled=false, w=144, h=48, focus_order=2)
+        stale = btn("Deferred reviews", variant="secondary", disabled=false, w=144, h=48, focus_order=3) | south_of(live, gap=12) | align_left(live)
+        archive = btn("Audit archive", variant="secondary", disabled=true, w=144, h=48, focus_order=4) | south_of(stale, gap=12) | align_left(stale)
+    }
+    results = group("Search and filters", w=294, h=304, pad=16) | east_of(sidebar, gap=16) | align_top(sidebar) {
+        query = form_field("Incident query", placeholder="Incident ID or service", required=false, w=254, h=52, focus_order=5)
+        severity = form_field("Severity", placeholder="Select impact level", required=true, w=254, h=52, focus_order=6) | south_of(query, gap=12) | align_left(query)
+        selected = header("INC-418 / Checkout", level=3, w=254, h=44) | south_of(severity, gap=16) | align_left(severity)
+        search = btn("Apply filters", variant="primary", disabled=false, w=160, h=48, focus_order=7) | south_of(selected, gap=12) | align_left(selected)
+    }
+    inspector = group("Incident inspector", w=266, h=304, pad=16) | east_of(results, gap=16) | align_top(results) {
+        owner = form_field("Responder", placeholder="Primary on-call", required=true, w=228, h=52, focus_order=8)
+        reason = form_field("Change ticket", placeholder="Paste a rollback reference or incident change ticket", required=false, w=228, h=46, focus_order=9) | south_of(owner, gap=12) | align_left(owner)
+        close_incident = btn("Close incident", variant="danger", disabled=true, w=228, h=48, focus_order=10) | south_of(reason, gap=14) | align_left(reason)
+        request = btn("Request approval", variant="primary", disabled=false, w=228, h=48, focus_order=11) | south_of(close_incident, gap=12) | align_left(close_incident)
+    }
+}
+
+approval = modal("Approval / Escalate INC-418", dismissible=true, w=332, h=272, pad=18) | east_of(workspace, gap=120) | align_y(workspace) {
+    review = header("Confirm response owner", level=2, w=294, h=48)
+    decision = form_field("Approval note", placeholder="Add decision context", required=false, w=294, h=52, focus_order=12) | south_of(review, gap=14) | align_left(review)
+    cancel = btn("Cancel approval", variant="secondary", disabled=false, w=132, h=48, focus_order=13) | south_of(decision, gap=20) | align_left(decision)
+    approve = btn("Approve action", variant="primary", disabled=false, w=150, h=48, focus_order=14) | east_of(cancel, gap=12) | align_top(cancel)
+}
+
+pager = screen("Mobile / Pager confirmation", device="mobile", w=306, h=342) | east_of(approval, gap=156) | align_top(workspace) {
+    pager_title = header("Pager sent to on-call", level=1, w=264, h=48)
+    pager_context = callout("INC-418 / Checkout", w=264, h=44) | south_of(pager_title, gap=12) | align_left(pager_title)
+    receipt = form_field("Receipt ID", placeholder="Awaiting acknowledgement", required=false, w=264, h=52, focus_order=1) | south_of(pager_context, gap=12) | align_left(pager_context)
+    # An explicit 40 px negative control for the target-size checks.
+    ack = btn("Acknowledge page", variant="primary", disabled=false, w=264, h=40, focus_order=2) | south_of(receipt, gap=14) | align_left(receipt)
+}
+
+recovery = screen("Tablet / Conflict recovery", device="tablet", w=480, h=314) | south_of(pager, gap=40) | align_left(pager) {
+    conflict = header("Conflicting approval detected", level=1, w=438, h=48)
+    record = form_field("Conflicting change", placeholder="INC-418 already has a response owner", required=false, w=438, h=52, focus_order=1) | south_of(conflict, gap=14) | align_left(conflict)
+    reload = btn("Reload decision", variant="secondary", disabled=false, w=210, h=48, focus_order=2) | south_of(record, gap=18) | align_left(record)
+    discard = btn("Discard draft", variant="danger", disabled=false, w=216, h=48, focus_order=3) | east_of(reload, gap=12) | align_top(reload)
+}
+
+flow_link(request.east -> approval.west, id="request_approval", label="Request approval", trigger="submit")
+flow_link(approval.east -> pager.west, id="notify_pager", label="Approval accepted", trigger="approve")
+flow_link(approval.east -> recovery.west, id="recover_conflict", label="Conflicting update", trigger="conflict")

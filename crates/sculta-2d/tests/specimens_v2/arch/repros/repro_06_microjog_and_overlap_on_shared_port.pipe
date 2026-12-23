@@ -1,0 +1,14 @@
+# signer.north is target of one flow and source of another: both routes overlap on the stub and
+# contain 6.5px stair-step jogs (e.g. y 818.49 -> 824.98 -> 818.49) in the draft; check segments.
+pack("arch")
+units("px")
+theme("clean-dark")
+cp = zone("Control Plane", trust="control") {
+    ota = service("OTA Controller", replicas=2, ha=true, spof=false)
+    reg = store("Signed Bundle Registry", engine="oci", encrypted=true, replicas=2, ha=true) | east_of(ota, gap=72) | align_y(ota)
+}
+hsm = zone("HSM Security Enclave", trust="hsm") | south_of(cp, gap=88) | align_left(cp) {
+    signer = service("HSM Signing Service", replicas=2, ha=true, spof=false)
+}
+flow(ota.south -> signer.north, protocol="pkcs11", encrypted=true, label="HSM sign")
+flow(signer.north -> reg.south, protocol="grpc", encrypted=true, label="signed")

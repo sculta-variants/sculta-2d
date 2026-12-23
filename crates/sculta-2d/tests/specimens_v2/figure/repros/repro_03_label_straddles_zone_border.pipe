@@ -1,0 +1,23 @@
+# Minimal reproducer for FIG-D03: edge label `ld_req` straddles `mem_commit` zone border;
+# sculta-2d --strict exits 0 (0 errors), while svg_oracle.py exits 3 (NODE_OVERLAP).
+pack("figure")
+units("px")
+theme("clean-light")
+
+exec_lanes = zone("Execution Lanes", sublabel="3 parallel asymmetric pipes") {
+    alu = box("ALU", sublabel="Int / Branch / Shift")
+    fpu = box("FPU", sublabel="FMAC / Div / SIMD") | east_of(alu, gap=72) | align_y(alu)
+    lsu = box("Load/Store", sublabel="AGU + LSQ") | east_of(fpu, gap=72) | align_y(fpu)
+}
+
+mem_commit = zone("Memory / Commit", sublabel="coherent cache & retire") | south_of(exec_lanes, gap=84) | align_left(exec_lanes) {
+    retire = box("Commit / Retire", sublabel="in-order graduation")
+    l1d = node("L1D Cache", sublabel="32 KiB 8-way VIPT") | east_of(retire, gap=120) | align_y(retire)
+}
+
+route(alu.south -> retire.north, role="flow", label="alu_done")
+route(fpu.south -> retire.north, role="flow", label="fp_done")
+route(lsu.south -> l1d.north, role="flow", label="ld_req")
+route(lsu.south -> l1d.north, role="flow", label="st_data")
+route(l1d.north -> lsu.south, role="flow", label="ld_resp")
+route(lsu.south -> retire.north, role="flow", label="mem_done")

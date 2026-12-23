@@ -1,0 +1,15 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+r = room("Studio", x=0.0, y=0.0, w=4.0, h=3.0) {
+    center_box = fixture("Table", x=1.2, y=1.0, w=1.6, h=1.0)
+}
+door(on=r, side="south", at=1.5, width=0.9, swing="out", egress=true)
+
+# Screen-axis offsets: negative toward origin (north/west), positive away (south/east).
+# North/south go outward; west/east INVERT inward into the room!
+dim(r.north_wall, label="4.00 m", offset=-0.45)
+dim(r.south_wall, label="4.00 m", offset=0.45)
+dim(r.west_wall, label="3.00 m", offset=-0.45)
+dim(r.east_wall, label="3.00 m", offset=0.45)

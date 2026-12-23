@@ -1,0 +1,6 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+primary = btn("Run action", variant="primary", disabled=false, w=136, h=48)
+secondary = btn("Run action", variant="secondary", disabled=false, w=136, h=48) | east_of(primary, gap=16) | align_top(primary)
+danger = btn("Run action", variant="danger", disabled=false, w=136, h=48) | east_of(secondary, gap=16) | align_top(secondary)

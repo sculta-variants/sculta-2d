@@ -1,0 +1,66 @@
+# ARCH specimen v2 · Multi-Plane Autonomous Fleet Control, Data & HSM Security Architecture
+pack("arch")
+units("px")
+theme("clean-dark")
+
+fleet = actor("Edge Fleet", external=true)
+ops = actor("Ops Console", external=true) | south_of(fleet, gap=96) | align_x(fleet)
+partner = actor("Partner API", external=true) | south_of(ops, gap=96) | align_x(fleet)
+
+control = zone("Control Plane", trust="control") | east_of(fleet, gap=96) | align_top(fleet) {
+    fapi = service("Fleet API", replicas=3, ha=true, spof=false)
+    ca = service("Cert Authority", sublabel="PKI / mTLS", replicas=2, ha=true, spof=false) | east_of(fapi, gap=72) | align_y(fapi)
+    ota = service("OTA Controller", replicas=2, ha=true, spof=false) | east_of(ca, gap=72) | align_y(fapi)
+    reg = store("Signed Bundle Registry", engine="oci", encrypted=true, replicas=2, ha=true) | east_of(ota, gap=72) | align_y(fapi)
+}
+
+data = zone("Regional Data Plane", trust="private") | south_of(control, gap=88) | align_left(control) {
+    ingest = group("Ingest & Scoring") {
+        gw = service("MQTT/gRPC Gateway", replicas=3, ha=true, spof=false)
+        kafka = queue("Kafka Broker", replicas=3, ha=true, protocol="kafka") | east_of(gw, gap=72) | align_y(gw)
+        scorer = service("Anomaly Scorer", replicas=2, ha=true, spof=false) | east_of(kafka, gap=72) | align_y(gw)
+    }
+    state = group("State & Ledger") | south_of(ingest, gap=64) | align_left(ingest) {
+        cmdq = queue("Command Queue", replicas=3, ha=true, protocol="amqp")
+        tsdb = store("Timeseries DB", engine="timescale", encrypted=true, replicas=3, ha=true) | east_of(cmdq, gap=72) | align_y(cmdq)
+        pg = store("Primary Postgres", engine="pg17", encrypted=true, replicas=2, ha=true) | east_of(tsdb, gap=72) | align_y(cmdq)
+    }
+}
+
+hsm = zone("HSM Security Enclave", trust="hsm") | south_of(data, gap=88) | align_left(data) {
+    signer = service("HSM Signing Service", replicas=2, ha=true, spof=false)
+    audit = store("WORM Audit Log", engine="worm-s3", encrypted=true, replicas=2, ha=true) | east_of(signer, gap=72) | align_y(signer)
+}
+
+obs = zone("Observability", trust="ops") | east_of(hsm, gap=88) | align_top(hsm) {
+    otel = service("OTel Collector", replicas=2, ha=true, spof=false)
+    mtsdb = store("Metrics TSDB", engine="mimir", encrypted=true, replicas=3, ha=true) | east_of(otel, gap=72) | align_y(otel)
+}
+
+dr = zone("DR Standby VPC", trust="private-dr") | east_of(obs, gap=88) | align_top(obs) {
+    replica = store("Replica Postgres", engine="pg17", encrypted=true, replicas=2, ha=true)
+    standby = service("Standby API", replicas=2, ha=true, spof=false) | east_of(replica, gap=72) | align_y(replica)
+}
+
+flow(fleet.east -> gw.west, protocol="mqtt", encrypted=true, label="TLS 1.3")
+flow(ops.east -> fapi.west, protocol="https", encrypted=true, label="TLS 1.3")
+flow(partner.east -> fapi.south, protocol="https", encrypted=true, label="mTLS")
+flow(fapi.east -> ca.west, protocol="grpc", encrypted=true, label="mTLS")
+flow(ca.east -> ota.west, protocol="grpc", encrypted=true, label="mTLS")
+flow(ota.east -> reg.west, protocol="grpc", encrypted=true, label="mTLS")
+flow(fapi.south -> cmdq.north, protocol="amqp", encrypted=true, label="mTLS")
+flow(fapi.south -> gw.north, protocol="grpc", encrypted=true, label="TLS 1.3")
+flow(gw.east -> kafka.west, protocol="kafka", encrypted=true, label="mTLS")
+flow(kafka.east -> scorer.west, protocol="kafka", encrypted=true, label="mTLS")
+flow(scorer.north -> fapi.south, protocol="grpc", encrypted=true, label="alerts")
+flow(scorer.south -> tsdb.north, protocol="sql", encrypted=true, label="write")
+flow(cmdq.west -> gw.south, protocol="amqp", encrypted=true, label="downlink")
+flow(tsdb.east -> pg.west, protocol="sql", encrypted=true, label="CDC")
+flow(ota.south -> signer.north, protocol="pkcs11", encrypted=true, label="HSM sign")
+flow(signer.east -> audit.west, protocol="https", encrypted=true, label="WORM audit")
+flow(signer.north -> reg.south, protocol="grpc", encrypted=true, label="signed")
+flow(otel.east -> mtsdb.west, protocol="prom", encrypted=true, label="OTLP")
+flow(gw.south -> otel.north, protocol="otlp", encrypted=true, label="OTLP")
+flow(pg.south -> replica.north, protocol="wal", encrypted=true, label="WAL")
+flow(standby.north -> fapi.east, protocol="https", encrypted=true, label="failover")
+flow(ca.south -> signer.east, protocol="pkcs11", encrypted=true, label="CSR sign")

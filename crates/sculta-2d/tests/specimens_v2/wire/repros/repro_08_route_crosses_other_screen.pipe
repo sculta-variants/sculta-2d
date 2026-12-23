@@ -1,0 +1,7 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+source = screen("Source", device="mobile", w=180, h=180)
+unrelated = screen("Unrelated", device="mobile", w=180, h=180) | east_of(source, gap=54) | align_top(source)
+target = screen("Target", device="mobile", w=180, h=180) | east_of(unrelated, gap=54) | align_top(unrelated)
+flow_link(source.east -> target.west, id="skip_unrelated", label="Notify target")

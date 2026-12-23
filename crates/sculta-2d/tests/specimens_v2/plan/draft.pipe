@@ -1,0 +1,85 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+# Asymmetric L-Shaped Courtyard Maker Loft / Studio Residence
+# Stepped outer envelope wrapping a recessed 5.0 x 4.2 m SW Entry Courtyard
+
+alcove = room("Tool / Darkroom Alcove", x=0.0, y=0.0, w=2.6, h=2.8, min_area=6.0, target_area=7.28) {
+    dark_bench = fixture("Darkroom Bench", x=0.15, y=0.15, w=2.3, h=0.65, clearance=0.4)
+    rack = fixture("Tool Rack", x=0.15, y=1.85, w=0.55, h=0.8, clearance=0.35)
+}
+
+maker = room("Maker Studio", w=5.0, h=4.6, min_area=20.0, target_area=23.0) | east_of(alcove, flush=true) | align_top(alcove) {
+    bench_n = fixture("L-Bench N", x=0.4, y=0.2, w=3.2, h=0.75, clearance=0.4)
+    bench_e = fixture("L-Bench E", x=3.85, y=0.95, w=0.85, h=2.6, clearance=0.4)
+    cnc = fixture("CNC Table", x=1.2, y=1.8, w=1.6, h=1.0, clearance=0.5)
+    tool_island = fixture("Tool Island", x=1.4, y=3.3, w=1.4, h=0.65, clearance=0.4)
+}
+
+# Flush 90-degree L-corridors: Entry Foyer (E-W) meets Gallery Hall (N-S)
+gallery = corridor("Gallery Hall", w=1.4, h=6.0, min_width=1.0) | east_of(maker, flush=true) | align_top(maker)
+foyer = corridor("Entry Foyer", w=5.0, h=1.4, min_width=1.0) | south_of(maker, flush=true) | align_left(maker)
+
+# East wing: Primary Bedroom -> Walk-In Closet -> En-Suite Bath (chained egress)
+bedroom = room("Primary Bedroom", w=5.0, h=3.6, min_area=15.0, target_area=18.0) | east_of(gallery, flush=true) | align_top(gallery) {
+    bed = fixture("Queen Bed", x=2.6, y=0.35, w=1.7, h=2.1, clearance=0.5)
+    desk = fixture("Desk", x=0.35, y=0.3, w=1.4, h=0.6, clearance=0.4)
+}
+
+closet = room("Walk-In Closet", w=2.2, h=2.4, min_area=4.5, target_area=5.28) | south_of(bedroom, flush=true) | align_left(bedroom) {
+    wardrobe = fixture("Wardrobe S", x=0.15, y=1.75, w=1.9, h=0.5, clearance=0.35)
+}
+
+bath = room("En-Suite Bath", w=2.8, h=2.4, min_area=5.5, target_area=6.72) | east_of(closet, flush=true) | align_top(closet) {
+    vanity = fixture("Vanity", x=1.65, y=0.2, w=1.0, h=0.55, clearance=0.4)
+    shower = fixture("Shower", x=1.7, y=1.15, w=0.95, h=1.1, clearance=0.35)
+}
+
+# South-east wing wrapping the recessed courtyard (x=2.6..7.6, y=6.0..10.2)
+living = room("Living Room", w=4.0, h=4.2, min_area=14.0, target_area=16.8) | south_of(gallery, flush=true) | align_left(gallery) {
+    sofa = fixture("Sofa", x=2.45, y=1.45, w=0.95, h=2.15, clearance=0.45)
+    coffee = fixture("Coffee Table", x=1.45, y=1.95, w=0.65, h=1.15, clearance=0.4)
+}
+
+kitchen = room("Open Kitchen / Dining", w=4.6, h=3.6, min_area=14.0, target_area=16.56) | east_of(living, flush=true) | align_top(living) {
+    counter_n = fixture("Counter", x=0.6, y=0.15, w=3.0, h=0.55, clearance=0.4)
+    island = fixture("Kitchen Island", x=1.15, y=1.25, w=1.55, h=0.85, clearance=0.5)
+    dining = fixture("Dining Table", x=3.15, y=1.3, w=1.1, h=1.8, clearance=0.5)
+}
+
+# Two staggered exterior egress=true doors (one off the recessed courtyard)
+door(on=foyer, side="south", at=1.2, width=0.95, swing="out", egress=true)
+door(on=gallery, side="north", at=0.22, width=0.92, swing="out", egress=true)
+
+# Mixed door mechanics & corner-adjacent / tight-clearance interior doors
+door(between=[foyer, maker], side="north", at=0.35, width=0.92, swing="in_right", egress=false)
+door(between=[maker, alcove], side="west", at=0.25, width=0.86, swing="sliding", egress=false)
+door(between=[gallery, bedroom], side="east", at=2.5, width=0.92, swing="in_right", egress=false)
+door(between=[bedroom, closet], side="south", at=0.65, width=0.86, swing="sliding", egress=false)
+door(between=[closet, bath], side="east", at=0.55, width=0.84, swing="in", egress=false)
+door(between=[gallery, living], side="south", at=0.22, width=0.96, swing="in", egress=false)
+door(between=[living, kitchen], side="east", at=0.95, width=1.05, swing="in_right", egress=false)
+
+# Windows (including courtyard-facing walls)
+window(on=living, side="west", at=0.8, width=2.4)
+window(on=foyer, side="south", at=2.8, width=1.4)
+window(on=maker, side="north", at=1.1, width=2.0)
+window(on=bedroom, side="north", at=1.6, width=1.8)
+window(on=kitchen, side="south", at=1.4, width=2.0)
+window(on=kitchen, side="east", at=1.0, width=1.4)
+
+# Exterior dimension strings (both horizontal AND vertical around stepped perimeter)
+dim(alcove.north_wall, label="2.60 m", offset=-0.45)
+dim(maker.north_wall, label="5.00 m", offset=-0.45)
+dim(bedroom.north_wall, label="5.00 m", offset=-0.45)
+dim(foyer.south_wall, label="5.00 m", offset=0.45)
+dim(living.south_wall, label="4.00 m", offset=0.45)
+dim(kitchen.south_wall, label="4.60 m", offset=0.45)
+
+dim(alcove.west_wall, label="2.80 m", offset=-0.45)
+dim(foyer.west_wall, label="1.40 m", offset=-0.45)
+dim(living.west_wall, label="4.20 m", offset=-0.45)
+dim(bedroom.east_wall, label="3.60 m", offset=0.45)
+dim(bath.east_wall, label="2.40 m", offset=0.45)
+dim(kitchen.east_wall, label="3.60 m", offset=0.45)

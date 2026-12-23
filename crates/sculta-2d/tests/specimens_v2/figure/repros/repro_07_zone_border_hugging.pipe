@@ -1,0 +1,18 @@
+# Minimal reproducer for FIG-D07: cross-zone route hugs zone borders within 2-3px
+pack("figure")
+units("px")
+theme("clean-light")
+
+front_end = zone("Front-End", sublabel="in-order") {
+    fetch = node("Fetch")
+    decode = box("Decode") | east_of(fetch, gap=72) | align_y(fetch)
+    rename = box("Rename") | east_of(decode, gap=72) | align_y(decode)
+}
+
+ooo_core = zone("OoO Core", sublabel="window") | south_of(front_end, gap=76) | align_left(front_end) {
+    iq = box("Issue Queue")
+    rob = box("Reorder Buffer") | east_of(iq, gap=80) | align_y(iq)
+}
+
+route(rename.south -> iq.north, role="flow", label="dispatch")
+route(rename.south -> rob.north, role="flow", label="rob_alloc")

@@ -1,0 +1,10 @@
+# Minimal reproducer for FIG-D08: parallel bus merges stubs & arrowheads across mixed roles
+pack("figure")
+units("px")
+theme("clean-light")
+
+decode = box("Decode", sublabel="4-wide x86->uop")
+rename = box("Rename", sublabel="RAT + Free List") | east_of(decode, gap=72) | align_y(decode)
+
+arrow(decode.east -> rename.west, role="flow", label="uops[4]")
+arrow(decode.east -> rename.west, role="assoc", label="br_meta")

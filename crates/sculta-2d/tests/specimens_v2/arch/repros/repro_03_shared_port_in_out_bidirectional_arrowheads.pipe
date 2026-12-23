@@ -1,0 +1,14 @@
+# Two flows touching the same port in opposite directions render two-headed arrows on a
+# unidirectional flow; lint is silent (no bidirectional hint, no shared-port warning).
+pack("arch")
+units("px")
+theme("clean-dark")
+cp = zone("Control Plane", trust="control") {
+    fapi = service("Fleet API", replicas=3, ha=true, spof=false)
+    ca = service("Cert Authority", replicas=2, ha=true, spof=false) | east_of(fapi, gap=72) | align_y(fapi)
+}
+dr = zone("DR VPC", trust="private-dr") | south_of(cp, gap=72) | align_left(cp) {
+    standby = service("Standby API", replicas=2, ha=true, spof=false)
+}
+flow(fapi.east -> ca.west, protocol="grpc", encrypted=true, label="mTLS")
+flow(standby.north -> fapi.east, protocol="https", encrypted=true, label="failover")

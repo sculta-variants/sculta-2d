@@ -10,7 +10,7 @@ Stage 2 module of [`sculta-variants`](https://github.com/sculta-variants/sculta-
 
 ## Verification & Gate 2 Systems Status
 
-- **Workspace gates:** `339/339` default, `316/316` `--no-default-features`, and `9/9` `--release` tests passing; `WASM_TREE_CLEAN` (`wasm32-unknown-unknown --no-default-features`); automated 6-asset `Sculta-2D -> Sculta-Doc` `check-handoff` CI gate.
+- **Workspace gates:** `407/407` default, `384/384` `--no-default-features`, and `407/407` `--release` tests passing; `WASM_TREE_CLEAN` (`wasm32-unknown-unknown --no-default-features`); automated 6-asset `Sculta-2D -> Sculta-Doc` `check-handoff` CI gate.
 - **Gate 2 Systems Benchmark (`PASS`):** `25/25` independent `usvg`/`resvg 0.51.0` SVG oracle passes (`25/25` `data-*`-stripped parity), `4/4` `ezdxf 1.4.4` DXF oracle passes, `25/25` `.sculta-meta.json` sidecars, `0.0%` structural defects, and `6.10 ms` warm `p50` (`25.34 ms` `p95`, `15.32 ms` cold `p50`). Live multi-provider Gate 2 agent panel is **`PENDING — Quota-Gated`** ([`sculta-bench/GATE2_CERTIFICATION.md`](https://github.com/sculta-variants/sculta-bench/blob/main/GATE2_CERTIFICATION.md)).
 
 ## Quickstart (CLI & MCP)

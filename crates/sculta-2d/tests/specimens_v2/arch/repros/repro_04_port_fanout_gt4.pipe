@@ -1,0 +1,19 @@
+# One service with 6 outgoing flows on one port (south) and 6 on another: does PORT FAN-OUT > 4 fire?
+pack("arch")
+units("px")
+theme("clean-dark")
+z = zone("Core", trust="private") {
+    hub = service("Hub", replicas=2, ha=true, spof=false)
+    a = service("A", replicas=2, ha=true, spof=false) | south_of(hub, gap=96) | align_x(hub)
+    b = service("B", replicas=2, ha=true, spof=false) | east_of(a, gap=48) | align_y(a)
+    c = service("C", replicas=2, ha=true, spof=false) | east_of(b, gap=48) | align_y(a)
+    d = service("D", replicas=2, ha=true, spof=false) | west_of(a, gap=48) | align_y(a)
+    e = service("E", replicas=2, ha=true, spof=false) | west_of(d, gap=48) | align_y(a)
+    f = service("F", replicas=2, ha=true, spof=false) | east_of(c, gap=48) | align_y(a)
+}
+flow(hub.south -> a.north, protocol="grpc", encrypted=true, label="1")
+flow(hub.south -> b.north, protocol="grpc", encrypted=true, label="2")
+flow(hub.south -> c.north, protocol="grpc", encrypted=true, label="3")
+flow(hub.south -> d.north, protocol="grpc", encrypted=true, label="4")
+flow(hub.south -> e.north, protocol="grpc", encrypted=true, label="5")
+flow(hub.south -> f.north, protocol="grpc", encrypted=true, label="6")

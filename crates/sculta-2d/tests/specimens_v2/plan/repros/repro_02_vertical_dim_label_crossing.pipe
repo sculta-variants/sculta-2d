@@ -1,0 +1,11 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+r = room("Studio", x=0.0, y=0.0, w=4.0, h=3.0)
+door(on=r, side="south", at=1.5, width=0.9, swing="out", egress=true)
+
+# Omitted offset uses wall_segment_for_side() outward defaults, yet vertical label stays
+# horizontal (rotation_deg=0.0) and crosses its own dimension line.
+dim(r.west_wall, label="3.00 m")
+dim(r.east_wall, label="3.00 m")

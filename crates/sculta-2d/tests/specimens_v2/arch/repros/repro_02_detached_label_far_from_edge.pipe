@@ -1,0 +1,17 @@
+# Edge routed around the outside of zones; its label is parked in empty canvas (or in an unrelated
+# zone) far from any segment of that edge. Expect: label adjacent to own route.
+pack("arch")
+units("px")
+theme("clean-dark")
+cp = zone("Control Plane", trust="control") {
+    fapi = service("Fleet API", replicas=3, ha=true, spof=false)
+    ca = service("Cert Authority", replicas=2, ha=true, spof=false) | east_of(fapi, gap=72) | align_y(fapi)
+}
+dp = zone("Data Plane", trust="private") | south_of(cp, gap=88) | align_left(cp) {
+    scorer = service("Anomaly Scorer", replicas=2, ha=true, spof=false)
+}
+dr = zone("DR VPC", trust="private-dr") | east_of(dp, gap=88) | align_top(dp) {
+    standby = service("Standby API", replicas=2, ha=true, spof=false)
+}
+flow(standby.north -> fapi.east, protocol="https", encrypted=true, label="failover")
+flow(scorer.north -> fapi.south, protocol="grpc", encrypted=true, label="alerts")

@@ -10,16 +10,19 @@
 //! facing ports (`gap <= 8.0`) intentionally collapse onto a shared direct span to avoid
 //! 180-degree zero-width reversal spurs.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
+use sculta_core::lint::Rect2D;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    EPS, EdgeRouter, MIN_WRAP_DETOUR, Obstacle, OrthogonalStubRouter, PortSide, RouteConfig,
-    RouteRequest, RoutedEdge, classify_side, count_bends, count_crossings, facing_stub_len, hypot,
-    is_finite_point, midpoint_label_anchor, points_close, sanitize_non_negative, sanitize_point,
-    segments_properly_cross, simplify_orthogonal,
+    EPS, EdgeRouter, FrameClass, MIN_WRAP_DETOUR, Obstacle, OrthogonalStubRouter, PortSide,
+    RouteConfig, RouteFrame, RouteRequest, RoutedEdge, classify_side, count_bends, count_crossings,
+    facing_stub_len, frame_proximity, hypot, is_finite_point, midpoint_label_anchor, points_close,
+    sanitize_non_negative, sanitize_point, segments_properly_cross, shared_rail,
+    simplify_orthogonal,
 };
 
 /// Maximum number of Hanan grid coordinates retained per axis.
@@ -75,6 +78,21 @@ impl EdgeRouter for HananAStarRouter {
         requests: &[RouteRequest],
         cfg: &RouteConfig,
     ) -> Vec<RoutedEdge> {
+        self.route_all_constrained(obstacles, requests, cfg, &[])
+    }
+}
+
+impl HananAStarRouter {
+    /// Route a batch on one shared grid, enforcing per-edge container access and
+    /// pricing projected parallel runs along the painted frame perimeter.
+    #[must_use]
+    pub fn route_all_constrained(
+        &self,
+        obstacles: &[Obstacle],
+        requests: &[RouteRequest],
+        cfg: &RouteConfig,
+        frames: &[RouteFrame<'_>],
+    ) -> Vec<RoutedEdge> {
         if requests.is_empty() {
             return Vec::new();
         }
@@ -89,10 +107,24 @@ impl EdgeRouter for HananAStarRouter {
         let max_expansions = self.config.max_expansions;
 
         let indexed_obs = index_obstacles(obstacles, clearance);
-        let prepared = prepare_requests(requests, &indexed_obs, clearance, stub_len, bus_spacing);
+        let prepared = prepare_requests(
+            requests,
+            &indexed_obs,
+            clearance,
+            stub_len,
+            bus_spacing,
+            frames,
+        );
 
         // Build deterministic Hanan/visibility grid capped at <= 160 coords per axis.
-        let grid = build_hanan_grid(&indexed_obs, &prepared, clearance, stub_len, bus_spacing);
+        let grid = build_hanan_grid(
+            &indexed_obs,
+            &prepared,
+            clearance,
+            stub_len,
+            bus_spacing,
+            frames,
+        );
         let obs_map = build_obstacle_occupancy(&grid, &indexed_obs);
         let mut penalties = DynamicPenaltyMap::new(grid.nx(), grid.ny());
         let mut scratch = AStarScratch::new(grid.nx(), grid.ny());
@@ -139,6 +171,11 @@ impl EdgeRouter for HananAStarRouter {
             let req = &requests[idx];
             let prep = &prepared[idx];
 
+            let active = active_obstacles(&indexed_obs, req, frames, clearance);
+            // Keep the global occupancy fast path for diagrams without forbidden screens.
+            let restricted = (active.len() != indexed_obs.len())
+                .then(|| build_obstacle_occupancy(&grid, &active));
+            let frame_costs = FrameCosts::new(frames, req, clearance);
             let poly = if !req.prefer_orthogonal {
                 simplify_orthogonal(&[prep.p_src, prep.p_dst])
             } else if points_close(prep.p_src, prep.p_dst) {
@@ -147,9 +184,10 @@ impl EdgeRouter for HananAStarRouter {
                 let ctx = AStarContext {
                     req,
                     prep,
-                    obstacles: &indexed_obs,
+                    obstacles: &active,
+                    frame_costs: &frame_costs,
                     grid: &grid,
-                    obs_map: &obs_map,
+                    obs_map: restricted.as_ref().unwrap_or(&obs_map),
                     penalties: &penalties,
                     weights: &weights,
                 };
@@ -162,6 +200,11 @@ impl EdgeRouter for HananAStarRouter {
             };
 
             let poly = ensure_valid_polyline(poly, req, prep, &fallback_router, cfg);
+            let poly = if req.prefer_orthogonal && !prep.has_s_fan && !prep.has_t_fan {
+                simplify_steps(poly, prep, &active, &frame_costs, &polylines, bend_penalty)
+            } else {
+                poly
+            };
             penalties.record_polyline(&grid, &poly, bus_spacing, &weights);
             polylines[idx] = poly;
         }
@@ -174,7 +217,8 @@ impl EdgeRouter for HananAStarRouter {
             .map(|(idx, req)| {
                 let points = &polylines[idx];
                 let bends = count_bends(points);
-                let label_anchor = select_label_anchor(idx, &polylines, &indexed_obs);
+                let active = active_obstacles(&indexed_obs, req, frames, clearance);
+                let label_anchor = select_label_anchor(idx, &polylines, &active);
                 RoutedEdge {
                     id: req.id.clone(),
                     points: points.clone(),
@@ -188,6 +232,7 @@ impl EdgeRouter for HananAStarRouter {
 }
 
 /// Pre-indexed obstacle with raw and clearance-inflated axis-aligned rectangles.
+#[derive(Clone)]
 struct IndexedObstacle<'a> {
     id: &'a str,
     raw: [f64; 4],
@@ -218,6 +263,75 @@ fn index_obstacles<'a>(obstacles: &'a [Obstacle], clearance: f64) -> Vec<Indexed
         });
     }
     out
+}
+
+fn active_obstacles<'a>(
+    global: &'a [IndexedObstacle<'a>],
+    req: &RouteRequest,
+    frames: &'a [RouteFrame<'a>],
+    pad: f64,
+) -> Cow<'a, [IndexedObstacle<'a>]> {
+    let mut result = Cow::Borrowed(global);
+    for frame in frames {
+        if frame.class == FrameClass::Solid
+            && !frame.permits(&req.source.node_id, &req.target.node_id)
+        {
+            let r = frame.rect;
+            result.to_mut().push(IndexedObstacle {
+                id: frame.id,
+                raw: [r.x0, r.y0, r.x1, r.y1],
+                inflated: [r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad],
+                pad,
+            });
+        }
+    }
+    result
+}
+
+struct FrameCosts {
+    frames: Vec<(Rect2D, bool)>,
+    band: f64,
+}
+
+impl FrameCosts {
+    fn new(frames: &[RouteFrame<'_>], req: &RouteRequest, clearance: f64) -> Self {
+        let frames = frames
+            .iter()
+            .map(|f| {
+                (
+                    f.rect,
+                    f.class == FrameClass::Permeable
+                        && !f.permits(&req.source.node_id, &req.target.node_id),
+                )
+            })
+            .collect();
+        Self {
+            frames,
+            band: clearance.max(1.0),
+        }
+    }
+
+    // Charge only the finite projected overlap. This remains additive even on a
+    // dense grid where a single painted segment spans many small A* steps.
+    fn cost(&self, a: [f64; 2], b: [f64; 2]) -> f64 {
+        let mut cost = 0.0;
+        for &(rect, unrelated) in &self.frames {
+            let (length, gap) = frame_proximity(a, b, rect);
+            if gap < self.band {
+                cost += length * 4.0 * (1.0 - gap / self.band);
+            }
+            if unrelated
+                && ortho_segment_intersects_rect_interior(
+                    a,
+                    b,
+                    [rect.x0, rect.y0, rect.x1, rect.y1],
+                )
+            {
+                cost += length * 1.5;
+            }
+        }
+        cost
+    }
 }
 
 /// Preprocessed per-request geometry including stub clamping and parallel bus fan-out lanes.
@@ -256,10 +370,57 @@ fn prepare_requests(
     clearance: f64,
     stub_len: f64,
     bus_spacing: f64,
+    frames: &[RouteFrame<'_>],
 ) -> Vec<PreparedRequest> {
+    // Group by unordered node pair `(min_id, max_id)` to detect parallel buses.
+    let mut pair_groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    // A logical port can already have physically separated face slots.
+    // Reserve pre-fans only for a repeated pair of actual terminal points.
+    type Terminal<'a> = (&'a str, &'a str, [i64; 2]);
+    let mut port_groups: BTreeMap<Terminal<'_>, Vec<usize>> = BTreeMap::new();
+    type PortPairKey<'a> = (Terminal<'a>, Terminal<'a>);
+    let mut port_pair_groups: BTreeMap<PortPairKey<'_>, Vec<usize>> = BTreeMap::new();
+
+    for (idx, req) in requests.iter().enumerate() {
+        if !req.prefer_orthogonal {
+            continue;
+        }
+        let a = req.source.node_id.as_str();
+        let b = req.target.node_id.as_str();
+        let node_pair = if a <= b { (a, b) } else { (b, a) };
+        pair_groups.entry(node_pair).or_default().push(idx);
+
+        let sp = (
+            a,
+            req.source.port_name.as_str(),
+            req.source.point.map(quantize_signed),
+        );
+        let tp = (
+            b,
+            req.target.port_name.as_str(),
+            req.target.point.map(quantize_signed),
+        );
+        port_groups.entry(sp).or_default().push(idx);
+        if sp != tp {
+            port_groups.entry(tp).or_default().push(idx);
+        }
+
+        let pp_key = if sp <= tp { (sp, tp) } else { (tp, sp) };
+        port_pair_groups.entry(pp_key).or_default().push(idx);
+    }
+
+    // Three or more slots need an extra normal rail for the interior
+    // lanes. Their tangential separation is already provided at the face.
+    let mut slots = BTreeMap::new();
+    for &(node, port, _) in port_groups.keys() {
+        *slots.entry((node, port)).or_insert(0usize) += 1;
+    }
+
     let mut prepared: Vec<PreparedRequest> = requests
         .iter()
         .map(|req| {
+            let active = active_obstacles(obstacles, req, frames, clearance);
+            let obstacles = active.as_ref();
             let p_src = sanitize_point(req.source.point);
             let p_dst = sanitize_point(req.target.point);
             let s_side = classify_side(req.source.normal);
@@ -275,10 +436,37 @@ fn prepare_requests(
                 side: t_side,
                 node_id: &req.target.node_id,
             };
+            // End the mandatory normal stub at the inner offset rail when
+            // padding would otherwise force a turn right beside a frame.
+            let stub_limit = |end: StubEndpoint<'_>| {
+                let mut limit = stub_len;
+                if slots
+                    .get(&(end.node_id, end.side.as_str()))
+                    .is_some_and(|&n| n >= 3)
+                {
+                    limit = limit.min(clearance.max(10.0));
+                }
+                for f in frames
+                    .iter()
+                    .filter(|f| f.descendants.contains(end.node_id))
+                {
+                    let d = match end.side {
+                        PortSide::East => f.rect.x1 - end.pt[0],
+                        PortSide::West => end.pt[0] - f.rect.x0,
+                        PortSide::North => end.pt[1] - f.rect.y0,
+                        PortSide::South => f.rect.y1 - end.pt[1],
+                        PortSide::Center => continue,
+                    };
+                    if d - clearance >= clearance.max(8.0) - EPS {
+                        limit = limit.min(d - clearance);
+                    }
+                }
+                limit
+            };
             let (s_eff, s_flush_blocked) =
-                compute_clamped_stub(src_end, dst_end, obstacles, stub_len);
+                compute_clamped_stub(src_end, dst_end, obstacles, stub_limit(src_end));
             let (t_eff, t_flush_blocked) =
-                compute_clamped_stub(dst_end, src_end, obstacles, stub_len);
+                compute_clamped_stub(dst_end, src_end, obstacles, stub_limit(dst_end));
 
             let s_normal = s_side.outward_normal();
             let t_normal = t_side.outward_normal();
@@ -301,6 +489,30 @@ fn prepare_requests(
 
             let manhattan = (p_dst[0] - p_src[0]).abs() + (p_dst[1] - p_src[1]).abs();
 
+            // Reserve a small set of progressively deeper turn rails for
+            // distributed ports. They are optional highways, never forced jogs.
+            let mut bus_rail_x = Vec::new();
+            let mut bus_rail_y = Vec::new();
+            for (end, branch) in [(src_end, s_stub), (dst_end, t_stub)] {
+                let count = slots
+                    .get(&(end.node_id, end.side.as_str()))
+                    .copied()
+                    .unwrap_or(1);
+                let [dx, dy] = end.side.outward_normal();
+                if count < 3 {
+                    continue;
+                }
+                for lane in 1..count.min(5) {
+                    let offset = lane as f64 * bus_spacing * 0.5;
+                    if dx != 0.0 {
+                        bus_rail_x.push(branch[0] + dx * offset);
+                    }
+                    if dy != 0.0 {
+                        bus_rail_y.push(branch[1] + dy * offset);
+                    }
+                }
+            }
+
             PreparedRequest {
                 p_src,
                 p_dst,
@@ -315,42 +527,14 @@ fn prepare_requests(
                 port_flush_blocked: s_flush_blocked || t_flush_blocked,
                 is_same_pair_bus: false,
                 bus_abs_lane_q: 0,
-                bus_rail_x: Vec::new(),
-                bus_rail_y: Vec::new(),
+                bus_rail_x,
+                bus_rail_y,
                 fan_rail_x: Vec::new(),
                 fan_rail_y: Vec::new(),
                 manhattan_q: quantize_cost(manhattan),
             }
         })
         .collect();
-
-    // 1. Group by unordered node pair `(min_id, max_id)` to detect parallel buses.
-    let mut pair_groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
-    // 2. Group by shared exact port `(node_id, port_name)` for fan-out / fan-in rail seeding.
-    let mut port_groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
-    // 3. Group by exact unordered port-anchor pair for symmetric lane fan-out.
-    type PortPairKey<'a> = ((&'a str, &'a str), (&'a str, &'a str));
-    let mut port_pair_groups: BTreeMap<PortPairKey<'_>, Vec<usize>> = BTreeMap::new();
-
-    for (idx, req) in requests.iter().enumerate() {
-        if !req.prefer_orthogonal {
-            continue;
-        }
-        let a = req.source.node_id.as_str();
-        let b = req.target.node_id.as_str();
-        let node_pair = if a <= b { (a, b) } else { (b, a) };
-        pair_groups.entry(node_pair).or_default().push(idx);
-
-        let sp = (req.source.node_id.as_str(), req.source.port_name.as_str());
-        let tp = (req.target.node_id.as_str(), req.target.port_name.as_str());
-        port_groups.entry(sp).or_default().push(idx);
-        if sp != tp {
-            port_groups.entry(tp).or_default().push(idx);
-        }
-
-        let pp_key = if sp <= tp { (sp, tp) } else { (tp, sp) };
-        port_pair_groups.entry(pp_key).or_default().push(idx);
-    }
 
     for group in pair_groups.values() {
         if group.len() >= 2 {
@@ -365,7 +549,7 @@ fn prepare_requests(
     }
 
     // Seed parallel corridor rails for shared ports (fan-out / fan-in).
-    for (&(node_id, port_name), indices) in &port_groups {
+    for (&(node_id, port_name, _), indices) in &port_groups {
         if indices.len() < 2 {
             continue;
         }
@@ -432,7 +616,7 @@ fn prepare_requests(
             // Canonicalize orientation so bidirectional parallel edges (A->B and B->A)
             // measure `offset` along the same global coordinate direction.
             let sp = (req.source.node_id.as_str(), req.source.port_name.as_str());
-            let is_canonical = sp == pp_key.0;
+            let is_canonical = sp == (pp_key.0.0, pp_key.0.1);
 
             let s_perp = perp_unit_vector(p.s_side);
             let t_perp = perp_unit_vector(p.t_side);
@@ -498,6 +682,8 @@ fn prepare_requests(
                 || points_close(cand_s_fan, cand_t_fan);
 
             if !facing_too_close {
+                let active = active_obstacles(obstacles, req, frames, clearance);
+                let obstacles = active.as_ref();
                 // Only apply pre-A* fan-out jog if the jog segment stays free of obstacle raw
                 // rects and free of unrelated obstacle inflated rects.
                 let s_jog_ok = s_off.abs() > EPS
@@ -932,6 +1118,7 @@ fn build_hanan_grid(
     clearance: f64,
     stub_len: f64,
     bus_spacing: f64,
+    frames: &[RouteFrame<'_>],
 ) -> HananGrid {
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -998,6 +1185,18 @@ fn build_hanan_grid(
             bus_x.push(obs.inflated[2] + bus_spacing);
             bus_y.push(obs.inflated[1] - bus_spacing);
             bus_y.push(obs.inflated[3] + bus_spacing);
+        }
+    }
+
+    // Admit offset rails on both sides through the existing bounded highway tier.
+    for frame in frames {
+        let r = frame.rect;
+        for offset in [-clearance.max(1.0), clearance.max(1.0)] {
+            for (x, y) in [(r.x0, r.y0), (r.x1, r.y1)] {
+                update_bounds(x + offset, y + offset);
+                bus_x.push(x + offset);
+                bus_y.push(y + offset);
+            }
         }
     }
 
@@ -2252,6 +2451,7 @@ impl AStarScratch {
 
 /// Immutable borrowed context shared across A* passes for a single edge.
 struct AStarContext<'a> {
+    frame_costs: &'a FrameCosts,
     req: &'a RouteRequest,
     prep: &'a PreparedRequest,
     obstacles: &'a [IndexedObstacle<'a>],
@@ -2991,6 +3191,12 @@ fn run_astar(
                     ));
                 }
 
+                if !ctx.frame_costs.frames.is_empty() {
+                    accum_cost = accum_cost.saturating_add(quantize_cost(ctx.frame_costs.cost(
+                        [grid.xs[cx], grid.ys[cy]],
+                        [grid.xs[next_cx], grid.ys[next_cy]],
+                    )));
+                }
                 accum_cost = accum_cost
                     .saturating_add(edge_len_q)
                     .saturating_add(dyn_extra)
@@ -3064,6 +3270,106 @@ fn run_astar(
     }
 
     AStarOutcome::Unreachable
+}
+
+// Move a short interior stair to either adjacent bend. Compare the resulting
+// simplified polyline, since coalescing a rail can create a new proper crossing.
+fn simplify_steps(
+    mut path: Vec<[f64; 2]>,
+    prep: &PreparedRequest,
+    obstacles: &[IndexedObstacle<'_>],
+    frames: &FrameCosts,
+    routed: &[Vec<[f64; 2]>],
+    bend: f64,
+) -> Vec<[f64; 2]> {
+    let length = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs();
+    let cost = |pts: &[[f64; 2]]| {
+        pts.windows(2)
+            .map(|w| length(w[0], w[1]) + frames.cost(w[0], w[1]))
+            .sum::<f64>()
+            + bend * pts.len().saturating_sub(2) as f64
+    };
+    let clearance = |pts: &[[f64; 2]], obs: &IndexedObstacle<'_>| {
+        let [x0, y0, x1, y1] = obs.raw;
+        pts.windows(2)
+            .map(|w| {
+                let [a, b] = [w[0], w[1]];
+                let dx = (x0 - a[0].max(b[0])).max(a[0].min(b[0]) - x1).max(0.0);
+                let dy = (y0 - a[1].max(b[1])).max(a[1].min(b[1]) - y1).max(0.0);
+                dx.max(dy)
+            })
+            .fold(obs.pad, f64::min)
+    };
+    let frame_gap = |pts: &[[f64; 2]], rect: Rect2D| {
+        pts.windows(2)
+            .map(|w| frame_proximity(w[0], w[1], rect))
+            .filter(|&(length, _)| length > EPS)
+            .map(|(_, gap)| gap)
+            .fold(frames.band, f64::min)
+    };
+    // Bound both the number of candidate moves and the length of each validation.
+    if path.len() < 4 || path.len() > 64 {
+        return path;
+    }
+    for _ in 0..4 {
+        let mut best = None;
+        let mut best_cost = cost(&path);
+        for (i, w) in path
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| length(w[1], w[2]) <= 10.0)
+            .take(8)
+        {
+            for corner in [[w[0][0], w[3][1]], [w[3][0], w[0][1]]] {
+                let mut candidate = path.clone();
+                candidate.splice(i + 1..i + 3, [corner]);
+                let next = simplify_hanan_polyline(&candidate);
+                let n = next.len();
+                let score = cost(&next);
+                if n < 2
+                    || score + EPS >= best_cost
+                    || next.first() != path.first()
+                    || next.last() != path.last()
+                    || Dir::from_delta(next[0], next[1]) != Dir::from_delta(path[0], path[1])
+                    || Dir::from_delta(next[n - 1], next[n - 2])
+                        != Dir::from_delta(path[path.len() - 1], path[path.len() - 2])
+                    || length(next[0], next[1]) + EPS < length(prep.p_src, prep.s_branch)
+                    || length(next[n - 1], next[n - 2]) + EPS < length(prep.p_dst, prep.t_branch)
+                {
+                    continue;
+                }
+                if frames
+                    .frames
+                    .iter()
+                    .any(|&(rect, _)| frame_gap(&next, rect) + EPS < frame_gap(&path, rect))
+                    || obstacles.iter().any(|o| {
+                        next.windows(2)
+                            .any(|s| ortho_segment_intersects_rect_interior(s[0], s[1], o.raw))
+                            || clearance(&next, o) + EPS < clearance(&path, o)
+                    })
+                {
+                    continue;
+                }
+                if next
+                    .windows(2)
+                    .filter(|s| !path.windows(2).any(|old| old == *s))
+                    .any(|s| {
+                        routed.iter().flat_map(|p| p.windows(2)).any(|t| {
+                            segments_properly_cross(s[0], s[1], t[0], t[1])
+                                || shared_rail(s[0], s[1], t[0], t[1]) > EPS
+                        })
+                    })
+                {
+                    continue;
+                }
+                best_cost = score;
+                best = Some(next);
+            }
+        }
+        let Some(next) = best else { break };
+        path = next;
+    }
+    path
 }
 
 /// Deterministic Hanan-local orthogonal cleanup: removes non-finite points, consecutive
@@ -3347,6 +3653,95 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn solid_and_permeable_frames_respect_ancestry_in_one_batch() {
+        use crate::{FrameClass, RouteFrame};
+        let router = HananAStarRouter::default();
+        let cfg = RouteConfig::default();
+        let a = req(
+            "external",
+            anchor("a", PortSide::East, [0., 0.]),
+            anchor("b", PortSide::West, [260., 0.]),
+            true,
+        );
+        let b = req(
+            "exit",
+            anchor("child", PortSide::Center, [130., 10.]),
+            anchor("c", PortSide::West, [260., 10.]),
+            true,
+        );
+        for class in [FrameClass::Solid, FrameClass::Permeable] {
+            let frame = RouteFrame {
+                id: "body",
+                rect: Rect2D::new(60., -20., 200., 20.),
+                class,
+                descendants: ["child"].into_iter().collect(),
+            };
+            let result = router.route_all_constrained(&[], &[a.clone(), b.clone()], &cfg, &[frame]);
+            assert!(
+                result[0]
+                    .points
+                    .windows(2)
+                    .all(|s| !ortho_segment_intersects_rect_interior(
+                        s[0],
+                        s[1],
+                        [60., -20., 200., 20.]
+                    ))
+            );
+            assert_eq!(result[1].points, [[130., 10.], [260., 10.]]);
+        }
+    }
+
+    #[test]
+    fn step_cleanup_preserves_narrow_chicanes_and_foreign_rails() {
+        let r = req(
+            "step",
+            anchor("a", PortSide::East, [0., 0.]),
+            anchor("b", PortSide::West, [100., 0.]),
+            true,
+        );
+        let prep = super::prepare_requests(std::slice::from_ref(&r), &[], 10., 18., 8., &[]);
+        let frames = super::FrameCosts::new(&[], &r, 10.);
+        let step = vec![
+            [0., 0.],
+            [30., 0.],
+            [30., 6.49],
+            [70., 6.49],
+            [70., 0.],
+            [100., 0.],
+        ];
+        let simplify = |obs: &[Obstacle], rails: &[Vec<[f64; 2]>]| {
+            super::simplify_steps(
+                step.clone(),
+                &prep[0],
+                &super::index_obstacles(obs, 0.),
+                &frames,
+                rails,
+                12.,
+            )
+        };
+        assert_eq!(simplify(&[], &[]), [[0., 0.], [100., 0.]]);
+        for rect in [
+            Rect2D::new(40., -2., 60., 2.),
+            Rect2D::new(40., -6., 60., -2.),
+        ] {
+            assert_eq!(
+                simplify(
+                    &[Obstacle {
+                        id: "wall".into(),
+                        rect,
+                        margin: 4.
+                    }],
+                    &[]
+                ),
+                step
+            );
+        }
+        for rail in [vec![[50., -2.], [50., 2.]], vec![[40., 0.], [60., 0.]]] {
+            assert_eq!(simplify(&[], &[rail]), step);
+        }
     }
 
     #[test]
@@ -4054,8 +4449,8 @@ mod tests {
             anchor("o_179", PortSide::West, [179.0 * 37.0, 179.0 * 29.0 + 8.0]),
             true,
         )];
-        let prepared = prepare_requests(&reqs, &indexed, 6.0, 12.0, 8.0);
-        let grid = build_hanan_grid(&indexed, &prepared, 6.0, 12.0, 8.0);
+        let prepared = prepare_requests(&reqs, &indexed, 6.0, 12.0, 8.0, &[]);
+        let grid = build_hanan_grid(&indexed, &prepared, 6.0, 12.0, 8.0, &[]);
         assert!(grid.nx() <= MAX_GRID_AXIS, "nx={} > 160", grid.nx());
         assert!(grid.ny() <= MAX_GRID_AXIS, "ny={} > 160", grid.ny());
     }
@@ -4225,6 +4620,7 @@ mod tests {
                 cfg.clearance,
                 cfg.stub_len,
                 router.config.bus_spacing,
+                &[],
             );
             let grid = build_hanan_grid(
                 &indexed,
@@ -4232,6 +4628,7 @@ mod tests {
                 cfg.clearance,
                 cfg.stub_len,
                 router.config.bus_spacing,
+                &[],
             );
 
             #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -4507,6 +4904,7 @@ mod tests {
             cfg.clearance,
             cfg.stub_len,
             router.config.bus_spacing,
+            &[],
         );
         let grid = build_hanan_grid(
             &indexed,
@@ -4514,6 +4912,7 @@ mod tests {
             cfg.clearance,
             cfg.stub_len,
             router.config.bus_spacing,
+            &[],
         );
 
         assert!(grid.nx() <= MAX_GRID_AXIS);

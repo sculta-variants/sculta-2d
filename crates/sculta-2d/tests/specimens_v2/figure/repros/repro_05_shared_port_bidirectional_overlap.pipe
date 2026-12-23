@@ -1,0 +1,16 @@
+# Minimal reproducer for FIG-D05: shared port bidirectional overlap & arrowhead collision
+pack("figure")
+units("px")
+theme("clean-light")
+
+top = zone("Execution") {
+    lsu = box("Load/Store", sublabel="AGU + LSQ")
+}
+
+bot = zone("Memory") | south_of(top, gap=84) | align_left(top) {
+    l1d = node("L1D Cache", sublabel="32 KiB 8-way VIPT")
+}
+
+route(lsu.south -> l1d.north, role="flow", label="ld_req")
+route(lsu.south -> l1d.north, role="flow", label="st_data")
+route(l1d.north -> lsu.south, role="flow", label="ld_resp")

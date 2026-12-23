@@ -1,0 +1,8 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+left = screen("Source", device="mobile", w=180, h=220) {
+    start = btn("Request approval", w=136, h=44)
+}
+right = screen("Target", device="mobile", w=180, h=220) | east_of(left, gap=140) | align_top(left)
+flow_link(left.east -> right.west, id="next", label="Request approval")

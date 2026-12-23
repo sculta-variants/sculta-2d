@@ -1,0 +1,18 @@
+# Minimal reproducer for FIG-D01: full-width zone header obstacle forces perimeter detour
+pack("figure")
+units("px")
+theme("clean-light")
+
+top = zone("Front-End", sublabel="in-order") {
+    a = box("Left")
+    b = box("Right") | east_of(a, gap=140) | align_y(a)
+}
+
+bot = zone("OoO Core", sublabel="short header") | south_of(top, gap=76) | align_left(top) {
+    c = box("Left Target")
+    d = box("Right Target") | east_of(c, gap=140) | align_y(c)
+}
+
+# Right is directly above Right Target (x-aligned); header text is far to the left,
+# yet route wraps all the way outside the right edge of `bot`.
+route(b.south -> d.north, role="flow", label="direct_down")

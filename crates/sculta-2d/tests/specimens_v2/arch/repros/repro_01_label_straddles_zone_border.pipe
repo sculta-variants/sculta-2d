@@ -1,0 +1,11 @@
+# Label of a flow whose route leaves a zone is placed centred on the zone's bottom border.
+# svg_oracle: ZONE_ENCLOSURE error; sculta-2d --strict: clean (no lint).
+pack("arch")
+units("px")
+theme("clean-dark")
+z = zone("HSM Security Enclave", trust="hsm") {
+    signer = service("HSM Signing Service", replicas=2, ha=true, spof=false)
+    audit = store("WORM Audit Log", engine="worm-s3", encrypted=true, replicas=2, ha=true) | east_of(signer, gap=72) | align_y(signer)
+}
+flow(signer.east -> audit.west, protocol="https", encrypted=true, label="WORM audit")
+flow(audit.south -> signer.south, protocol="https", encrypted=true, label="WORM audit replay")

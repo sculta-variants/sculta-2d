@@ -1,0 +1,17 @@
+# A routed edge segment runs exactly along a zone's dashed border (with its label centred on the
+# border) -> looks like part of the border, no lint.
+pack("arch")
+units("px")
+theme("clean-dark")
+cp = zone("Control Plane", trust="control") {
+    fapi = service("Fleet API", replicas=3, ha=true, spof=false)
+    ca = service("Cert Authority", replicas=2, ha=true, spof=false) | east_of(fapi, gap=72) | align_y(fapi)
+}
+dp = zone("Data Plane", trust="private") | south_of(cp, gap=88) | align_left(cp) {
+    gw = service("Gateway", replicas=3, ha=true, spof=false)
+    k = queue("Kafka", replicas=3, ha=true, protocol="kafka") | east_of(gw, gap=72) | align_y(gw)
+}
+flow(fapi.south -> gw.north, protocol="grpc", encrypted=true, label="mTLS")
+flow(ca.south -> k.north, protocol="grpc", encrypted=true, label="TLS 1.3")
+flow(partner_in.east -> fapi.west, protocol="https", encrypted=true, label="mTLS")
+partner_in = actor("Partner API", external=true) | west_of(cp, gap=96) | align_top(cp)

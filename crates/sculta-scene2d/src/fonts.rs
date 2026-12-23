@@ -125,7 +125,7 @@ impl VerifiedFonts {
 
 /// Font-backed exact glyph ink-bounds measurer using `usvg` and injected fonts only.
 #[derive(Debug, Clone)]
-pub(crate) struct FontInkMeasurer {
+pub struct FontInkMeasurer {
     fontdb: Arc<usvg::fontdb::Database>,
     sans_family: String,
     mono_family: String,
@@ -133,7 +133,7 @@ pub(crate) struct FontInkMeasurer {
 
 impl FontInkMeasurer {
     /// Initializes an isolated `usvg` font database strictly from verified faces in `registry`.
-    pub(crate) fn new(registry: &FontRegistry) -> Result<Self, FontError> {
+    pub fn new(registry: &FontRegistry) -> Result<Self, FontError> {
         let verified = verify_font_registry(registry)?;
         let fontdb = verified.build_usvg_fontdb();
         Ok(Self {
@@ -201,7 +201,12 @@ impl FontInkMeasurer {
             ..usvg::Options::default()
         };
         let tree = usvg::Tree::from_str(&svg, &opt).ok()?;
-        let bb = tree.root().abs_stroke_bounding_box();
+        // SVG text boxes include line metrics and side bearings. For untransformed
+        // probes use the actual glyph paths, including italic overhang and accents.
+        let bb = match tree.root().children() {
+            [usvg::Node::Text(t)] if rotation_deg == 0.0 => t.flattened().abs_stroke_bounding_box(),
+            _ => tree.root().abs_stroke_bounding_box(),
+        };
         if !(bb.width() > 0.0 || bb.height() > 0.0) {
             return None;
         }
@@ -420,6 +425,16 @@ pub(crate) fn verify_font_registry(registry: &FontRegistry) -> Result<VerifiedFo
     })
 }
 
+/// Result of fixed fixture fitting. A false `fits` calls for an OVERFLOW diagnostic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixtureFit {
+    pub layout: TextLayout,
+    pub font_size: f64,
+    /// Total horizontal inset, both sides combined.
+    pub padding: f64,
+    pub fits: bool,
+}
+
 /// Deterministic glyph measurer backed by `cosmic-text` using only injected fonts.
 pub struct TextMeasurer {
     font_system: FontSystem,
@@ -468,6 +483,78 @@ impl TextMeasurer {
         mono: bool,
         max_width: Option<f32>,
     ) -> TextLayout {
+        self.layout_wrapped(
+            text,
+            font_size_px,
+            weight,
+            mono,
+            max_width,
+            Wrap::WordOrGlyph,
+        )
+    }
+
+    /// Fit a semibold plan fixture title. Supply the full width and the height available
+    /// after reserving any subtitle and vertical insets. Ordinary and wire layout are unchanged.
+    #[must_use]
+    pub fn fit_fixture_text(
+        &mut self,
+        text: &str,
+        font_size: f64,
+        width: f64,
+        height: f64,
+    ) -> FixtureFit {
+        // Recover at most six pixels on either side. Never shrink by more than two px.
+        let floor = (font_size - 2.0).max(9.0).min(font_size);
+        let attempts = [
+            (font_size, 16.0),
+            (font_size, 10.0),
+            (font_size, 4.0),
+            ((font_size - 1.0).max(floor), 4.0),
+            (floor, 4.0),
+        ];
+        let mut fallback = None;
+        for wrap in [Wrap::Word, Wrap::WordOrGlyph] {
+            for (size, padding) in attempts {
+                let available = width - padding;
+                if available <= 0.0 && padding > 4.0 {
+                    continue;
+                }
+                let layout = self.layout_wrapped(
+                    text,
+                    size as f32,
+                    600,
+                    false,
+                    Some(available as f32),
+                    wrap,
+                );
+                let fits = size.is_finite()
+                    && size > 0.0
+                    && layout.width <= available + 1e-5
+                    && layout.height <= height + 1e-5;
+                let fit = FixtureFit {
+                    layout,
+                    font_size: size,
+                    padding,
+                    fits,
+                };
+                if fits {
+                    return fit;
+                }
+                fallback = Some(fit);
+            }
+        }
+        fallback.expect("last attempt always uses minimum padding")
+    }
+
+    fn layout_wrapped(
+        &mut self,
+        text: &str,
+        font_size_px: f32,
+        weight: u16,
+        mono: bool,
+        max_width: Option<f32>,
+        wrap: Wrap,
+    ) -> TextLayout {
         if text.is_empty() || !font_size_px.is_finite() || font_size_px <= 0.0 {
             return TextLayout::default();
         }
@@ -477,7 +564,7 @@ impl TextMeasurer {
         let mut buffer = Buffer::new_empty(metrics);
         let eff_max_width = max_width.filter(|w| w.is_finite() && *w > 0.0);
         let wrap = if eff_max_width.is_some() {
-            Wrap::WordOrGlyph
+            wrap
         } else {
             Wrap::None
         };

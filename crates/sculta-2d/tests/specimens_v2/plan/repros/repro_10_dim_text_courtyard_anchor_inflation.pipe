@@ -1,0 +1,11 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+# L-shape wrapping a recessed courtyard (x=0..4, y=3..6): dim_001 sits inside plan_envelope.
+north = room("North Wing", x=0.0, y=0.0, w=8.0, h=3.0)
+south = room("South Wing", w=4.0, h=3.0) | south_of(north, flush=true) | align_right(north)
+
+door(on=north, side="north", at=1.0, width=0.92, swing="out", egress=true)
+door(between=[north, south], side="south", at=1.0, width=0.92, swing="in", egress=false)
+dim(north.south_wall, label="8.00 m", offset=0.45)

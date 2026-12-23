@@ -646,6 +646,7 @@ struct PreparedDimension {
     wp1: [f64; 2],
     wdef: [f64; 2],
     wtext: [f64; 2],
+    rotation_deg: f64,
     w_extension_lines: Vec<([f64; 2], [f64; 2])>,
     w_main_line: ([f64; 2], [f64; 2]),
     w_center_marks: Vec<([f64; 2], [f64; 2])>,
@@ -690,6 +691,9 @@ fn prepare_dimension(
     extents.include_point(wp1)?;
     extents.include_point(wdef)?;
     extents.include_point(wtext)?;
+    for &pt in geom.text_ink.iter().flatten() {
+        extents.include_point(to_world_checked(pt, scene_h, scale, origin)?)?;
+    }
 
     let mut w_extension_lines = Vec::with_capacity(geom.extension_lines.len());
     for &(a, b) in &geom.extension_lines {
@@ -735,6 +739,7 @@ fn prepare_dimension(
         wp1,
         wdef,
         wtext,
+        rotation_deg: geom.rotation_deg,
         w_extension_lines,
         w_main_line,
         w_center_marks,
@@ -825,7 +830,7 @@ fn write_dimension_block(
         dim.text_height,
         &dim.label,
         TextAnchor::Middle,
-        0.0,
+        dim.rotation_deg,
         extents,
     )?;
 
@@ -864,7 +869,9 @@ fn write_dimension_entity(
     write_float_pair(out, 31, 0.0);
     match dim.kind {
         DimensionKind::Linear => {
-            write_int_pair(out, 70, 33);
+            let dx = dim.wp1[0] - dim.wp0[0];
+            let dy = dim.wp1[1] - dim.wp0[1];
+            write_int_pair(out, 70, if dy == 0.0 { 33 } else { 32 });
             write_pair(out, 1, &dim_text);
             write_float_pair(out, 42, dim.measurement);
             write_pair(out, 3, "STANDARD");
@@ -875,6 +882,10 @@ fn write_dimension_entity(
             write_float_pair(out, 14, dim.wp1[0]);
             write_float_pair(out, 24, dim.wp1[1]);
             write_float_pair(out, 34, 0.0);
+            if dy != 0.0 {
+                write_float_pair(out, 50, dy.atan2(dx).to_degrees());
+                write_pair(out, 100, "AcDbRotatedDimension");
+            }
         }
         DimensionKind::Radial => {
             write_int_pair(out, 70, 36);
@@ -1088,7 +1099,6 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
             kind,
             p0,
             p1,
-            offset,
             label,
             stroke,
             text_color,
@@ -1096,7 +1106,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
             ..
         } = graphic
         {
-            let geom = compute_dimension_geometry(*kind, *p0, *p1, *offset).ok_or_else(|| {
+            let geom = compute_dimension_geometry(graphic).ok_or_else(|| {
                 RenderError::InvalidScene(format!(
                     "degenerate dimension geometry on graphic `{}`",
                     graphic.id()
@@ -1351,8 +1361,9 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
         let sub_size = effective_sublabel_size(node.font_size);
 
         if node.kind.is_container() {
-            let tx = node.rect.x0 + 12.0;
-            let label_y0 = node.rect.y0 + node.font_size + 7.0;
+            let (local_x, title_y, subtitle_y) = crate::render::header_baselines(node);
+            let tx = node.rect.x0 + local_x;
+            let label_y0 = node.rect.y0 + title_y;
             if has_visible_content(&sanitized_lines(&node.label)) {
                 let wpos = to_world_checked([tx, label_y0], scene_h, scale, origin)?;
                 let h = scale_positive_checked(node.font_size, scale, "node label height")?;
@@ -1374,15 +1385,7 @@ pub fn render_dxf(scene: &Scene2D) -> Result<String, RenderError> {
             if let Some(sub) = node.sublabel.as_deref()
                 && has_visible_content(&sanitized_lines(sub))
             {
-                let sub_lh = sub_size * 1.3;
-                let sub_y0 = if !label_lines.is_empty() {
-                    label_y0
-                        + ((label_lines.len() - 1) as f64) * (node.font_size * 1.3)
-                        + sub_lh
-                        + 2.0
-                } else {
-                    node.rect.y0 + sub_size + 7.0
-                };
+                let sub_y0 = node.rect.y0 + subtitle_y;
                 let wpos = to_world_checked([tx, sub_y0], scene_h, scale, origin)?;
                 let h = scale_positive_checked(sub_size, scale, "node sublabel height")?;
                 extents.include_point(wpos)?;

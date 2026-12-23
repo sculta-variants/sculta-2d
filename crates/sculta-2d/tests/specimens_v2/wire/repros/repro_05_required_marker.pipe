@@ -1,0 +1,6 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+required = form_field("Responder", required=true, w=78, h=44)
+optional = form_field("Responder", required=false, w=78, h=44) | east_of(required, gap=16) | align_top(required)
+wide_required = form_field("Responder", required=true, w=124, h=44) | east_of(optional, gap=16) | align_top(optional)

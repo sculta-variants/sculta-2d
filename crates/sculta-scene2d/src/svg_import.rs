@@ -1675,6 +1675,7 @@ fn finalize_subpath(
 
 fn collect_path_polylines(
     path: &usvg::Path,
+    ts: usvg::Transform,
     curve_tol: f64,
     clip_stack: &[ConvexClipPoly],
     polylines: &mut Vec<FlattenedSvgPolyline>,
@@ -1686,7 +1687,6 @@ fn collect_path_polylines(
         return Ok(());
     }
 
-    let ts = path.abs_transform();
     let mut active: Vec<[f64; 2]> = Vec::new();
     let mut current = [0.0_f64, 0.0_f64];
     let mut subpath_start = [0.0_f64, 0.0_f64];
@@ -1781,6 +1781,7 @@ fn collect_path_polylines(
 
 fn collect_group_polylines(
     group: &usvg::Group,
+    parent_ts: usvg::Transform,
     depth: usize,
     curve_tol: f64,
     clip_stack: &mut Vec<ConvexClipPoly>,
@@ -1801,8 +1802,12 @@ fn collect_group_polylines(
         ));
     }
 
+    // Compose local group transforms once from root instead of reading cached
+    // `abs_transform()`, which double-applies explicit `<use transform=...>` in usvg 0.47.
+    let group_ts = parent_ts.pre_concat(group.transform());
+
     let pushed_clip = if let Some(clip) = group.clip_path() {
-        let poly = extract_convex_clip_polygon(clip, group.abs_transform())?;
+        let poly = extract_convex_clip_polygon(clip, group_ts)?;
         clip_stack.push(poly);
         true
     } else {
@@ -1815,6 +1820,7 @@ fn collect_group_polylines(
                 usvg::Node::Group(child_group) => {
                     collect_group_polylines(
                         child_group,
+                        group_ts,
                         depth + 1,
                         curve_tol,
                         clip_stack,
@@ -1823,7 +1829,14 @@ fn collect_group_polylines(
                     )?;
                 }
                 usvg::Node::Path(path) => {
-                    collect_path_polylines(path, curve_tol, clip_stack, polylines, total_points)?;
+                    collect_path_polylines(
+                        path,
+                        group_ts,
+                        curve_tol,
+                        clip_stack,
+                        polylines,
+                        total_points,
+                    )?;
                 }
                 usvg::Node::Image(_) | usvg::Node::Text(_) => {
                     // External/data-URI images are blocked by `ImageHrefResolver`; text is skipped
@@ -1926,6 +1939,7 @@ pub fn flatten_svg_projection(bytes: &[u8]) -> Result<FlattenedSvgProjection, St
     let mut clip_stack = Vec::new();
     collect_group_polylines(
         tree.root(),
+        usvg::Transform::identity(),
         0,
         curve_tol,
         &mut clip_stack,
@@ -3378,5 +3392,78 @@ mod tests {
             err_refs.contains("clip-path reference budget"),
             "got: {err_refs}"
         );
+    }
+
+    #[test]
+    fn use_transform_applied_once_for_geometry_nested_symbol_and_clip() {
+        // 1. Direct <use transform="translate(...)"> must match direct geometry (CAD-D01 / FU-016 F2).
+        let use_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="45" viewBox="0 0 100 45">
+  <defs><rect id="profile" width="13" height="8" fill="none" stroke="#000"/></defs>
+  <use href="#profile" transform="translate(15 10)"/>
+  <rect x="55" y="10" width="13" height="8" fill="none" stroke="#000"/>
+</svg>"##;
+        let out = flatten_svg_projection(use_svg).expect("use transform flattens");
+        assert_eq!(out.polylines.len(), 2);
+        let b0 = bounds_of(&out.polylines[0].points);
+        let b1 = bounds_of(&out.polylines[1].points);
+        assert!(approx_eq(b0[0], 15.0, 1e-4) && approx_eq(b0[2], 28.0, 1e-4));
+        assert!(approx_eq(b0[1], 10.0, 1e-4) && approx_eq(b0[3], 18.0, 1e-4));
+        assert!(approx_eq(b1[0], 55.0, 1e-4) && approx_eq(b1[2], 68.0, 1e-4));
+        assert!(approx_eq(b1[1], 10.0, 1e-4) && approx_eq(b1[3], 18.0, 1e-4));
+
+        // 2. Combined parent <g>, <use x/y + transform>, nested <use>, and <symbol viewBox>.
+        let combo_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 120">
+  <defs>
+    <rect id="leaf" x="2" y="3" width="10" height="6" fill="none" stroke="#000"/>
+    <g id="inner"><use href="#leaf" x="4" y="5" transform="translate(6 7)"/></g>
+    <symbol id="sym" viewBox="0 0 20 10"><rect x="0" y="0" width="20" height="10" fill="none" stroke="#000"/></symbol>
+  </defs>
+  <g transform="translate(10 20)">
+    <use href="#inner" transform="translate(3 4)"/>
+    <use href="#sym" x="10" y="5" width="40" height="20" transform="translate(5 15)"/>
+  </g>
+</svg>"##;
+        let combo = flatten_svg_projection(combo_svg).expect("combo use flattens");
+        assert_eq!(combo.polylines.len(), 2);
+        // Leaf: (2,3)+(4,5)+(6,7)+(3,4)+(10,20) = (25, 39)..(35, 45).
+        let lb = bounds_of(&combo.polylines[0].points);
+        assert!(approx_eq(lb[0], 25.0, 1e-4) && approx_eq(lb[1], 39.0, 1e-4));
+        assert!(approx_eq(lb[2], 35.0, 1e-4) && approx_eq(lb[3], 45.0, 1e-4));
+        // Symbol (scaled 2x): (0,0)->(40,20) + (10,5) + (5,15) + (10,20) = (25, 40)..(65, 60).
+        let sb = bounds_of(&combo.polylines[1].points);
+        assert!(approx_eq(sb[0], 25.0, 1e-4) && approx_eq(sb[1], 40.0, 1e-4));
+        assert!(approx_eq(sb[2], 65.0, 1e-4) && approx_eq(sb[3], 60.0, 1e-4));
+
+        // 3. Clip path inside <use transform="translate(...)"> must clip at the single-applied position.
+        let clip_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80">
+  <defs>
+    <clipPath id="c"><rect x="10" y="10" width="20" height="20"/></clipPath>
+    <g id="clipped" clip-path="url(#c)">
+      <line x1="0" y1="20" x2="50" y2="20" stroke="#000"/>
+    </g>
+  </defs>
+  <use href="#clipped" transform="translate(30 15)"/>
+</svg>"##;
+        let clipped = flatten_svg_projection(clip_svg).expect("clipped use flattens");
+        assert_eq!(clipped.polylines.len(), 1);
+        let pts = &clipped.polylines[0].points;
+        assert_eq!(pts.len(), 2);
+        assert!(approx_eq(pts[0][0], 40.0, 1e-4) && approx_eq(pts[0][1], 35.0, 1e-4));
+        assert!(approx_eq(pts[1][0], 60.0, 1e-4) && approx_eq(pts[1][1], 35.0, 1e-4));
+
+        // 4. Clip path directly on <use transform="translate(...)">.
+        let clip_on_use = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80">
+  <defs>
+    <clipPath id="c2"><rect x="10" y="10" width="20" height="20"/></clipPath>
+    <line id="ln" x1="0" y1="20" x2="50" y2="20" stroke="#000"/>
+  </defs>
+  <use href="#ln" transform="translate(20 10)" clip-path="url(#c2)"/>
+</svg>"##;
+        let cou = flatten_svg_projection(clip_on_use).expect("clip on use flattens");
+        assert_eq!(cou.polylines.len(), 1);
+        let cpts = &cou.polylines[0].points;
+        assert_eq!(cpts.len(), 2);
+        assert!(approx_eq(cpts[0][0], 30.0, 1e-4) && approx_eq(cpts[0][1], 30.0, 1e-4));
+        assert!(approx_eq(cpts[1][0], 50.0, 1e-4) && approx_eq(cpts[1][1], 30.0, 1e-4));
     }
 }

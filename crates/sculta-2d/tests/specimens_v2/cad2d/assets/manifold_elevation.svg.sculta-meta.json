@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "producer": {
+    "tool": "sculta",
+    "version": "0.4.8-dev",
+    "source_sha256": "c74cb1ae642018ac929c034692b395f9d1d384123c9b5dd0163ec8eb0186aaa6"
+  },
+  "artifact_path": "manifold_elevation.svg",
+  "format": "svg",
+  "units": "mm",
+  "bounds": {
+    "width": 148,
+    "height": 41,
+    "intrinsic_px": null
+  },
+  "semantic_anchors": {
+    "outline": {
+      "bbox": [
+        0,
+        0,
+        148,
+        41
+      ],
+      "center": [
+        74.0,
+        20.5
+      ],
+      "ports": {}
+    }
+  },
+  "palette_tokens": {},
+  "safe_zones": [],
+  "timing_cues": [],
+  "keepouts_3d": []
+}

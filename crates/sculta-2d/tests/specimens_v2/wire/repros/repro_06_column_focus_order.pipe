@@ -1,0 +1,12 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+workspace = screen("Workspace", device="desktop", w=370, h=240) {
+    sidebar = group("Queues", w=126, h=154, pad=12) {
+        queues = nav(items=["Queues"], orientation="vertical", w=102, h=44, focus_order=1)
+        archive = btn("Archive", w=102, h=44, focus_order=2) | south_of(queues, gap=10) | align_left(queues)
+    }
+    filters = group("Filters", w=126, h=154, pad=12) | east_of(sidebar, gap=16) | align_top(sidebar) {
+        query = form_field("Filter", w=102, h=44, focus_order=3)
+    }
+}

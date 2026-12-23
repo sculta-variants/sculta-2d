@@ -3,7 +3,7 @@
 pub mod hanan;
 pub mod sugiyama;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sculta_core::lint::Rect2D;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,77 @@ pub struct Obstacle {
     pub rect: Rect2D,
     /// Extra clearance padding around `rect`.
     pub margin: f64,
+}
+
+/// Access policy for a container frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameClass {
+    /// Unrelated screens and modals cannot be traversed.
+    Solid,
+    /// Unrelated zones and groups may be traversed at additional cost.
+    Permeable,
+}
+
+/// A container and the endpoint IDs that have access through containment.
+#[derive(Debug, Clone)]
+pub struct RouteFrame<'a> {
+    /// Container ID.
+    pub id: &'a str,
+    /// Frame bounds in routing coordinates.
+    pub rect: Rect2D,
+    /// Body access policy.
+    pub class: FrameClass,
+    /// Transitive descendants, including nested containers.
+    pub descendants: BTreeSet<&'a str>,
+}
+
+impl RouteFrame<'_> {
+    /// An edge may cross either endpoint's own frame or any of its ancestors.
+    #[must_use]
+    pub fn permits(&self, source: &str, target: &str) -> bool {
+        [source, target]
+            .iter()
+            .any(|id| self.id == *id || self.descendants.contains(id))
+    }
+}
+
+/// Length of the common interval of two parallel projections, excluding point contacts.
+#[must_use]
+fn projected_overlap(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    (a.max(b).min(c.max(d)) - a.min(b).max(c.min(d))).max(0.0)
+}
+
+/// Common rail length of two orthogonal segments, ignoring mere endpoint contacts.
+#[must_use]
+pub fn shared_rail(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    for axis in 0..2 {
+        if (a[axis] - b[axis]).abs() <= EPS
+            && (c[axis] - d[axis]).abs() <= EPS
+            && (a[axis] - c[axis]).abs() <= EPS
+        {
+            let t = 1 - axis;
+            return projected_overlap(a[t], b[t], c[t], d[t]);
+        }
+    }
+    0.0
+}
+
+/// Projected parallel length and perpendicular distance to the nearest finite frame side.
+#[must_use]
+pub fn frame_proximity(a: [f64; 2], b: [f64; 2], r: Rect2D) -> (f64, f64) {
+    if (a[1] - b[1]).abs() <= EPS {
+        (
+            projected_overlap(a[0], b[0], r.x0, r.x1),
+            (a[1] - r.y0).abs().min((a[1] - r.y1).abs()),
+        )
+    } else if (a[0] - b[0]).abs() <= EPS {
+        (
+            projected_overlap(a[1], b[1], r.y0, r.y1),
+            (a[0] - r.x0).abs().min((a[0] - r.x1).abs()),
+        )
+    } else {
+        (0.0, f64::INFINITY)
+    }
 }
 
 /// Single edge routing request submitted to an [`EdgeRouter`].

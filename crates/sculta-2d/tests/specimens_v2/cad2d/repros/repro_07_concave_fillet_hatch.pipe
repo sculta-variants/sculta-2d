@@ -1,0 +1,7 @@
+pack("cad2d")
+units("mm")
+theme("blueprint")
+canvas(sheet="A3", scale="1:1")
+body = poly(points=[[0,0],[220,0],[220,100],[120,100],[120,200],[0,200]], closed=true)
+fillet(target=body, vertex=3, r=45)
+hatch(target=body, pattern="cross", angle=0, spacing=6.054054054054054)

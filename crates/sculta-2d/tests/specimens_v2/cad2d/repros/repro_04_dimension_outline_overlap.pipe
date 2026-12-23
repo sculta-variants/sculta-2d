@@ -1,0 +1,6 @@
+pack("cad2d")
+units("mm")
+theme("blueprint")
+canvas(sheet="A4", scale="1:1")
+plate = poly(points=[[26,20],[64.5,20],[64.5,75],[26,75]], closed=true)
+dim_linear(from=[46,47], to=[86,47], offset=0, label="40 mm")

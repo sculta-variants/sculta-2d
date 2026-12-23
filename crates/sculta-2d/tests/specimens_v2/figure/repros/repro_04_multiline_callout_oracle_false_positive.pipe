@@ -1,0 +1,6 @@
+# Minimal reproducer for FIG-D04: multi-line callout triggers false-positive svg_oracle.py CONTRAST + TEXT_OVERLAP
+pack("figure")
+units("px")
+theme("clean-light")
+
+note_ooo = callout("Speculative window:\nout-of-order issue,\nin-order retire")

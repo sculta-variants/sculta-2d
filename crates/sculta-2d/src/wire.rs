@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sculta_core::lint::{Diagnostic, DiagnosticCode, Location, Rect2D, Severity};
 use sculta_scene2d::{
-    FontRegistry, NodeKind, Scene2D, SceneNode, SourceProvenance, TextLayout, TextMeasurer,
-    ThemeTokens,
+    FontInkMeasurer, FontRegistry, NodeKind, Scene2D, SceneNode, SourceProvenance, TextLayout,
+    TextMeasurer, ThemeTokens,
 };
 
 use crate::ast::Value;
@@ -213,10 +213,9 @@ fn prepare_wire_diagram(
                 }
             }
             NodeKind::Nav => {
-                if node.label.is_empty()
-                    && let Some(Value::List(items)) = node.extra_args.get("items")
-                {
-                    let labels: Vec<&str> = items
+                // A positional heading comes first, then every item in declared order.
+                if let Some(Value::List(items)) = node.extra_args.get("items") {
+                    let mut labels: Vec<&str> = items
                         .iter()
                         .filter_map(|v| match v {
                             Value::Str(s) => Some(s.as_str()),
@@ -228,6 +227,9 @@ fn prepare_wire_diagram(
                             Some(Value::Str(o)) if o == "vertical" => "\n",
                             _ => " · ",
                         };
+                        if !node.label.is_empty() {
+                            labels.insert(0, node.label.as_str());
+                        }
                         node.label = labels.join(sep);
                     }
                 }
@@ -362,6 +364,119 @@ fn compute_reading_ranks<'a>(nodes: &[&'a SceneNode], band_tol: f64) -> BTreeMap
         }
     }
     ranks
+}
+
+fn focus_inversions(
+    group: &[(f64, &SceneNode)],
+    reading_rank: &BTreeMap<&str, usize>,
+    scope_desc: &str,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for pair in group.windows(2) {
+        let (prev_fo, prev) = pair[0];
+        let (curr_fo, curr) = pair[1];
+        if (curr_fo - prev_fo).abs() <= FOCUS_EPS {
+            continue;
+        }
+        let prev_rank = reading_rank.get(prev.id.as_str()).copied().unwrap_or(0);
+        let curr_rank = reading_rank.get(curr.id.as_str()).copied().unwrap_or(0);
+        if curr_rank < prev_rank {
+            out.push(Diagnostic {
+                code: DiagnosticCode::Alignment,
+                severity: Severity::Warning,
+                target: Some(curr.id.clone()),
+                location: Some(Location {
+                    page: None,
+                    line: line_opt(&curr.provenance),
+                    bbox: Some(bbox_of(curr.rect)),
+                }),
+                message: format!(
+                    "focus_order inversion in {scope_desc}: `{}` (focus_order={curr_fo}) precedes `{}` (focus_order={prev_fo}) in reading order.",
+                    curr.id, prev.id
+                ),
+                measured: Some(curr_fo),
+                limit: Some(prev_fo),
+                hint: Some(String::from(
+                    "Order focus_order top-to-bottom, left-to-right, or pane by pane for side-by-side groups.",
+                )),
+            });
+        }
+    }
+    out
+}
+
+/// The ancestor of `node_id` (possibly itself) whose parent is `container_id`.
+fn child_block_of<'a>(
+    node_id: &'a str,
+    container_id: &str,
+    node_map: &BTreeMap<&'a str, &'a SceneNode>,
+) -> Option<&'a str> {
+    let mut cursor = node_id;
+    let mut visited = BTreeSet::new();
+    loop {
+        if !visited.insert(cursor) {
+            return None;
+        }
+        let parent = node_map.get(cursor)?.parent_id.as_deref()?;
+        if parent == container_id {
+            return Some(cursor);
+        }
+        cursor = node_map.get(parent).map(|n| n.id.as_str())?;
+    }
+}
+
+/// Pane-by-pane reading order: rank the child blocks of `container_id` holding focusable
+/// members row-first, then recurse into each block. `None` when sibling blocks overlap,
+/// because overlapping panes have no coherent block order.
+fn grouped_reading_ranks<'a>(
+    container_id: &str,
+    members: &[&'a SceneNode],
+    node_map: &BTreeMap<&'a str, &'a SceneNode>,
+    band_tol: f64,
+    depth: usize,
+) -> Option<BTreeMap<&'a str, usize>> {
+    if depth > 32 {
+        return None;
+    }
+    let mut blocks: BTreeMap<&'a str, Vec<&'a SceneNode>> = BTreeMap::new();
+    for member in members {
+        let block = child_block_of(member.id.as_str(), container_id, node_map)?;
+        blocks.entry(block).or_default().push(*member);
+    }
+    let units: Vec<&'a SceneNode> = blocks
+        .keys()
+        .map(|id| node_map.get(id).copied())
+        .collect::<Option<_>>()?;
+    for (i, a) in units.iter().enumerate() {
+        if !rect_is_valid(a.rect) {
+            return None;
+        }
+        for b in &units[i + 1..] {
+            if a.rect.intersection_area(&b.rect) > OVERLAP_EPS_AREA {
+                return None;
+            }
+        }
+    }
+    let unit_rank = compute_reading_ranks(&units, band_tol);
+    let mut ordered: Vec<&'a SceneNode> = units;
+    ordered.sort_by_key(|u| unit_rank.get(u.id.as_str()).copied().unwrap_or(usize::MAX));
+    let mut ranks = BTreeMap::new();
+    for unit in ordered {
+        let inner = &blocks[unit.id.as_str()];
+        if inner.len() == 1 && inner[0].id == unit.id {
+            let next = ranks.len();
+            ranks.insert(unit.id.as_str(), next);
+            continue;
+        }
+        let sub = grouped_reading_ranks(&unit.id, inner, node_map, band_tol, depth + 1)?;
+        let mut sub: Vec<(&'a str, usize)> = sub.into_iter().collect();
+        sub.sort_by_key(|(_, r)| *r);
+        for (id, _) in sub {
+            let next = ranks.len();
+            ranks.insert(id, next);
+        }
+    }
+    Some(ranks)
 }
 
 fn diagnostics_for_fixed_container_clipping(prepared: &ResolvedDiagram) -> Vec<Diagnostic> {
@@ -579,12 +694,16 @@ fn append_wire_lints(
 
     for (scope, mut group) in focus_groups {
         let scope_nodes: Vec<&SceneNode> = group.iter().map(|(_, node)| *node).collect();
-        let reading_rank = compute_reading_ranks(&scope_nodes, band_tol);
+        let flat_rank = compute_reading_ranks(&scope_nodes, band_tol);
+        let pane_rank = scope.as_deref().and_then(|scope_id| {
+            grouped_reading_ranks(scope_id, &scope_nodes, &node_map, band_tol, 0)
+        });
 
         group.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
         let scope_desc = scope
             .as_deref()
             .map_or_else(|| String::from("root"), |id| format!("`{id}`"));
+        // Duplicates are checked across the whole screen or modal scope.
         for pair in group.windows(2) {
             let (prev_fo, prev) = pair[0];
             let (curr_fo, curr) = pair[1];
@@ -609,32 +728,17 @@ fn append_wire_lints(
                         "Assign unique sequential focus_order values within each screen or modal.",
                     )),
                 });
-            } else {
-                let prev_rank = reading_rank.get(prev.id.as_str()).copied().unwrap_or(0);
-                let curr_rank = reading_rank.get(curr.id.as_str()).copied().unwrap_or(0);
-                if curr_rank < prev_rank {
-                    diagnostics.push(Diagnostic {
-                        code: DiagnosticCode::Alignment,
-                        severity: Severity::Warning,
-                        target: Some(curr.id.clone()),
-                        location: Some(Location {
-                            page: None,
-                            line: line_opt(&curr.provenance),
-                            bbox: Some(bbox_of(curr.rect)),
-                        }),
-                        message: format!(
-                            "focus_order inversion in {scope_desc}: `{}` (focus_order={curr_fo}) precedes `{}` (focus_order={prev_fo}) in reading order.",
-                            curr.id, prev.id
-                        ),
-                        measured: Some(curr_fo),
-                        limit: Some(prev_fo),
-                        hint: Some(String::from(
-                            "Order focus_order top-to-bottom, left-to-right to match visual reading order.",
-                        )),
-                    });
-                }
             }
         }
+        // Accept either a coherent row-first traversal or a pane-by-pane traversal of
+        // non-overlapping sibling groups. Otherwise report the smaller set of inversions.
+        let flat = focus_inversions(&group, &flat_rank, &scope_desc);
+        let inversions = match pane_rank.map(|ranks| focus_inversions(&group, &ranks, &scope_desc))
+        {
+            Some(panes) if panes.len() < flat.len() => panes,
+            _ => flat,
+        };
+        diagnostics.extend(inversions);
     }
 
     // 3. Layer 2 adjacent interactive target gap < 8 px / 6 pt within the same wire container
@@ -722,14 +826,84 @@ fn fit_error_count(diagnostics: &[Diagnostic]) -> usize {
         .count()
 }
 
+/// Resolve accepted wire arguments into final scene paint and presentation before lint:
+/// button variant/disabled treatments, modal dismissibility, and a measured corner star for
+/// every `required=true` field whose label still lacks one after layout. A required field
+/// with no safe corner reports `OVERFLOW` rather than silently dropping the marker.
+fn decorate_wire_scene(
+    prepared: &ResolvedDiagram,
+    scene: &mut Scene2D,
+    ink: Option<&FontInkMeasurer>,
+) -> Vec<Diagnostic> {
+    let tokens = ThemeTokens::for_theme(scene.theme);
+    let resolved: BTreeMap<&str, &ResolvedNode> =
+        prepared.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut diagnostics = Vec::new();
+    for node in &mut scene.nodes {
+        let Some(src) = resolved.get(node.id.as_str()) else {
+            continue;
+        };
+        match node.kind {
+            NodeKind::Btn => {
+                let variant = match src.extra_args.get("variant") {
+                    Some(Value::Str(v)) => Some(v.as_str()),
+                    _ => None,
+                };
+                let disabled = src.extra_args.get("disabled") == Some(&Value::Bool(true));
+                node.set_button_style(tokens, variant, disabled);
+            }
+            NodeKind::Modal => {
+                if let Some(Value::Bool(b)) = src.extra_args.get("dismissible") {
+                    node.presentation.dismissible = Some(*b);
+                }
+            }
+            NodeKind::FormField
+                if src.extra_args.get("required") == Some(&Value::Bool(true))
+                    && !node.label.contains('*')
+                    && !node.sublabel.as_deref().is_some_and(|s| s.contains('*')) =>
+            {
+                let Some(ink) = ink else {
+                    continue;
+                };
+                node.presentation.required_marker = ink.required_marker(node);
+                if node.presentation.required_marker.is_none() {
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::Overflow,
+                        severity: Severity::Error,
+                        target: Some(format!("{}.required", node.id)),
+                        location: Some(Location {
+                            page: None,
+                            line: line_opt(&node.provenance),
+                            bbox: Some(bbox_of(node.rect)),
+                        }),
+                        message: format!(
+                            "Required field `{}` has no room for its required marker clear of the text and border.",
+                            node.id
+                        ),
+                        measured: None,
+                        limit: None,
+                        hint: Some(String::from(
+                            "Increase the field width or height, or shorten its label or placeholder.",
+                        )),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    diagnostics
+}
+
 fn compile_wire_attempt(
     diagram: &ResolvedDiagram,
     prepared: &ResolvedDiagram,
     fonts: &FontRegistry,
+    ink: Option<&FontInkMeasurer>,
     unit_f: f64,
 ) -> Result<(Option<Scene2D>, Vec<Diagnostic>), CompileError> {
     match compile_figure(prepared, fonts) {
-        Ok(built) => {
+        Ok(mut built) => {
+            let marker_overflows = decorate_wire_scene(prepared, &mut built.scene, ink);
             let mut diagnostics = lint_figure_scene_with_fonts(
                 diagram,
                 &built.scene,
@@ -737,6 +911,7 @@ fn compile_wire_attempt(
                 &built.edge_crossings,
                 Some(fonts),
             );
+            diagnostics.extend(marker_overflows);
             append_wire_lints(diagram, &built.scene, unit_f, &mut diagnostics);
             Ok((Some(built.scene), diagnostics))
         }
@@ -769,13 +944,15 @@ pub fn compile_wire(
     cfg: CompileConfig,
 ) -> Result<CompileOutput, CompileError> {
     let unit_f = if diagram.units == "pt" { 0.75 } else { 1.0 };
+    let ink = FontInkMeasurer::new(fonts).map_err(CompileError::Font)?;
     let (prepared, synthesized_required) = prepare_wire_diagram(&diagram, fonts, unit_f, true)?;
-    let (mut scene, mut diagnostics) = compile_wire_attempt(&diagram, &prepared, fonts, unit_f)?;
+    let (mut scene, mut diagnostics) =
+        compile_wire_attempt(&diagram, &prepared, fonts, Some(&ink), unit_f)?;
 
     if synthesized_required && fit_error_count(&diagnostics) > 0 {
         let (fallback_prepared, _) = prepare_wire_diagram(&diagram, fonts, unit_f, false)?;
         let (fb_scene, fb_diagnostics) =
-            compile_wire_attempt(&diagram, &fallback_prepared, fonts, unit_f)?;
+            compile_wire_attempt(&diagram, &fallback_prepared, fonts, Some(&ink), unit_f)?;
         if fit_error_count(&fb_diagnostics) < fit_error_count(&diagnostics) {
             scene = fb_scene;
             diagnostics = fb_diagnostics;
@@ -1251,6 +1428,117 @@ desk = screen("Desktop", device="desktop") | east_of(tab, gap=48) | align_top(ta
     }
 
     #[test]
+    fn grouped_reading_ranks_orders_panes_and_rejects_overlapping_blocks() {
+        use std::collections::BTreeMap;
+
+        use sculta_core::lint::Rect2D;
+        use sculta_scene2d::{NodeKind, SceneNode, SourceProvenance, ThemeId, ThemeTokens};
+
+        use super::{compute_reading_ranks, grouped_reading_ranks};
+
+        let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
+        let mk = |id: &str, kind: NodeKind, rect: Rect2D, parent: Option<&str>| SceneNode {
+            presentation: Default::default(),
+            id: id.to_owned(),
+            kind,
+            label: id.to_owned(),
+            sublabel: None,
+            rect,
+            parent_id: parent.map(str::to_owned),
+            z_order: 0,
+            fill: kind.default_fill(tokens),
+            stroke: kind.default_stroke(tokens),
+            text_color: tokens.primary_ink,
+            font_size: 12.0,
+            radius: 0.0,
+            dashed: false,
+            ports: BTreeMap::new(),
+            provenance: SourceProvenance::default(),
+        };
+        let build = |b_x0: f64| {
+            vec![
+                mk(
+                    "s",
+                    NodeKind::Screen,
+                    Rect2D::new(0.0, 0.0, 400.0, 300.0),
+                    None,
+                ),
+                mk(
+                    "top",
+                    NodeKind::Nav,
+                    Rect2D::new(10.0, 10.0, 390.0, 50.0),
+                    Some("s"),
+                ),
+                mk(
+                    "a",
+                    NodeKind::Group,
+                    Rect2D::new(10.0, 60.0, 150.0, 290.0),
+                    Some("s"),
+                ),
+                mk(
+                    "a1",
+                    NodeKind::Btn,
+                    Rect2D::new(20.0, 80.0, 140.0, 124.0),
+                    Some("a"),
+                ),
+                mk(
+                    "a2",
+                    NodeKind::Btn,
+                    Rect2D::new(20.0, 140.0, 140.0, 184.0),
+                    Some("a"),
+                ),
+                mk(
+                    "b",
+                    NodeKind::Group,
+                    Rect2D::new(b_x0, 60.0, b_x0 + 140.0, 290.0),
+                    Some("s"),
+                ),
+                mk(
+                    "b1",
+                    NodeKind::Btn,
+                    Rect2D::new(b_x0 + 10.0, 80.0, b_x0 + 130.0, 124.0),
+                    Some("b"),
+                ),
+            ]
+        };
+        let rank_of = |nodes: &[SceneNode]| {
+            let map: BTreeMap<&str, &SceneNode> =
+                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let members: Vec<&SceneNode> = nodes
+                .iter()
+                .filter(|n| matches!(n.kind, NodeKind::Btn | NodeKind::Nav))
+                .collect();
+            let flat = compute_reading_ranks(&members, 8.0);
+            let flat: Vec<&str> = {
+                let mut v: Vec<(&str, usize)> = flat.into_iter().collect();
+                v.sort_by_key(|(_, r)| *r);
+                v.into_iter().map(|(id, _)| id).collect()
+            };
+            let panes = grouped_reading_ranks("s", &members, &map, 8.0, 0).map(|ranks| {
+                let mut v: Vec<(&str, usize)> = ranks.into_iter().collect();
+                v.sort_by_key(|(_, r)| *r);
+                v.into_iter()
+                    .map(|(id, _)| id.to_owned())
+                    .collect::<Vec<_>>()
+            });
+            (
+                flat.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                panes,
+            )
+        };
+
+        // Side-by-side panes: row-first interleaves, pane order finishes `a` before `b`.
+        let apart = build(170.0);
+        let (flat, panes) = rank_of(&apart);
+        assert_eq!(flat, ["top", "a1", "b1", "a2"]);
+        assert_eq!(panes.expect("coherent panes"), ["top", "a1", "a2", "b1"]);
+
+        // Overlapping sibling blocks have no coherent pane order.
+        let overlapping = build(120.0);
+        assert!(rank_of(&overlapping).1.is_none());
+    }
+
+    #[test]
     fn child_outside_screen_and_modal_emits_clipping_error() {
         use std::collections::BTreeMap;
 
@@ -1275,6 +1563,7 @@ s = screen("App", device="mobile") {
         let diagram = analyze(&parse(src).expect("parse")).expect("sema");
         let tokens = ThemeTokens::for_theme(ThemeId::CleanLight);
         let mk = |id: &str, kind: NodeKind, rect: Rect2D, parent: Option<&str>| SceneNode {
+            presentation: Default::default(),
             id: id.to_owned(),
             kind,
             label: id.to_owned(),

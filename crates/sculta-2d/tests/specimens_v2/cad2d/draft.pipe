@@ -1,0 +1,55 @@
+pack("cad2d")
+units("mm")
+theme("blueprint")
+canvas(sheet="A3", scale="1:1")
+
+# Main machined profile. Three convex rounds and two re-entrant rounds.
+body = poly(points=[[28,115],[176,115],[176,138],[160,138],[160,153],[176,153],[176,172],[120,172],[120,209],[28,209]], closed=true, layer="OUTLINE")
+fillet(target=body, vertex=0, r=5)
+fillet(target=body, vertex=1, r=6)
+fillet(target=body, vertex=3, r=4)
+fillet(target=body, vertex=7, r=7)
+fillet(target=body, vertex=9, r=3)
+inlet = hole(cx=51, cy=126, r=9, min_wall=1.9)
+outlet = hole(cx=110, cy=200, r=6.5, min_wall=2.4)
+tap = hole(cx=145, cy=145, r=5, min_wall=2.5)
+seat = hole(cx=93, cy=181, r=10, min_wall=3)
+centerline(inlet, extend=2)
+centerline(outlet, extend=2.5)
+centerline(tap)
+centerline(seat)
+hatch(target=body, pattern="ansi31", spacing=6)
+
+# Closed obround cutout from two tangent segments and standalone arcs.
+slot_left = arc(cx=80, cy=147, r=6, start=90, end=270, ccw=true, layer="SLOT")
+slot_right = arc(cx=101, cy=147, r=6, start=90, end=270, ccw=false, layer="SLOT")
+slot_high = poly(points=[[80,153],[101,153]], closed=false, layer="SLOT")
+slot_low = poly(points=[[80,141],[101,141]], closed=false, layer="SLOT")
+centerline(from=[72,147], to=[109,147])
+
+# Overall stack plus intentional dim-vs-outline and dim-vs-dim probes.
+dim_linear(from=[28,115], to=[176,115], offset=-13, label="148 mm")
+dim_linear(from=[28,115], to=[120,115], offset=-25, label="92 mm")
+dim_linear(from=[28,115], to=[28,209], offset=12, label="94 mm")
+dim_linear(from=[120,172], to=[120,209], offset=-15, label="37 mm")
+dim_linear(from=[51,126], to=[110,200], offset=14, label="PORT CENTERS")
+dim_linear(from=[53,153], to=[151,153], offset=0, label="98 mm")
+dim_linear(from=[72,150], to=[132,150], offset=3, label="60 mm")
+dim_rad(inlet, offset=10, angle=28, label="R9 mm")
+dim_rad(outlet, offset=11, angle=35, label="R6.5 mm")
+dim_rad(tap, offset=8, angle=300, label="R5 mm")
+dim_rad(slot_left, offset=8, angle=155, label="R6 mm")
+
+# Cross-hatched stepped insert section, with a circular void.
+insert = poly(points=[[68,27],[130,27],[130,46],[108,46],[108,69],[68,69]], closed=true, layer="OUTLINE")
+fillet(target=insert, vertex=3, r=4)
+insert_bore = hole(cx=96, cy=59, r=7, min_wall=2.8)
+centerline(insert_bore, extend=2)
+hatch(target=insert, pattern="cross", spacing=5.5)
+dim_rad(insert_bore, offset=10, angle=220, label="R7 mm")
+
+# Orthographic assembly linework from the 3D Sculta model.
+plan = import_proj("assets/manifold_plan.svg", role="plan", x=224, y=137)
+elevation = import_proj("assets/manifold_elevation.svg", role="elevation", x=224, y=57)
+dim_linear(from=[224,137], to=[372,137], offset=-11, label="148 mm")
+dim_linear(from=[224,57], to=[224,98], offset=11, label="41 mm")

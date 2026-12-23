@@ -1,0 +1,8 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+r = room("Living", x=0.0, y=0.0, w=4.0, h=3.6) {
+    coffee = fixture("Coffee Table", x=1.5, y=1.2, w=0.65, h=1.15)
+}
+door(on=r, side="south", at=0.4, width=0.9, swing="out", egress=true)

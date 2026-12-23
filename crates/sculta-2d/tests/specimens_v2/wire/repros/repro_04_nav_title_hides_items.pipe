@@ -1,0 +1,5 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+items_only = nav(items=["Queue", "Audit"], orientation="vertical", w=164, h=72, focus_order=1)
+items_and_title = nav("Sections", items=["Queue", "Audit"], orientation="vertical", w=164, h=72, focus_order=2) | east_of(items_only, gap=16) | align_top(items_only)

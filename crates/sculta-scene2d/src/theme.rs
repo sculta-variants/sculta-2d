@@ -202,3 +202,41 @@ pub fn hex_rgb(rgb: [u8; 3]) -> String {
     let _ = write!(out, "#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
     out
 }
+
+impl crate::SceneNode {
+    /// Resolve semantic wire styling into the actual scene paint before lint and export.
+    /// Unknown variants retain the normal button treatment.
+    pub fn set_button_style(&mut self, tokens: ThemeTokens, variant: Option<&str>, disabled: bool) {
+        use crate::ButtonVariant;
+        if self.kind != crate::NodeKind::Btn {
+            return;
+        }
+        let variant = match variant {
+            Some("primary") => Some(ButtonVariant::Primary),
+            Some("secondary") => Some(ButtonVariant::Secondary),
+            Some("danger") => Some(ButtonVariant::Danger),
+            _ => None,
+        };
+        self.presentation.button_variant = variant;
+        self.presentation.disabled = disabled;
+        // Invert foreground and background for a solid action on a dark canvas.
+        let light = tokens.background[0] > 128;
+        let danger = if light {
+            [171, 29, 52]
+        } else {
+            [255, 158, 163]
+        };
+        (self.fill, self.stroke, self.text_color) = if disabled {
+            (tokens.surface_alt, tokens.muted_ink, tokens.muted_ink)
+        } else {
+            match variant {
+                Some(ButtonVariant::Primary) => (tokens.accent, tokens.accent, tokens.background),
+                Some(ButtonVariant::Secondary) => {
+                    (tokens.surface, tokens.accent, tokens.primary_ink)
+                }
+                Some(ButtonVariant::Danger) => (danger, danger, tokens.background),
+                None => (tokens.accent_soft, tokens.accent, tokens.primary_ink),
+            }
+        };
+    }
+}

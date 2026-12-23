@@ -1,0 +1,6 @@
+pack("cad2d")
+units("mm")
+theme("blueprint")
+canvas(sheet="A4", scale="1:1")
+# Intended rectangles have the same CAD Y range [47,55] and X minima 35 and 75.
+view = import_proj("assets/use_translation.svg", role="plan", x=20, y=20)

@@ -1,0 +1,7 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+foyer = corridor("Entry Foyer", x=0.0, y=0.0, w=5.0, h=1.4, min_width=1.0)
+door(on=foyer, side="south", at=1.2, width=0.95, swing="out", egress=true)
+dim(foyer.south_wall, label="5.00 m", offset=0.45)

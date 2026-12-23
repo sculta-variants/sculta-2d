@@ -15,10 +15,10 @@ use sculta_core::lint::Rect2D;
 const MIN_QUALIFYING_SEGMENT_LEN: f64 = 12.0;
 
 /// Maximum number of longest qualifying segments sampled per label request.
-const MAX_SAMPLED_SEGMENTS: usize = 3;
+const MAX_SAMPLED_SEGMENTS: usize = 6;
 
 /// Parametric stations sampled along each qualifying straight segment.
-const SEGMENT_STATIONS: [f64; 5] = [0.5, 0.35, 0.65, 0.2, 0.8];
+const SEGMENT_STATIONS: [f64; 9] = [0.5, 0.35, 0.65, 0.2, 0.8, 0.08, 0.92, 0.0, 1.0];
 
 /// Floating-point tolerance for boundary contact vs strict overlap/overflow.
 const GEOM_EPS: f64 = 1e-9;
@@ -305,6 +305,57 @@ fn segment_rect_overlap_len(p0: [f64; 2], p1: [f64; 2], rect: Rect2D) -> Option<
     Some(if overlap.is_finite() { overlap } else { 0.0 })
 }
 
+/// Maximum preferred separation between a pill and its closest owner segment.
+#[must_use]
+pub fn near_limit(height: f64, clearance: f64) -> f64 {
+    height.max(clearance + 10.0)
+}
+
+/// Minimum Euclidean distance from a closed label rectangle to a finite polyline.
+/// For a disjoint diagonal segment the closest pair includes a corner or an endpoint.
+#[must_use]
+pub fn owner_gap(rect: Rect2D, points: &[[f64; 2]]) -> f64 {
+    let point_gap = |[x, y]: [f64; 2]| {
+        (rect.x0 - x)
+            .max(x - rect.x1)
+            .max(0.0)
+            .hypot((rect.y0 - y).max(y - rect.y1).max(0.0))
+    };
+    if let [p] = points {
+        return point_gap(*p);
+    }
+    let mut gap = f64::INFINITY;
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if !point_is_finite(a) || !point_is_finite(b) {
+            continue;
+        }
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        if dx == 0.0 || dy == 0.0 {
+            let x = (rect.x0 - a[0].max(b[0]))
+                .max(a[0].min(b[0]) - rect.x1)
+                .max(0.0);
+            let y = (rect.y0 - a[1].max(b[1]))
+                .max(a[1].min(b[1]) - rect.y1)
+                .max(0.0);
+            gap = gap.min(x.hypot(y));
+        } else {
+            if segment_rect_overlap_len(a, b, rect).is_some() {
+                return 0.0;
+            }
+            gap = gap.min(point_gap(a)).min(point_gap(b));
+            for x in [rect.x0, rect.x1] {
+                for y in [rect.y0, rect.y1] {
+                    let t =
+                        (((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    gap = gap.min((x - a[0] - t * dx).hypot(y - a[1] - t * dy));
+                }
+            }
+        }
+    }
+    gap
+}
+
 fn extract_qualifying_segments(points: &[[f64; 2]]) -> Vec<StraightSegment> {
     let mut segs = Vec::new();
     for (seg_idx, window) in points.windows(2).enumerate() {
@@ -378,6 +429,7 @@ fn push_slot(
 
 fn generate_candidates(
     segments: &[StraightSegment],
+    points: &[[f64; 2]],
     anchor: [f64; 2],
     width: f64,
     height: f64,
@@ -387,7 +439,7 @@ fn generate_candidates(
     let hw = width * 0.5;
     let hh = height * 0.5;
 
-    // 1. Multi-station slots along top-3 longest qualifying straight segments.
+    // 1. Multi-station slots along the longest qualifying straight segments.
     for seg in segments {
         let dx = seg.p1[0] - seg.p0[0];
         let dy = seg.p1[1] - seg.p0[1];
@@ -414,7 +466,18 @@ fn generate_candidates(
             ),
         ];
 
-        for &t in &SEGMENT_STATIONS {
+        // A dogleg can split the free span between facing ports. Project the
+        // terminal midpoint too, so both ends of a tight pill have equal room.
+        let mid = points
+            .first()
+            .zip(points.last())
+            .map(|(a, b)| {
+                let x = (a[0] + b[0]) * 0.5 - seg.p0[0];
+                let y = (a[1] + b[1]) * 0.5 - seg.p0[1];
+                (x * dx + y * dy) / (seg.len * seg.len)
+            })
+            .filter(|t| (0.0..=1.0).contains(t) && (*t - 0.5).abs() > GEOM_EPS);
+        for t in SEGMENT_STATIONS.into_iter().chain(mid) {
             let sx = seg.p0[0] + t * dx;
             let sy = seg.p0[1] + t * dy;
 
@@ -538,17 +601,29 @@ struct ScoringContext<'a> {
     obstacle_tree: &'a RTree<IndexedRect>,
     placed_tree: &'a RTree<IndexedRect>,
     edge_seg_tree: &'a RTree<IndexedSegment>,
+    exclusions: &'a [Rect2D],
     sanitized_segments: &'a [(&'a str, [f64; 2], [f64; 2])],
+}
+
+// Lexicographic order keeps a distant collision-free escape available even
+// when every station on the owning edge is obstructed.
+#[derive(PartialEq, PartialOrd)]
+struct SlotScore {
+    collision: bool,
+    crosses: bool,
+    insufficient_margin: bool,
+    detached: bool,
+    penalty: f64,
 }
 
 fn score_candidate(
     slot: CandidateSlot,
-    edge_id: &str,
+    req: &LabelCandidateRequest,
     anchor: [f64; 2],
     ctx: &ScoringContext<'_>,
-) -> f64 {
+) -> SlotScore {
     let cand = slot.rect;
-    let mut score = slot.preference_penalty;
+    let mut score = 0.0;
 
     // 1. Canvas clipping penalty (when explicit bounds are supplied).
     if let Some(bounds) = ctx.canvas_bounds {
@@ -560,6 +635,8 @@ fn score_candidate(
     }
 
     // 2. Static node/header obstacle overlap within `clearance` and placed sibling label overlap.
+    let mut collision = score > 0.0;
+    let mut tight = 0.0;
     let expanded_query = expand_rect(cand, ctx.clearance);
     if rect_is_finite(expanded_query) {
         let env = AABB::from_corners(
@@ -567,13 +644,31 @@ fn score_candidate(
             [expanded_query.x1, expanded_query.y1],
         );
         for hit in ctx.obstacle_tree.locate_in_envelope_intersecting(&env) {
-            score += rect_overlap_penalty_against(cand, hit.rect, ctx.clearance);
+            // For short links, a pill may fit between solids with less than the
+            // preferred margin. Keep two units of free space before considering
+            // a distant stack, and always prefer the full clearance when feasible.
+            collision |= cand.intersection_area(&hit.rect) > GEOM_EPS;
+            let penalty = rect_overlap_penalty_against(cand, hit.rect, ctx.clearance);
+            if penalty > 0.0
+                && rect_overlap_penalty_against(cand, hit.rect, ctx.clearance.min(2.0)) == 0.0
+            {
+                tight += penalty;
+            } else {
+                score += penalty;
+            }
         }
         for hit in ctx.placed_tree.locate_in_envelope_intersecting(&env) {
+            collision |= cand.intersection_area(&hit.rect) > GEOM_EPS;
             score += rect_overlap_penalty_against(cand, hit.rect, ctx.clearance);
         }
     }
 
+    for &body in ctx.exclusions {
+        collision |= cand.intersection_area(&body) > GEOM_EPS;
+        score += rect_overlap_penalty_against(cand, body, ctx.clearance);
+    }
+    let insufficient_margin = score > 0.0;
+    let mut crosses = false;
     // 3. Crossing/overlapping unrelated edges' routed segments (plus clearance halo).
     let seg_query = expand_rect(cand, ctx.clearance);
     let query_rect = if rect_is_finite(seg_query) {
@@ -587,10 +682,11 @@ fn score_candidate(
     );
     for hit in ctx.edge_seg_tree.locate_in_envelope_intersecting(&seg_env) {
         let (seg_edge_id, p0, p1) = ctx.sanitized_segments[hit.seg_idx];
-        if seg_edge_id == edge_id {
+        if seg_edge_id == req.edge_id {
             continue;
         }
         if let Some(overlap_len) = segment_rect_overlap_len(p0, p1, cand) {
+            crosses = true;
             score += FOREIGN_EDGE_BASE + FOREIGN_EDGE_LEN_WEIGHT * overlap_len;
         } else if ctx.clearance > GEOM_EPS
             && rect_is_finite(seg_query)
@@ -600,6 +696,11 @@ fn score_candidate(
         }
     }
 
+    // Rank safety before proximity, and clean near slots before any
+    // distant stack or ring. Along-edge distance only breaks ties.
+    let gap = owner_gap(cand, &req.points);
+    let detached = gap > near_limit(cand.height(), ctx.clearance) + GEOM_EPS;
+    score += slot.preference_penalty + tight;
     // 4. Mild anchor distance preference (capped so shifting to a clear station beats colliding).
     let cx = (cand.x0 + cand.x1) * 0.5;
     let cy = (cand.y0 + cand.y1) * 0.5;
@@ -609,7 +710,13 @@ fn score_candidate(
             + ANCHOR_DIST_TAIL_WEIGHT * dist;
     }
 
-    if score.is_finite() { score } else { f64::MAX }
+    SlotScore {
+        collision,
+        crosses,
+        insufficient_margin,
+        detached,
+        penalty: if score.is_finite() { score } else { f64::MAX },
+    }
 }
 
 struct PreparedRequest<'a> {
@@ -665,6 +772,19 @@ pub fn place_edge_labels(
     obstacles: &[LabelObstacle],
     edge_segments: &[EdgeSegmentObstacle],
     config: &LabelerConfig,
+) -> BTreeMap<String, Rect2D> {
+    place_edge_labels_with_exclusions(requests, obstacles, edge_segments, config, &BTreeMap::new())
+}
+
+/// Place all labels together, with additional solid bodies keyed by owner edge.
+/// Accessible frames retain their ordinary stroke and header obstacles.
+#[must_use]
+pub fn place_edge_labels_with_exclusions(
+    requests: &[LabelCandidateRequest],
+    obstacles: &[LabelObstacle],
+    edge_segments: &[EdgeSegmentObstacle],
+    config: &LabelerConfig,
+    exclusions: &BTreeMap<&str, Vec<Rect2D>>,
 ) -> BTreeMap<String, Rect2D> {
     if requests.is_empty() {
         return BTreeMap::new();
@@ -790,6 +910,7 @@ pub fn place_edge_labels(
     for item in prepared {
         let candidates = generate_candidates(
             &item.segments,
+            &item.req.points,
             item.anchor,
             item.width,
             item.height,
@@ -798,7 +919,7 @@ pub fn place_edge_labels(
 
         let mut best_rect = centered_rect(item.anchor[0], item.anchor[1], item.width, item.height)
             .unwrap_or_else(|| Rect2D::new(0.0, 0.0, item.width, item.height));
-        let mut best_score = f64::INFINITY;
+        let mut best_score = None;
 
         let ctx = ScoringContext {
             clearance,
@@ -807,13 +928,16 @@ pub fn place_edge_labels(
             placed_tree: &placed_tree,
             edge_seg_tree: &edge_seg_tree,
             sanitized_segments: &sanitized_segments,
+            exclusions: exclusions
+                .get(item.req.edge_id.as_str())
+                .map_or(&[], Vec::as_slice),
         };
 
         for slot in candidates {
-            let score = score_candidate(slot, &item.req.edge_id, item.anchor, &ctx);
+            let score = score_candidate(slot, item.req, item.anchor, &ctx);
             // Strict `<` enforces deterministic tie-break by earliest slot index.
-            if score < best_score {
-                best_score = score;
+            if best_score.as_ref().is_none_or(|best| score < *best) {
+                best_score = Some(score);
                 best_rect = slot.rect;
             }
         }
@@ -848,6 +972,15 @@ mod tests {
         let dx = (a.x0 - b.x1).max(b.x0 - a.x1);
         let dy = (a.y0 - b.y1).max(b.y0 - a.y1);
         dx >= margin - 1e-6 || dy >= margin - 1e-6
+    }
+
+    #[test]
+    fn finite_owner_gap_uses_endpoints_and_all_segments() {
+        let rect = Rect2D::new(10., 10., 20., 20.);
+        assert_eq!(super::owner_gap(rect, &[[0., 6.], [7., 6.]]), 5.);
+        assert_eq!(super::owner_gap(rect, &[[0., 6.], [7., 6.], [7., 22.]]), 3.);
+        assert_eq!(super::owner_gap(rect, &[[0., 0.], [30., 30.]]), 0.);
+        assert_eq!(super::owner_gap(rect, &[[0., 0.], [10., 10.]]), 0.);
     }
 
     #[test]

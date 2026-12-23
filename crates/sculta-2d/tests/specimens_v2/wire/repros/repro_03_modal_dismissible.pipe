@@ -1,0 +1,5 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+closable = modal("Confirm", dismissible=true, w=184, h=88)
+locked = modal("Confirm", dismissible=false, w=184, h=88) | east_of(closable, gap=24) | align_top(closable)

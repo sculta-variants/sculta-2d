@@ -1,0 +1,7 @@
+pack("wire")
+units("px")
+theme("clean-dark")
+frame = screen("Mobile", device="mobile", w=270, h=220) {
+    heading = header("Status", level=3, w=180, h=42)
+    confirm = btn("Confirm page", w=180, h=44) | south_of(heading, gap=16) | align_left(heading)
+}

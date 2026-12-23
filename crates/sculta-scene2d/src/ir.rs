@@ -271,9 +271,59 @@ impl StrokeStyle {
     }
 }
 
+/// Optional resolved presentation. All coordinates are relative to the node's top left.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodePresentation {
+    /// First title baseline (default is [12, font_size + 7]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_origin: Option<[f64; 2]>,
+    /// Guarded title and subtitle ink, one rectangle per nonblank line, excluding chrome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_ink: Vec<Rect2D>,
+    /// Resolved button treatment. Colors live on the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_variant: Option<ButtonVariant>,
+    /// Disabled controls retain their target and focus geometry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Omitted modals retain the historical close affordance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissible: Option<bool>,
+    /// Separate star when the inline required marker cannot fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_marker: Option<RequiredMarker>,
+}
+
+impl NodePresentation {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Recognized wire button variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// Position and measured bounds of a corner star in node-local coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RequiredMarker {
+    /// Left-aligned baseline.
+    pub pos: [f64; 2],
+    pub font_size: f64,
+    pub ink: Rect2D,
+}
+
 /// Positioned node or container within a [`Scene2D`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneNode {
+    /// Additional layout and styling facts, omitted on undecorated nodes.
+    #[serde(default, skip_serializing_if = "NodePresentation::is_empty")]
+    pub presentation: NodePresentation,
     /// Unique node identifier.
     pub id: String,
     /// Semantic node classification.
@@ -484,6 +534,9 @@ pub enum SceneGraphic {
         p1: [f64; 2],
         /// Perpendicular dimension-line offset (`Linear`) or leader extension (`Radial`/`Diameter`) in render units.
         offset: f64,
+        /// Nonblank line ink relative to the unrotated first baseline (middle anchor).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        label_ink: Vec<Rect2D>,
         /// Formatted measurement text.
         label: String,
         /// Extension/dimension line stroke RGB color.

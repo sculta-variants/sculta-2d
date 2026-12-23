@@ -1,0 +1,14 @@
+pack("plan")
+units("m")
+theme("blueprint")
+canvas(w=17.0, h=12.0)
+
+hall = corridor("Gallery", x=1.0, y=2.0, w=1.4, h=5.0, min_width=1.0)
+bed = room("Bedroom", w=4.0, h=2.6) | east_of(hall, flush=true) | align_top(hall)
+closet = room("Walk-In Closet", w=2.2, h=2.4) | south_of(bed, flush=true) | align_left(bed)
+alcove = room("Side Alcove", w=2.4, h=2.6) | east_of(bed, flush=true) | align_top(bed)
+
+door(on=hall, side="north", at=0.22, width=0.92, swing="out", egress=true)
+door(between=[hall, bed], side="east", at=1.2, width=0.92, swing="in", egress=false)
+door(between=[bed, closet], side="south", at=0.65, width=0.86, swing="sliding", egress=false)
+door(between=[bed, alcove], side="east", at=0.85, width=0.86, swing="sliding", egress=false)

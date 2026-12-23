@@ -11,20 +11,26 @@ pub mod svg_import;
 pub mod theme;
 
 pub use dxf::{DxfSummary, parse_dxf_summary, render_dxf, validate_layer_name};
-pub use fonts::{FontError, FontRegistry, TextLayout, TextMeasurer, TextMetrics};
+pub use fonts::{
+    FixtureFit, FontError, FontInkMeasurer, FontRegistry, TextLayout, TextMeasurer, TextMetrics,
+};
 pub use ir::{
-    DimensionKind, EdgeRole, NodeKind, Scene2D, SceneEdge, SceneGraphic, SceneLabel, SceneNode,
-    StrokeStyle, TextAnchor, default_unit_scale,
+    ButtonVariant, DimensionKind, EdgeRole, NodeKind, NodePresentation, RequiredMarker, Scene2D,
+    SceneEdge, SceneGraphic, SceneLabel, SceneNode, StrokeStyle, TextAnchor, default_unit_scale,
 };
 pub use labeler::{
     EdgeSegmentObstacle, LabelCandidateRequest, LabelObstacle, LabelerConfig, place_edge_labels,
 };
 pub use lint::{
-    hard_inner_bounds, is_supported_units, lint_scene, lint_scene_with_fonts,
-    measure_graphic_ink_bounds, repel_points_rstar,
+    container_header_obstacles, frame_stroke_rects, hard_inner_bounds, is_supported_units,
+    lint_scene, lint_scene_with_fonts, measure_graphic_ink_bounds, repel_points_rstar,
+    room_title_is_clear,
 };
 pub use provenance::{SourceProvenance, SourceSpan};
-pub use render::{RenderError, build_sculta_meta, render_png_proof, render_svg};
+pub use render::{
+    DimensionGeometry, RenderError, build_sculta_meta, compute_dimension_geometry,
+    render_png_proof, render_svg,
+};
 pub use svg_import::{FlattenedSvgPolyline, FlattenedSvgProjection, flatten_svg_projection};
 pub use theme::{ThemeId, ThemeTokens, hex_rgb};
 
@@ -65,6 +71,7 @@ mod tests {
             (String::from("center"), [cx, cy]),
         ]);
         SceneNode {
+            presentation: Default::default(),
             id: id.to_owned(),
             kind,
             label: label.to_owned(),
@@ -2087,6 +2094,7 @@ mod tests {
                 provenance: SourceProvenance::default(),
             },
             SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from("g_dim_lin"),
                 layer: String::from("DIMS"),
                 kind: DimensionKind::Linear,
@@ -2101,6 +2109,7 @@ mod tests {
                 provenance: SourceProvenance::default(),
             },
             SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from("g_dim_rad"),
                 layer: String::from("DIMS"),
                 kind: DimensionKind::Radial,
@@ -2400,6 +2409,7 @@ mod tests {
                     provenance: SourceProvenance::default(),
                 },
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("g_dim_lin"),
                     layer: String::from("DIMS"),
                     kind: DimensionKind::Linear,
@@ -2414,6 +2424,7 @@ mod tests {
                     provenance: SourceProvenance::default(),
                 },
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("g_dim_rad"),
                     layer: String::from("DIMS"),
                     kind: DimensionKind::Radial,
@@ -2616,6 +2627,7 @@ mod tests {
                     provenance: SourceProvenance::default(),
                 },
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("d_brackets"),
                     layer: String::from("DIMS"),
                     kind: DimensionKind::Linear,
@@ -2880,6 +2892,7 @@ mod tests {
                 provenance: SourceProvenance::default(),
             },
             SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from("d0"),
                 layer: String::from("G"),
                 kind: DimensionKind::Linear,
@@ -3076,6 +3089,7 @@ mod tests {
             (
                 "linear_dim_label",
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("d_top"),
                     layer: String::from("D"),
                     kind: DimensionKind::Linear,
@@ -3090,6 +3104,7 @@ mod tests {
                     provenance: SourceProvenance::default(),
                 },
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("d_top"),
                     layer: String::from("D"),
                     kind: DimensionKind::Linear,
@@ -3107,6 +3122,7 @@ mod tests {
             (
                 "radial_dim_label",
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("d_rad"),
                     layer: String::from("D"),
                     kind: DimensionKind::Radial,
@@ -3121,6 +3137,7 @@ mod tests {
                     provenance: SourceProvenance::default(),
                 },
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("d_rad"),
                     layer: String::from("D"),
                     kind: DimensionKind::Radial,
@@ -3332,6 +3349,7 @@ mod tests {
             ),
         ] {
             let bad_dim = mk(SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from(id),
                 layer: String::from("D"),
                 kind,
@@ -3362,6 +3380,7 @@ mod tests {
             );
 
             let ok_dim = mk(SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from(id),
                 layer: String::from("D"),
                 kind,
@@ -3520,6 +3539,7 @@ mod tests {
             edges: Vec::new(),
             labels: Vec::new(),
             graphics: vec![SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from("dim_accent"),
                 layer: String::from("dims"),
                 kind: DimensionKind::Linear,
@@ -3721,6 +3741,7 @@ mod tests {
                 },
                 // Multiline dimension picture inside *D0 block.
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("d_multi"),
                     layer: String::from("DIMS"),
                     kind: DimensionKind::Linear,
@@ -3810,8 +3831,8 @@ mod tests {
         assert!((long_m.y - 110.0).abs() < 1e-5);
 
         // Check multiline dimension picture inside BLOCKS (*D0):
-        // p0=(40,100), p1=(160,100), offset=-10 => d0=(40,90), d1=(160,90), text_pos=(100,86)
-        // world y = 118.46 - 86.0 = 32.46, height = 10.0 => insert y = 42.46.
+        // Both lines clear the shaft at y=90. Top attachment adds one text height
+        // to the projected first baseline (world Y points up).
         let dim_m = mtexts
             .iter()
             .find(|m| m.text == "120.0 mm\\P+/- 0.1")
@@ -3821,7 +3842,18 @@ mod tests {
         assert_eq!(dim_m.spacing_style, Some(2));
         assert_eq!(dim_m.spacing_factor, Some(0.78));
         assert!((dim_m.x - 100.0).abs() < 1e-5);
-        assert!((dim_m.y - 42.46).abs() < 1e-5, "got {}", dim_m.y);
+        let geom = fig_scene
+            .graphics
+            .iter()
+            .find_map(crate::compute_dimension_geometry)
+            .expect("dimension layout");
+        assert_eq!(geom.text_ink.len(), 2);
+        assert!(geom.text_ink.iter().flatten().all(|p| p[1] < 89.5));
+        assert!(
+            (dim_m.y - (118.46 - geom.text_pos[1] + 10.0)).abs() < 1e-5,
+            "got {}",
+            dim_m.y
+        );
 
         // Check $EXTMAX includes projected MTEXT insert y = 125.0 (> canvas height 118.46).
         assert!(
@@ -4342,6 +4374,7 @@ mod tests {
                     provenance: SourceProvenance::default(),
                 },
                 SceneGraphic::Dimension {
+                    label_ink: Default::default(),
                     id: String::from("g_diam"),
                     layer: String::from("DIMENSIONS"),
                     kind: DimensionKind::Diameter,
@@ -4415,6 +4448,7 @@ mod tests {
         ] {
             let mut s2 = scene.clone();
             s2.graphics = vec![SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from("g_diam_angle"),
                 layer: String::from("DIMENSIONS"),
                 kind: DimensionKind::Diameter,
@@ -4502,6 +4536,7 @@ mod tests {
             ),
         ] {
             let dim = SceneGraphic::Dimension {
+                label_ink: Default::default(),
                 id: String::from("d1"),
                 layer: String::from("DIMENSIONS"),
                 kind,
@@ -4518,7 +4553,11 @@ mod tests {
             let db = measure_graphic_ink_bounds(&dim, "mm", fonts_opt).expect("dim bounds");
             let raw_max_x = p0[0].max(p1[0]);
             assert!(
-                db.x1 > raw_max_x + 15.0,
+                if kind == DimensionKind::Linear {
+                    db.x0 < p0[0] - offset - 10.0 && db.x1 < raw_max_x + 1.0
+                } else {
+                    db.x1 > raw_max_x + 15.0
+                },
                 "{kind:?} bounds must include wide text ink: {db:?}"
             );
         }
@@ -4560,6 +4599,7 @@ mod tests {
 
         // 4. Degenerate / non-finite graphics return None.
         let bad_dim = SceneGraphic::Dimension {
+            label_ink: Default::default(),
             id: String::from("d_bad"),
             layer: String::from("DIMENSIONS"),
             kind: DimensionKind::Diameter,
@@ -4959,6 +4999,490 @@ mod tests {
             d_px.message.contains(" extends 78.0 px "),
             "ordinary px message changed: {}",
             d_px.message
+        );
+    }
+
+    use crate::{
+        ButtonVariant, FontInkMeasurer, FontRegistry, NodePresentation, compute_dimension_geometry,
+        container_header_obstacles,
+    };
+
+    #[test]
+    fn old_node_json_round_trips_without_presentation() {
+        let old = serde_json::json!({
+            "id":"save", "kind":"btn", "label":"Save", "z_order":0,
+            "rect":{"x0":0.0,"y0":0.0,"x1":120.0,"y1":44.0},
+            "fill":[255,255,255],"stroke":[0,0,0],"text_color":[0,0,0],
+            "font_size":12.0,"radius":5.0,"dashed":false, "ports":{},
+            "provenance":crate::SourceProvenance::default()
+        });
+        let mut node: SceneNode = serde_json::from_value(old.clone()).expect("legacy node");
+        assert_eq!(node.presentation, NodePresentation::default());
+        assert_eq!(serde_json::to_value(&node).expect("encode"), old);
+        node.presentation.button_variant = Some(ButtonVariant::Danger);
+        node.presentation.disabled = true;
+        let json = serde_json::to_string(&node).expect("encode");
+        assert_eq!(
+            serde_json::from_str::<SceneNode>(&json).expect("decode"),
+            node
+        );
+    }
+    fn injected() -> FontRegistry {
+        FontRegistry::from_slices([
+            include_bytes!("../assets/fonts/IBMPlexSans-Regular.otf").as_slice(),
+            include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.otf").as_slice(),
+            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
+        ])
+    }
+
+    fn empty_scene() -> Scene2D {
+        Scene2D {
+            width: 500.0,
+            height: 400.0,
+            canvas_pad: 0.0,
+            units: "px".into(),
+            unit_scale: 1.0,
+            world_origin: None,
+            theme: ThemeId::CleanLight,
+            title: None,
+            nodes: vec![],
+            edges: vec![],
+            labels: vec![],
+            graphics: vec![],
+        }
+    }
+
+    fn dimension(id: &str, p0: [f64; 2], p1: [f64; 2], offset: f64) -> SceneGraphic {
+        SceneGraphic::Dimension {
+            id: id.into(),
+            layer: "DIMS".into(),
+            kind: DimensionKind::Linear,
+            p0,
+            p1,
+            offset,
+            label: "40".into(),
+            label_ink: vec![],
+            stroke: [0; 3],
+            text_color: [0; 3],
+            font_size: 10.,
+            stroke_width: 1.,
+            provenance: SourceProvenance::default(),
+        }
+    }
+
+    #[test]
+    fn header_metrics_cover_nonblank_lines_and_survive_translation() {
+        let fonts = injected();
+        let probe = FontInkMeasurer::new(&fonts).expect("fonts");
+        let mut s = empty_scene();
+        let t = ThemeTokens::for_theme(s.theme);
+        let mut node = make_node(
+            "zone",
+            NodeKind::Zone,
+            "Équipe\n\nW",
+            Rect2D::new(20., 40., 340., 220.),
+            None,
+            t,
+        );
+        node.sublabel = Some(" \nsub".into());
+        let ink = probe.measure_header_ink(&node);
+        assert_eq!(ink.len(), 3);
+        assert!(ink[0].x0 <= 12.0 && ink[0].x1 < 70.0 && ink[0].y0 < 10.);
+        assert!(ink[1].y0 > ink[0].y1 + 10.0 && ink[2].y0 > ink[1].y1 + 10.0);
+        assert_eq!(container_header_obstacles(&node, None)[0].width(), 320.);
+        node.rect.x0 += 50.;
+        node.rect.x1 += 50.;
+        assert_eq!(probe.measure_header_ink(&node), ink);
+        s.nodes.push(node);
+        s.labels.push(SceneLabel {
+            id: "pill".into(),
+            owner_id: "edge".into(),
+            text: "Free".into(),
+            rect: Rect2D::new(250., 48., 300., 65.),
+            color: t.primary_ink,
+            bg_color: t.surface,
+            font_size: 10.,
+            provenance: SourceProvenance::default(),
+        });
+        assert!(lint_scene_with_fonts(&s, Some(&fonts)).is_empty());
+        assert!(
+            lint_scene_with_fonts(&s, None)
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Collision)
+        );
+        s.nodes[0].presentation.header_ink = ink;
+        assert!(lint_scene_with_fonts(&s, None).is_empty());
+        for (y, hit) in [(190., false), (215., true), (225., false)] {
+            s.labels[0].rect = Rect2D::new(250., y, 300., y + 15.);
+            let ds = lint_scene(&s);
+            assert_eq!(
+                ds.iter()
+                    .any(|d| d.target.as_deref() == Some("pill <-> zone.frame")),
+                hit,
+                "{ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_paints_and_chrome_match_geometry() {
+        let probe = FontInkMeasurer::new(&injected()).expect("fonts");
+        let mut s = empty_scene();
+        for theme in [ThemeId::CleanLight, ThemeId::CleanDark, ThemeId::Blueprint] {
+            let t = ThemeTokens::for_theme(theme);
+            s.theme = theme;
+            let mut paints = std::collections::BTreeSet::new();
+            for variant in ["primary", "secondary", "danger"] {
+                let mut btn = make_node(
+                    "button",
+                    NodeKind::Btn,
+                    "Send",
+                    Rect2D::new(20., 30., 120., 74.),
+                    None,
+                    t,
+                );
+                btn.set_button_style(t, Some(variant), false);
+                assert!(contrast_ratio(btn.fill, btn.text_color) >= 4.5);
+                s.nodes = vec![btn];
+                let svg = render_svg(&s);
+                assert!(paints.insert(svg.clone()));
+                s.nodes[0].set_button_style(t, Some(variant), true);
+                assert!(contrast_ratio(s.nodes[0].fill, s.nodes[0].text_color) >= 4.5);
+                assert!(render_svg(&s).contains("stroke-dasharray=\"2 3\""));
+                assert_ne!(svg, render_svg(&s));
+                assert_eq!(s.nodes[0].rect.height(), 44.);
+            }
+        }
+        let t = ThemeTokens::for_theme(s.theme);
+        s.nodes = vec![make_node(
+            "m",
+            NodeKind::Modal,
+            "Dialog",
+            Rect2D::new(20., 30., 180., 160.),
+            None,
+            t,
+        )];
+        let obstacles = |s: &Scene2D| container_header_obstacles(&s.nodes[0], Some(&probe));
+        assert_eq!(obstacles(&s).len(), 3);
+        assert!(render_svg(&s).contains("stroke-width=\"1.2\""));
+        s.nodes[0].presentation.dismissible = Some(false);
+        assert_eq!(obstacles(&s).len(), 2);
+        assert!(!render_svg(&s).contains("stroke-width=\"1.2\""));
+        s.nodes[0].kind = NodeKind::Screen;
+        assert_eq!(obstacles(&s).len(), 5);
+        assert_eq!(render_svg(&s).matches("r=\"2.2\"").count(), 3);
+        let mut field = make_node(
+            "field",
+            NodeKind::FormField,
+            "Responder",
+            Rect2D::new(30., 30., 108., 74.),
+            None,
+            t,
+        );
+        field.presentation.required_marker =
+            Some(probe.required_marker(&field).expect("corner star"));
+        s.nodes = vec![field];
+        assert_eq!(render_svg(&s).matches(">*</tspan>").count(), 1);
+        assert!(lint_scene_with_fonts(&s, Some(&injected())).is_empty());
+        s.nodes[0].label.push('*');
+        assert!(probe.required_marker(&s.nodes[0]).is_none());
+        s.nodes[0].label.clear();
+        s.nodes[0].rect.x1 = 36.;
+        assert!(probe.required_marker(&s.nodes[0]).is_none());
+        assert!(
+            lint_scene(&s)
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Overflow)
+        );
+    }
+
+    #[test]
+    fn fixture_fitting_recovers_padding_before_glyph_wrap() {
+        let mut m = crate::TextMeasurer::new(&injected()).expect("fonts");
+        let before = m.layout_text("Coffee Table", 12., 600, false, Some(36.));
+        let fit = m.fit_fixture_text("Coffee Table", 12., 52., 60.);
+        assert!(fit.fits && fit.padding < 16.0, "{fit:?}");
+        assert_eq!(fit.layout.lines, ["Coffee", "Table"]);
+        assert_eq!(
+            m.layout_text("Coffee Table", 12., 600, false, Some(36.)),
+            before
+        );
+        let explicit = m.fit_fixture_text("One\n\nTwo", 12., 100., 64.);
+        assert_eq!(explicit.layout.lines, ["One", "", "Two"]);
+        let long = m.fit_fixture_text("UNBREAKABLE_123456", 12., 48., 200.);
+        assert!(long.fits && long.font_size >= 9.);
+        assert_eq!(long.layout.lines.concat(), "UNBREAKABLE_123456");
+        assert!(!m.fit_fixture_text("WW", 12., 8., 5.).fits);
+    }
+
+    #[test]
+    fn readable_dimension_poses_and_world_witness_axes() {
+        let probe = FontInkMeasurer::new(&injected()).expect("fonts");
+        for (dx, dy) in [(40., 0.), (0., 30.), (30., 40.), (-30., -40.), (59., 74.)] {
+            let mut s = empty_scene();
+            let mut dim = dimension("d", [180., 200.], [180. + dx, 200. - dy], -20.);
+            if let SceneGraphic::Dimension {
+                label_ink,
+                label,
+                font_size,
+                ..
+            } = &mut dim
+            {
+                *label_ink = probe.measure_dimension_ink(label, *font_size);
+            }
+            let pose = compute_dimension_geometry(&dim).expect("pose");
+            assert!((-90.0..90.0).contains(&pose.rotation_deg));
+            assert_eq!(pose.text_ink.len(), 1);
+            s.graphics.push(dim);
+            if dy != 0.0 {
+                assert!(render_svg(&s).contains("transform=\"rotate("));
+            }
+            assert!(lint_scene(&s).is_empty());
+            let pairs = dxf_pairs(&render_dxf(&s).expect("dxf"));
+            let entity = |name: &str| {
+                let i = pairs
+                    .iter()
+                    .position(|(c, v)| *c == 0 && v == name)
+                    .expect("entity");
+                pairs[i + 1..]
+                    .iter()
+                    .take_while(|(c, _)| *c != 0)
+                    .map(|(c, v)| (*c, v.as_str()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let d = entity("DIMENSION");
+            let number = |c| d[&c].parse::<f64>().expect("group");
+            let x = number(14) - number(13);
+            let y = number(24) - number(23);
+            assert_eq!((x, y), (dx, dy));
+            assert_eq!(number(70), if dy == 0.0 { 33. } else { 32. });
+            let angle = if dy == 0.0 {
+                0.
+            } else {
+                assert_eq!(d[&100], "AcDbRotatedDimension");
+                assert!((number(50) - dy.atan2(dx).to_degrees()).abs() < 1e-5);
+                number(50).to_radians()
+            };
+            assert!((x * angle.cos() + y * angle.sin() - dx.hypot(dy)).abs() < 1e-5);
+            assert!((number(42) - dx.hypot(dy)).abs() < 1e-5);
+            let rotation = entity("TEXT")[&50].parse::<f64>().expect("rotation");
+            assert!((rotation - (-pose.rotation_deg).rem_euclid(360.)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn radial_and_diameter_multiline_ink_clears_leaders() {
+        for kind in [DimensionKind::Radial, DimensionKind::Diameter] {
+            for end in [
+                [185., 240.],
+                [240., 185.],
+                [110., 160.],
+                [150., 100.],
+                [100., 200.],
+            ] {
+                for offset in [0., -12., 22.] {
+                    let mut d = dimension("radius", [150., 200.], end, offset);
+                    if let SceneGraphic::Dimension { kind: k, label, .. } = &mut d {
+                        *k = kind;
+                        *label = "Ø5 mm\nH7".into();
+                    }
+                    let pose = compute_dimension_geometry(&d).expect("pose");
+                    assert_eq!(pose.text_ink.len(), 2);
+                    let tip = pose.main_line.1;
+                    assert!(pose.text_ink.iter().flatten().all(|p| if end[1] > 200. {
+                        p[1] > tip[1] + 3.
+                    } else {
+                        p[1] < tip[1] - 3.
+                    }));
+                    let mut s = empty_scene();
+                    s.graphics.push(d);
+                    assert!(lint_scene(&s).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oriented_dimension_collision_and_closed_outline() {
+        let mut s = empty_scene();
+        s.graphics
+            .push(dimension("a", [100., 180.], [300., 180.], 0.));
+        s.graphics
+            .push(dimension("b", [120., 180.], [280., 180.], 0.));
+        let collision = |s: &Scene2D| {
+            lint_scene(s)
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Collision)
+        };
+        assert!(collision(&s));
+        s.graphics[1] = SceneGraphic::Polyline {
+            id: "part".into(),
+            layer: "SLOT".into(),
+            points: vec![[201., 125.], [260., 125.], [260., 195.], [201., 195.]],
+            closed: true,
+            stroke: [0; 3],
+            fill: None,
+            stroke_width: 1.,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        };
+        assert!(collision(&s));
+        if let SceneGraphic::Polyline { closed, .. } = &mut s.graphics[1] {
+            *closed = false;
+        }
+        assert!(!collision(&s));
+        // Parallel, disjoint sloping text footprints with overlapping AABBs.
+        s.graphics.clear();
+        for (id, y) in [("first", 120.), ("second", 155.)] {
+            let mut g = dimension(id, [100., y], [280., y + 180.], 0.);
+            if let SceneGraphic::Dimension { label, .. } = &mut g {
+                *label = "long diagonal".into();
+            }
+            s.graphics.push(g);
+        }
+        assert!(!collision(&s));
+    }
+
+    #[test]
+    fn room_titles_avoid_fixture_leaf_and_signed_arc_and_swing_crossing_is_advisory() {
+        let probe = FontInkMeasurer::new(&injected()).expect("fonts");
+        let mut s = empty_scene();
+        let t = ThemeTokens::for_theme(s.theme);
+        let mut room = make_node(
+            "room",
+            NodeKind::Room,
+            "Lab",
+            Rect2D::new(20., 20., 380., 280.),
+            None,
+            t,
+        );
+        room.presentation.header_ink = probe.measure_header_ink(&room);
+        s.nodes.push(room);
+        let check = |s: &Scene2D, clear: bool| {
+            assert_eq!(
+                crate::room_title_is_clear(&s.nodes[0], s, Some(&probe)),
+                clear
+            );
+            assert_eq!(
+                lint_scene(s)
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::Collision),
+                !clear
+            );
+        };
+        s.nodes.push(make_node(
+            "desk",
+            NodeKind::Fixture,
+            "Desk",
+            Rect2D::new(30., 25., 90., 55.),
+            Some("room"),
+            t,
+        ));
+        check(&s, false);
+        s.nodes.pop();
+        s.graphics.push(SceneGraphic::Line {
+            id: "door_leaf".into(),
+            layer: "DOORS".into(),
+            p0: [40., 20.],
+            p1: [40., 90.],
+            stroke: [0; 3],
+            stroke_width: 2.,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        });
+        check(&s, false);
+        s.graphics.clear();
+        s.graphics.push(SceneGraphic::Arc {
+            id: "door_swing".into(),
+            layer: "SWING".into(),
+            center: [40., 75.],
+            radius: 40.,
+            start_deg: 180.,
+            end_deg: 360.,
+            ccw: false,
+            stroke: [0; 3],
+            stroke_width: 1.,
+            style: StrokeStyle::Dashed,
+            provenance: SourceProvenance::default(),
+        });
+        check(&s, false);
+        if let SceneGraphic::Arc { ccw, .. } = &mut s.graphics[0] {
+            *ccw = true;
+        }
+        check(&s, true);
+        s.nodes[0].presentation.header_origin = Some([90., 30.]);
+        s.nodes[0].presentation.header_ink = probe.measure_header_ink(&s.nodes[0]);
+        assert!(render_svg(&s).contains("x=\"110\" y=\"50\""));
+        s.graphics
+            .push(dimension("outside", [30., 105.], [330., 105.], 0.));
+        let issues = lint_scene(&s);
+        assert!(
+            issues
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Crossing && d.severity == Severity::Warning)
+        );
+        assert!(
+            !issues.iter().any(|d| d.severity == Severity::Error),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn dimension_text_on_swing_arc_warns_while_door_leaf_collides() {
+        let mut s = empty_scene();
+        let dim = dimension("dim_t", [40., 160.], [240., 160.], 0.);
+        let geom = compute_dimension_geometry(&dim).expect("dim geometry");
+        let q = geom.text_ink[0];
+        let tc = [
+            (q[0][0] + q[1][0] + q[2][0] + q[3][0]) * 0.25,
+            (q[0][1] + q[1][1] + q[2][1] + q[3][1]) * 0.25,
+        ];
+        let shaft_y = geom.main_line.0[1];
+        let side = if tc[1] >= shaft_y { 1.0 } else { -1.0 };
+        let cy = tc[1] + side * 30.0;
+        let mid_deg = if side > 0.0 { 270.0 } else { 90.0 };
+        s.graphics.push(dim);
+        s.graphics.push(SceneGraphic::Arc {
+            id: "door_1_swing".into(),
+            layer: "SWING".into(),
+            center: [tc[0], cy],
+            radius: 30.0,
+            start_deg: mid_deg - 20.0,
+            end_deg: mid_deg + 20.0,
+            ccw: false,
+            stroke: [0; 3],
+            stroke_width: 1.0,
+            style: StrokeStyle::Dashed,
+            provenance: SourceProvenance::default(),
+        });
+        let issues = lint_scene(&s);
+        assert!(
+            issues.iter().any(|d| d.code == DiagnosticCode::Crossing
+                && d.severity == Severity::Warning
+                && d.target.as_deref() == Some("dim_t <-> door_1")),
+            "{issues:?}"
+        );
+        assert!(
+            !issues.iter().any(|d| d.severity == Severity::Error),
+            "{issues:?}"
+        );
+
+        s.graphics[1] = SceneGraphic::Line {
+            id: "door_1_leaf".into(),
+            layer: "DOORS".into(),
+            p0: [tc[0], tc[1] + side * 0.5],
+            p1: [tc[0], tc[1] + side * 20.0],
+            stroke: [0; 3],
+            stroke_width: 2.0,
+            style: StrokeStyle::Solid,
+            provenance: SourceProvenance::default(),
+        };
+        let issues = lint_scene(&s);
+        assert!(
+            issues.iter().any(|d| d.code == DiagnosticCode::Collision
+                && d.severity == Severity::Error
+                && d.target.as_deref() == Some("dim_t <-> door_1_leaf")),
+            "{issues:?}"
         );
     }
 }

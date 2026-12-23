@@ -1,0 +1,9 @@
+pack("plan")
+units("m")
+theme("blueprint")
+
+maker = room("Maker Studio", x=0.0, y=0.0, w=5.0, h=4.0) {
+    bench_n = fixture("L-Bench N", x=0.4, y=0.2, w=3.2, h=0.75, clearance=0.4)
+    bench_e = fixture("L-Bench E", x=3.85, y=0.95, w=0.85, h=2.4, clearance=0.4)
+}
+door(on=maker, side="south", at=1.5, width=0.92, swing="out", egress=true)

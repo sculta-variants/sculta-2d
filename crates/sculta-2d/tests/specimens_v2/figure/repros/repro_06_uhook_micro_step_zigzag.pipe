@@ -1,0 +1,20 @@
+# Minimal reproducer for FIG-D06: 1->3 fan-out across stacked zones triggers U-hook overshoot & micro-step
+pack("figure")
+units("px")
+theme("clean-light")
+
+ooo_core = zone("OoO Core", sublabel="dynamic scheduling window") {
+    iq = box("Issue Queue", sublabel="64-entry wake/select")
+    rob = box("Reorder Buffer", sublabel="192-entry circular") | east_of(iq, gap=80) | align_y(iq)
+    arf = box("Arch Reg File", sublabel="int + fp + vec") | east_of(rob, gap=68) | align_y(rob)
+}
+
+exec_lanes = zone("Execution Lanes", sublabel="3 parallel asymmetric pipes") | south_of(ooo_core, gap=84) | align_left(ooo_core) {
+    alu = box("ALU", sublabel="Int / Branch / Shift")
+    fpu = box("FPU", sublabel="FMAC / Div / SIMD") | east_of(alu, gap=72) | align_y(alu)
+    lsu = box("Load/Store", sublabel="AGU + LSQ") | east_of(fpu, gap=72) | align_y(fpu)
+}
+
+route(iq.south -> alu.north, role="flow", label="int_uop")
+route(iq.south -> fpu.north, role="flow", label="fp_uop")
+route(iq.south -> lsu.north, role="flow", label="mem_uop")

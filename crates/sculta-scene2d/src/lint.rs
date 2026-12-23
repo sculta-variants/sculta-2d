@@ -147,7 +147,6 @@ pub(crate) fn validate_graphic(g: &SceneGraphic) -> Result<(), &'static str> {
             Ok(())
         }
         SceneGraphic::Dimension {
-            kind,
             p0,
             p1,
             offset,
@@ -164,7 +163,7 @@ pub(crate) fn validate_graphic(g: &SceneGraphic) -> Result<(), &'static str> {
             if !stroke_width.is_finite() || *stroke_width <= 0.0 {
                 return Err("non-finite or non-positive dimension stroke_width");
             }
-            if compute_dimension_geometry(*kind, *p0, *p1, *offset).is_none() {
+            if compute_dimension_geometry(g).is_none() {
                 return Err("degenerate or overflowing dimension geometry");
             }
             Ok(())
@@ -217,73 +216,186 @@ pub(crate) fn rect_is_valid(rect: Rect2D) -> bool {
     rect_is_finite(rect) && rect.x0 <= rect.x1 && rect.y0 <= rect.y1
 }
 
-/// Returns the conservative bounding rectangle covering a `Zone`/`Group` container's
-/// rendered top-left multiline title and optional multiline sublabel.
-///
-/// Mirrors the baseline origin and line-height arithmetic in `render_container_svg`.
-pub(crate) fn container_header_rect(node: &SceneNode, _tokens: &ThemeTokens) -> Option<Rect2D> {
+fn translated(r: Rect2D, x: f64, y: f64) -> Rect2D {
+    Rect2D::new(r.x0 + x, r.y0 + y, r.x1 + x, r.y1 + y)
+}
+
+fn local_text_ink(node: &SceneNode, fonts: Option<&FontInkMeasurer>) -> Option<Vec<Rect2D>> {
+    let titles = split_lines(&node.label);
+    let subtitles = split_lines(node.sublabel.as_deref().unwrap_or_default());
+    let (x, y, sy, anchor) = if node.kind.is_container() {
+        let (x, y, sy) = crate::render::header_baselines(node);
+        (x, y, sy, TextAnchor::Start)
+    } else {
+        let (y, sy) = crate::render::solid_baselines(
+            node,
+            node.rect.height() * 0.5,
+            titles.len(),
+            subtitles.len(),
+        );
+        (node.rect.width() * 0.5, y, sy, TextAnchor::Middle)
+    };
+    let mut result = Vec::new();
+    for (lines, first, size, weight, mono) in [
+        (titles, y, node.font_size, NODE_TITLE_WEIGHT, false),
+        (
+            subtitles,
+            sy,
+            effective_sublabel_size(node.font_size),
+            SUBLABEL_WEIGHT,
+            true,
+        ),
+    ] {
+        for (i, line) in lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+        {
+            let pos = [x, first + i as f64 * size * 1.3];
+            let ink =
+                fonts?.measure_graphic_text_ink(pos, line, size, weight, mono, anchor, 0.0)?;
+            result.push(expand_rect(ink, 1.0)?);
+        }
+    }
+    Some(result)
+}
+
+impl FontInkMeasurer {
+    /// Guarded node-local header ink, excluding fixed screen/modal chrome.
+    /// Recompute after changing the header origin, content, or typography.
+    #[must_use]
+    pub fn measure_header_ink(&self, node: &SceneNode) -> Vec<Rect2D> {
+        if !node.kind.is_container() {
+            return Vec::new();
+        }
+        local_text_ink(node, Some(self)).unwrap_or_else(|| fallback_header(node))
+    }
+
+    /// Find a free corner without changing the field's text or target. None for an
+    /// already-marked field or when the caller must diagnose OVERFLOW.
+    #[must_use]
+    pub fn required_marker(&self, node: &SceneNode) -> Option<crate::RequiredMarker> {
+        if node.kind != NodeKind::FormField
+            || node.label.contains('*')
+            || node.sublabel.as_deref().is_some_and(|s| s.contains('*'))
+        {
+            return None;
+        }
+        let content = local_text_ink(node, Some(self))?;
+        let font_size = node.font_size.clamp(9.0, 12.0);
+        let star = self.measure_graphic_text_ink(
+            [0.0, 0.0],
+            "*",
+            font_size,
+            600,
+            false,
+            TextAnchor::Start,
+            0.0,
+        )?;
+        let (w, h) = (node.rect.width(), node.rect.height());
+        for x in [w - 4.0 - star.x1, 4.0 - star.x0] {
+            for y in [4.0 - star.y0, h - 4.0 - star.y1] {
+                let ink = translated(star, x, y);
+                if marker_fits(node, ink, &content) {
+                    return Some(crate::RequiredMarker {
+                        pos: [x, y],
+                        font_size,
+                        ink,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+fn marker_fits(node: &SceneNode, ink: Rect2D, content: &[Rect2D]) -> bool {
+    rect_is_valid(ink)
+        && ink.area() > 0.0
+        && ink.x0 >= 3.0
+        && ink.y0 >= 3.0
+        && ink.x1 <= node.rect.width() - 3.0
+        && ink.y1 <= node.rect.height() - 3.0
+        && !content.iter().any(|r| r.intersection_area(&ink) > 0.0)
+}
+
+// No measured ink: reserve the entire horizontal band, including blank line advances.
+fn fallback_header(node: &SceneNode) -> Vec<Rect2D> {
+    let (_, y, sy) = crate::render::header_baselines(node);
+    let mut band = None;
+    for (text, first, size) in [
+        (node.label.as_str(), y, node.font_size),
+        (
+            node.sublabel.as_deref().unwrap_or_default(),
+            sy,
+            effective_sublabel_size(node.font_size),
+        ),
+    ] {
+        for (i, line) in split_lines(text).iter().enumerate() {
+            if line.trim().is_empty() || !size.is_finite() || size <= 0.0 {
+                continue;
+            }
+            let baseline = first + i as f64 * size * 1.3;
+            let r = Rect2D::new(
+                0.0,
+                baseline - size,
+                node.rect.width(),
+                baseline + size * 0.3,
+            );
+            band = Some(union_rect(band, r));
+        }
+    }
+    band.into_iter().collect()
+}
+
+/// Scene-space title obstacles plus the real separator, dots and modal close control.
+/// Uses cached node-local ink when present, otherwise measures or falls back to a band.
+#[must_use]
+pub fn container_header_obstacles(
+    node: &SceneNode,
+    fonts: Option<&FontInkMeasurer>,
+) -> Vec<Rect2D> {
+    use crate::render::{HeaderControl, header_chrome};
     if !node.kind.is_container() || !rect_is_valid(node.rect) {
-        return None;
+        return Vec::new();
     }
-
-    let label_lines = split_lines(&node.label);
-    let label_first = label_lines.iter().position(|l| !l.is_empty());
-    let label_last = label_lines.iter().rposition(|l| !l.is_empty());
-
-    let sub_lines = node
-        .sublabel
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(split_lines)
-        .unwrap_or_default();
-    let sub_first = sub_lines.iter().position(|l| !l.is_empty());
-    let sub_last = sub_lines.iter().rposition(|l| !l.is_empty());
-
-    if label_first.is_none() && sub_first.is_none() {
-        return None;
+    let mut rects = if node.presentation.header_ink.is_empty() {
+        local_text_ink(node, fonts).unwrap_or_else(|| fallback_header(node))
+    } else {
+        node.presentation.header_ink.clone()
+    };
+    if let Some((bar, ctrl)) = header_chrome(node) {
+        let w = node.rect.width();
+        let cy = bar * 0.5;
+        rects.push(Rect2D::new(0.0, bar - 0.5, w, bar + 0.5));
+        match ctrl {
+            HeaderControl::Dots => {
+                for d in [28.0, 20.0, 12.0] {
+                    rects.push(Rect2D::new(w - d - 2.2, cy - 2.2, w - d + 2.2, cy + 2.2));
+                }
+            }
+            HeaderControl::Close => rects.push(Rect2D::new(w - 18.1, cy - 4.1, w - 9.9, cy + 4.1)),
+            HeaderControl::None => {}
+        }
     }
+    rects
+        .into_iter()
+        .filter(|r| rect_is_valid(*r))
+        .map(|r| translated(r, node.rect.x0, node.rect.y0))
+        .collect()
+}
 
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut has_header_text = false;
-
-    let valid_label_size = node.font_size.is_finite() && node.font_size > 0.0;
-    if valid_label_size && let (Some(first), Some(last)) = (label_first, label_last) {
-        let label_y0 = node.rect.y0 + node.font_size + 7.0;
-        let label_lh = node.font_size * 1.3;
-        min_y = min_y.min(label_y0 + (first as f64) * label_lh - node.font_size);
-        max_y = max_y.max(label_y0 + (last as f64) * label_lh + node.font_size * 0.3);
-        has_header_text = true;
-    }
-
-    if let (Some(first), Some(last)) = (sub_first, sub_last) {
-        let sub_size = effective_sublabel_size(node.font_size);
-        let sub_lh = sub_size * 1.3;
-        let sub_y0 = if !label_lines.is_empty() && valid_label_size {
-            let label_y0 = node.rect.y0 + node.font_size + 7.0;
-            label_y0 + ((label_lines.len() - 1) as f64) * (node.font_size * 1.3) + sub_lh + 2.0
-        } else {
-            node.rect.y0 + sub_size + 7.0
-        };
-        min_y = min_y.min(sub_y0 + (first as f64) * sub_lh - sub_size);
-        max_y = max_y.max(sub_y0 + (last as f64) * sub_lh + sub_size * 0.3);
-        has_header_text = true;
-    }
-
-    if !min_y.is_finite() || !max_y.is_finite() || !has_header_text {
-        return None;
-    }
-
-    // Reserve the full horizontal header band across the container so title glyphs near either
-    // edge (e.g. `WWW` on a narrow container) cannot be obscured by edge labels, while keeping
-    // the container body below `y1` exempt from collisions.
-    let (x0, x1) = (node.rect.x0, node.rect.x1);
-    let y0 = min_y.max(node.rect.y0).min(node.rect.y1);
-    let y1 = max_y.min(node.rect.y1).max(y0);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    Some(Rect2D::new(x0, y0, x1, y1))
+/// Four finite scene-space stroke strips. Container interiors remain traversable.
+#[must_use]
+pub fn frame_stroke_rects(node: &SceneNode, tokens: ThemeTokens) -> [Rect2D; 4] {
+    let r = node.rect;
+    let h = crate::render::frame_stroke_width(node.kind, tokens) * 0.5;
+    [
+        Rect2D::new(r.x0 - h, r.y0 - h, r.x1 + h, r.y0 + h),
+        Rect2D::new(r.x0 - h, r.y1 - h, r.x1 + h, r.y1 + h),
+        Rect2D::new(r.x0 - h, r.y0 - h, r.x0 + h, r.y1 + h),
+        Rect2D::new(r.x1 - h, r.y0 - h, r.x1 + h, r.y1 + h),
+    ]
 }
 
 fn rect_gap(a: Rect2D, b: Rect2D) -> f64 {
@@ -453,12 +565,16 @@ fn graphic_has_text(graphic: &SceneGraphic) -> bool {
     }
 }
 
-fn scene_has_graphic_text(scene: &Scene2D) -> bool {
+fn scene_needs_ink(scene: &Scene2D) -> bool {
     scene.graphics.iter().any(graphic_has_text)
+        || scene
+            .nodes
+            .iter()
+            .any(|n| n.kind.is_container() || n.presentation.required_marker.is_some())
 }
 
 #[cfg(feature = "bundled-fonts")]
-fn bundled_ink_measurer() -> Option<&'static FontInkMeasurer> {
+pub(crate) fn bundled_ink_measurer() -> Option<&'static FontInkMeasurer> {
     static BUNDLED_INK_MEASURER: OnceLock<Option<FontInkMeasurer>> = OnceLock::new();
     BUNDLED_INK_MEASURER
         .get_or_init(|| FontInkMeasurer::new(&FontRegistry::bundled()).ok())
@@ -510,7 +626,7 @@ pub fn measure_graphic_ink_bounds(
 pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
     #[cfg(feature = "bundled-fonts")]
     {
-        if scene_has_graphic_text(scene) {
+        if scene_needs_ink(scene) {
             return lint_scene_with_ink_measurer(scene, bundled_ink_measurer());
         }
     }
@@ -522,7 +638,7 @@ pub fn lint_scene(scene: &Scene2D) -> Vec<Diagnostic> {
 /// [`SceneGraphic::Dimension`] exact glyph ink extents accurately.
 #[must_use]
 pub fn lint_scene_with_fonts(scene: &Scene2D, fonts: Option<&FontRegistry>) -> Vec<Diagnostic> {
-    if scene_has_graphic_text(scene)
+    if scene_needs_ink(scene)
         && let Some(registry) = fonts
     {
         #[cfg(feature = "bundled-fonts")]
@@ -747,7 +863,9 @@ fn lint_scene_with_ink_measurer(
         });
     }
 
-    // 3. Label-on-unrelated-solid-node and container-header COLLISION (error) using R-tree lookup.
+    annotation_lints(scene, ink_measurer, &mut diagnostics);
+
+    // 3. Label-on-unrelated-solid-node COLLISION (error) using R-tree lookup.
     let node_tree = RTree::bulk_load(node_items.clone());
     for label in &labels_sorted {
         if !rect_is_valid(label.rect) {
@@ -757,7 +875,7 @@ fn lint_scene_with_ink_measurer(
             [label.rect.x0, label.rect.y0],
             [label.rect.x1, label.rect.y1],
         );
-        let mut hits: Vec<(String, f64, bool)> = Vec::new();
+        let mut hits: Vec<(String, f64)> = Vec::new();
         for candidate in node_tree.locate_in_envelope_intersecting(&env) {
             let Some(node) = node_map.get(candidate.id.as_str()) else {
                 continue;
@@ -765,34 +883,21 @@ fn lint_scene_with_ink_measurer(
             if node.id == label.owner_id {
                 continue;
             }
-            if node.kind.is_container() {
-                if let Some(header_rect) = container_header_rect(node, &tokens) {
-                    let area = label.rect.intersection_area(&header_rect);
-                    if area > OVERLAP_EPS_AREA {
-                        hits.push((format!("{}.header", node.id), area, true));
-                    }
-                }
+            if node.kind.is_container() || node.kind == NodeKind::Projection {
                 continue;
             }
             let area = label.rect.intersection_area(&node.rect);
             if area > OVERLAP_EPS_AREA {
-                hits.push((node.id.clone(), area, false));
+                hits.push((node.id.clone(), area));
             }
         }
         hits.sort_by(|a, b| a.0.cmp(&b.0));
-        for (target_id, area, is_header) in hits {
+        for (target_id, area) in hits {
             let line = label.provenance.span.line;
-            let message = if is_header {
-                format!(
-                    "Label `{}` overlaps container header `{target_id}` by {area:.1} sq units.",
-                    label.id
-                )
-            } else {
-                format!(
-                    "Label `{}` overlaps unrelated node `{target_id}` by {area:.1} sq units.",
-                    label.id
-                )
-            };
+            let message = format!(
+                "Label `{}` overlaps unrelated node `{target_id}` by {area:.1} sq units.",
+                label.id
+            );
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Collision,
                 severity: Severity::Error,
@@ -1146,17 +1251,13 @@ fn lint_scene_with_ink_measurer(
             }
             SceneGraphic::Dimension {
                 id,
-                kind,
                 p0,
-                p1,
-                offset,
                 label,
                 text_color,
                 font_size,
                 ..
             } if !label.trim().is_empty() => {
-                let anchor_pt = compute_dimension_geometry(*kind, *p0, *p1, *offset)
-                    .map_or(*p0, |g| g.text_pos);
+                let anchor_pt = compute_dimension_geometry(graphic).map_or(*p0, |g| g.text_pos);
                 let bg = containing_node_fill(&nodes_sorted, anchor_pt, tokens.background);
                 check_text_accessibility(
                     &mut diagnostics,
@@ -1630,16 +1731,12 @@ fn graphic_bounds(
             }
         }
         SceneGraphic::Dimension {
-            kind,
             p0,
             p1,
-            offset,
-            label,
-            font_size,
             stroke_width,
             ..
         } => {
-            let geom = compute_dimension_geometry(*kind, *p0, *p1, *offset)
+            let geom = compute_dimension_geometry(graphic)
                 .ok_or("degenerate or overflowing dimension geometry")?;
             let ext_half = (*stroke_width * 0.75).max(0.75) * 0.5;
             let main_half = *stroke_width * 0.5;
@@ -1668,18 +1765,9 @@ fn graphic_bounds(
                 acc = Some(union_rect(acc, wr));
             }
 
-            if !label.is_empty() {
-                let text_r = measure_text_bounds(
-                    geom.text_pos,
-                    label,
-                    *font_size,
-                    DIMENSION_LABEL_WEIGHT,
-                    true,
-                    TextAnchor::Middle,
-                    0.0,
-                    ink_measurer,
-                )
-                .ok_or("overflowing dimension label bounds")?;
+            for quad in &geom.text_ink {
+                let text_r =
+                    bounds_from_points(quad).ok_or("overflowing dimension label bounds")?;
                 acc = Some(union_rect(acc, text_r));
             }
 
@@ -1792,4 +1880,645 @@ pub fn repel_points_rstar(points: &[[f64; 2]], min_dist: f64, max_iters: usize) 
     }
 
     out
+}
+
+// Annotation collision primitives. Only envelopes enter rstar. The narrow phase always
+// uses the four ink corners in baseline order and the finite painted shape.
+type Point = [f64; 2];
+type Quad = [Point; 4];
+
+fn corners(r: Rect2D) -> Quad {
+    [[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]]
+}
+
+fn minus(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn norm(a: Point) -> f64 {
+    a[0].hypot(a[1])
+}
+
+fn edges(q: &Quad) -> impl Iterator<Item = (Point, Point)> + '_ {
+    (0..4).map(|i| (q[i], q[(i + 1) % 4]))
+}
+
+fn overlap(a: &Quad, b: &Quad) -> bool {
+    // Separating axes for the two oriented rectangles. Touching edges are legal.
+    [a, b].into_iter().all(|q| {
+        edges(q).take(2).all(|(p, r)| {
+            let axis = minus(r, p);
+            let interval = |points: &Quad| {
+                points
+                    .iter()
+                    .map(|&pt| dot(minus(pt, p), axis))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    })
+            };
+            let (a0, a1) = interval(a);
+            let (b0, b1) = interval(b);
+            a1.min(b1) > a0.max(b0) + 1e-9
+        })
+    })
+}
+
+fn point_quad_distance(p: Point, q: &Quad) -> f64 {
+    // Project onto the two orthogonal edges from corner zero.
+    let excess = |i: usize| {
+        let v = minus(q[i], q[0]);
+        let len = norm(v);
+        let u = dot(minus(p, q[0]), v) / len;
+        (-u).max(u - len).max(0.0)
+    };
+    excess(1).hypot(excess(3))
+}
+
+fn stroke_quad(a: Point, b: Point, half: f64) -> Option<Quad> {
+    let [dx, dy] = minus(b, a);
+    let len = dx.hypot(dy);
+    if len <= 1e-9 {
+        return None;
+    }
+    let (x, y) = (-dy * half / len, dx * half / len);
+    Some([
+        [a[0] + x, a[1] + y],
+        [b[0] + x, b[1] + y],
+        [b[0] - x, b[1] - y],
+        [a[0] - x, a[1] - y],
+    ])
+}
+
+#[derive(Clone, Copy)]
+struct ArcStroke {
+    center: Point,
+    radius: f64,
+    start: f64,
+    end: f64,
+    ccw: bool,
+    half: f64,
+}
+
+impl ArcStroke {
+    fn hits(self, q: &Quad) -> bool {
+        let Self {
+            center,
+            radius,
+            start,
+            end,
+            ccw,
+            half,
+        } = self;
+        let sweep = arc_sweep_deg(start, end, ccw);
+        let on_arc = |p: Point| {
+            let angle = p[1].atan2(p[0]).to_degrees();
+            let d = if ccw { start - angle } else { angle - start };
+            d.rem_euclid(360.0) <= sweep + 1e-8
+        };
+        for angle in [start, end] {
+            let (s, c) = angle.to_radians().sin_cos();
+            if point_quad_distance([center[0] + radius * c, center[1] + radius * s], q) < half {
+                return true;
+            }
+        }
+        // Distance minima occur at an endpoint, perpendicular foot or circle root.
+        // Restrict all candidates to both the finite edge and the signed sweep.
+        edges(q).any(|(a, b)| {
+            let v = minus(b, a);
+            let rel = minus(a, center);
+            let vv = dot(v, v);
+            if vv <= 0.0 {
+                return false;
+            }
+            let t = -dot(rel, v) / vv;
+            let at = |k: f64| [rel[0] + k * v[0], rel[1] + k * v[1]];
+            let foot = at(t);
+            let delta = ((radius * radius - dot(foot, foot)) / vv).max(0.0).sqrt();
+            [0.0, 1.0, t, t - delta, t + delta].into_iter().any(|k| {
+                if !(0.0..=1.0).contains(&k) {
+                    return false;
+                }
+                let p = at(k);
+                (norm(p) - radius).abs() < half && on_arc(p)
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Paint {
+    Fill(Rect2D),
+    Segment(Point, Point, f64),
+    Arc(ArcStroke),
+}
+
+impl Paint {
+    fn bounds(self) -> Option<Rect2D> {
+        match self {
+            Self::Fill(r) => rect_is_valid(r).then_some(r),
+            Self::Segment(a, b, h) => expand_rect(bounds_from_points(&[a, b])?, h),
+            Self::Arc(a) => expand_rect(
+                arc_bounds(a.center, a.radius, a.start, a.end, a.ccw),
+                a.half,
+            ),
+        }
+    }
+
+    fn hits(self, q: &Quad) -> bool {
+        match self {
+            Self::Fill(r) => overlap(q, &corners(r)),
+            Self::Segment(a, b, h) => {
+                stroke_quad(a, b, h).is_some_and(|strip| overlap(q, &strip))
+                    || point_quad_distance(a, q) < h
+                    || point_quad_distance(b, q) < h
+            }
+            Self::Arc(a) => a.hits(q),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Frame,
+    Wall,
+    Fixture,
+    Outline,
+    Door,
+    Swing,
+    Shaft,
+    Witness,
+}
+
+#[derive(Clone, Copy)]
+struct Object<'a> {
+    id: &'a str,
+    line: u32,
+    role: Surface,
+    paint: Paint,
+}
+
+type PaintIndex<'a> = RTree<SpatialItem<Object<'a>>>;
+
+fn paint_index(scene: &Scene2D) -> PaintIndex<'_> {
+    use Surface::{Door, Fixture, Frame, Outline, Shaft, Swing, Wall, Witness};
+    let tokens = ThemeTokens::for_theme(scene.theme);
+    let mut objects = Vec::new();
+    let mut add = |id, line, role, paint: Paint| {
+        if let Some(rect) = paint.bounds() {
+            objects.push(SpatialItem {
+                id: Object {
+                    id,
+                    line,
+                    role,
+                    paint,
+                },
+                rect,
+            });
+        }
+    };
+    for n in &scene.nodes {
+        if !rect_is_valid(n.rect) {
+            continue;
+        }
+        let line = n.provenance.span.line;
+        match n.kind {
+            NodeKind::Fixture => add(n.id.as_str(), line, Fixture, Paint::Fill(n.rect)),
+            NodeKind::Wall => add(n.id.as_str(), line, Wall, Paint::Fill(n.rect)),
+            kind if kind.is_container() => {
+                for strip in frame_stroke_rects(n, tokens) {
+                    add(n.id.as_str(), line, Frame, Paint::Fill(strip));
+                }
+            }
+            _ => {}
+        }
+    }
+    for g in &scene.graphics {
+        let id = g.id();
+        let line = g.provenance().span.line;
+        if validate_graphic(g).is_err() {
+            continue;
+        }
+        match g {
+            SceneGraphic::Line {
+                layer,
+                p0,
+                p1,
+                stroke_width,
+                ..
+            } => {
+                // The CAD producer emits these construction marks on configurable layers.
+                // Door breaks erase wall paint, they are not leaves.
+                if id.starts_with("g_hatch_")
+                    || id.starts_with("g_cl_")
+                    || layer.eq_ignore_ascii_case("HATCH")
+                    || layer.eq_ignore_ascii_case("CENTERLINE")
+                    || (layer == "DOORS" && id.ends_with("_break"))
+                {
+                    continue;
+                }
+                let role = if layer == "DOORS" { Door } else { Outline };
+                add(id, line, role, Paint::Segment(*p0, *p1, stroke_width * 0.5));
+            }
+            SceneGraphic::Polyline {
+                points,
+                closed,
+                stroke_width,
+                ..
+            } => {
+                for pair in points.windows(2) {
+                    add(
+                        id,
+                        line,
+                        Outline,
+                        Paint::Segment(pair[0], pair[1], stroke_width * 0.5),
+                    );
+                }
+                if *closed {
+                    add(
+                        id,
+                        line,
+                        Outline,
+                        Paint::Segment(points[points.len() - 1], points[0], stroke_width * 0.5),
+                    );
+                }
+            }
+            SceneGraphic::Arc {
+                layer,
+                center,
+                radius,
+                start_deg,
+                end_deg,
+                ccw,
+                stroke_width,
+                ..
+            } => {
+                let role = if layer == "SWING" { Swing } else { Outline };
+                add(
+                    id,
+                    line,
+                    role,
+                    Paint::Arc(ArcStroke {
+                        center: *center,
+                        radius: *radius,
+                        start: *start_deg,
+                        end: *end_deg,
+                        ccw: *ccw,
+                        half: stroke_width * 0.5,
+                    }),
+                );
+            }
+            SceneGraphic::Circle {
+                center,
+                radius,
+                stroke_width,
+                ..
+            } => {
+                add(
+                    id,
+                    line,
+                    Outline,
+                    Paint::Arc(ArcStroke {
+                        center: *center,
+                        radius: *radius,
+                        start: 0.0,
+                        end: 360.0,
+                        ccw: false,
+                        half: stroke_width * 0.5,
+                    }),
+                );
+            }
+            SceneGraphic::Dimension { stroke_width, .. } => {
+                if let Some(geom) = compute_dimension_geometry(g) {
+                    let (a, b) = geom.main_line;
+                    add(id, line, Shaft, Paint::Segment(a, b, stroke_width * 0.5));
+                    for (a, b) in geom.extension_lines {
+                        add(
+                            id,
+                            line,
+                            Witness,
+                            Paint::Segment(a, b, (stroke_width * 0.75).max(0.75) * 0.5),
+                        );
+                    }
+                }
+            }
+            SceneGraphic::Text { .. } => {}
+        }
+    }
+    RTree::bulk_load(objects)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InkKind<'a> {
+    Label(&'a str),
+    Header,
+    Room,
+    Dimension,
+    Marker,
+}
+
+#[derive(Clone, Copy)]
+struct Ink<'a> {
+    id: &'a str,
+    line: u32,
+    kind: InkKind<'a>,
+    quad: Quad,
+}
+
+impl Ink<'_> {
+    fn name(self) -> String {
+        match self.kind {
+            InkKind::Room | InkKind::Header => format!("{}.header", self.id),
+            InkKind::Marker => format!("{}.required", self.id),
+            _ => self.id.to_owned(),
+        }
+    }
+
+    fn obstructed(self, obj: Object<'_>) -> bool {
+        use Surface::{Door, Fixture, Frame, Outline, Shaft, Swing, Wall, Witness};
+        let relevant = match self.kind {
+            InkKind::Label(owner) => obj.role == Frame && owner != obj.id,
+            InkKind::Room => matches!(
+                obj.role,
+                Fixture | Door | Swing | Wall | Outline | Shaft | Witness
+            ),
+            InkKind::Dimension => true,
+            InkKind::Marker => obj.id != self.id,
+            InkKind::Header => false,
+        };
+        relevant && obj.paint.hits(&self.quad)
+    }
+}
+
+/// Test a proposed room or corridor header against the same painted shapes as strict
+/// lint. Set the candidate's local origin and refresh its ink first. Nodes need not move.
+#[must_use]
+pub fn room_title_is_clear(
+    node: &SceneNode,
+    scene: &Scene2D,
+    fonts: Option<&FontInkMeasurer>,
+) -> bool {
+    let index = paint_index(scene);
+    container_header_obstacles(node, fonts)
+        .into_iter()
+        .all(|r| {
+            let ink = Ink {
+                id: &node.id,
+                line: node.provenance.span.line,
+                kind: InkKind::Room,
+                quad: corners(r),
+            };
+            let env = AABB::from_corners([r.x0, r.y0], [r.x1, r.y1]);
+            Rect2D::overflow_amount(r, node.rect) == 0.0
+                && !index
+                    .locate_in_envelope_intersecting(&env)
+                    .any(|o| ink.obstructed(o.id))
+        })
+}
+
+// Identical repeated measurements produce the pack's DATA_INK_HYGIENE warning.
+// Different witness pairs, labels or text positions still require collision testing.
+fn identical_measurement(a: &SceneGraphic, b: &SceneGraphic) -> bool {
+    match (a, b) {
+        (
+            SceneGraphic::Dimension {
+                kind: ka,
+                p0: a0,
+                p1: a1,
+                label: la,
+                font_size: sa,
+                ..
+            },
+            SceneGraphic::Dimension {
+                kind: kb,
+                p0: b0,
+                p1: b1,
+                label: lb,
+                font_size: sb,
+                ..
+            },
+        ) => ka == kb && la == lb && sa == sb && ((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0)),
+        _ => false,
+    }
+}
+
+fn annotation_lints(
+    scene: &Scene2D,
+    fonts: Option<&FontInkMeasurer>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    use InkKind::{Dimension, Header, Label, Marker, Room};
+    let mut dimensions = BTreeMap::new();
+    let mut items = Vec::new();
+    let mut add = |id, line, kind, quad: Quad| {
+        if let Some(rect) = bounds_from_points(&quad)
+            && rect.area() > 0.0
+        {
+            items.push(SpatialItem {
+                id: Ink {
+                    id,
+                    line,
+                    kind,
+                    quad,
+                },
+                rect,
+            });
+        }
+    };
+    for label in &scene.labels {
+        if rect_is_valid(label.rect) {
+            add(
+                label.id.as_str(),
+                label.provenance.span.line,
+                Label(&label.owner_id),
+                corners(label.rect),
+            );
+        }
+    }
+    for node in &scene.nodes {
+        let line = node.provenance.span.line;
+        if node.kind.is_container() {
+            let kind = if matches!(node.kind, NodeKind::Room | NodeKind::Corridor) {
+                Room
+            } else {
+                Header
+            };
+            for r in container_header_obstacles(node, fonts) {
+                add(node.id.as_str(), line, kind, corners(r));
+            }
+        }
+        if let Some(marker) = node.presentation.required_marker {
+            let r = translated(marker.ink, node.rect.x0, node.rect.y0);
+            add(node.id.as_str(), line, Marker, corners(r));
+            let content = local_text_ink(node, fonts).unwrap_or_default();
+            if !marker_fits(node, marker.ink, &content) {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Overflow,
+                    severity: Severity::Error,
+                    target: Some(format!("{}.required", node.id)),
+                    location: Some(Location {
+                        page: None,
+                        line: (line > 0).then_some(line),
+                        bbox: Some(bbox_of(r)),
+                    }),
+                    message: format!(
+                        "Required marker does not fit clear of the text and border of `{}`.",
+                        node.id
+                    ),
+                    measured: None,
+                    limit: None,
+                    hint: Some("Increase the field width or height.".into()),
+                });
+            }
+        }
+    }
+    for g in &scene.graphics {
+        if let Some(geom) = compute_dimension_geometry(g) {
+            dimensions.insert(g.id(), g);
+            for q in geom.text_ink {
+                add(g.id(), g.provenance().span.line, Dimension, q);
+            }
+        }
+    }
+    if items.is_empty()
+        && !scene
+            .graphics
+            .iter()
+            .any(|g| matches!(g, SceneGraphic::Dimension { .. }))
+    {
+        return;
+    }
+    let ink = RTree::bulk_load(items);
+    let paint = paint_index(scene);
+    let mut findings = BTreeMap::new();
+    let mut record = |a: String, b: String, line: u32, r: Rect2D, s: Rect2D, warning: bool| {
+        let target = format!("{a} <-> {b}");
+        let bbox = [
+            r.x0.max(s.x0),
+            r.y0.max(s.y0),
+            r.x1.min(s.x1),
+            r.y1.min(s.y1),
+        ];
+        let (code, severity, message, hint) = if warning {
+            (
+                DiagnosticCode::Crossing,
+                Severity::Warning,
+                format!("Dimension `{a}` crosses door swing `{b}`."),
+                "Move the dimension beyond the swept door radius plus stroke clearance.",
+            )
+        } else {
+            (
+                DiagnosticCode::Collision,
+                Severity::Error,
+                format!("Text or label `{a}` overlaps `{b}`."),
+                "Move the annotation or adjust its offset to clear the painted geometry.",
+            )
+        };
+        findings
+            .entry((warning, target.clone()))
+            .or_insert(Diagnostic {
+                code,
+                severity,
+                target: Some(target),
+                location: Some(Location {
+                    page: None,
+                    line: (line > 0).then_some(line),
+                    bbox: Some(bbox),
+                }),
+                message,
+                measured: None,
+                limit: None,
+                hint: Some(hint.to_owned()),
+            });
+    };
+    for item in &ink {
+        let a = item.id;
+        for other in ink.locate_in_envelope_intersecting(&item.envelope()) {
+            let b = other.id;
+            let check = match (a.kind, b.kind) {
+                (Dimension, Dimension) => {
+                    a.id < b.id
+                        && !(a.quad == b.quad
+                            && identical_measurement(dimensions[a.id], dimensions[b.id]))
+                }
+                (Dimension, Room | Header | Marker) => true,
+                (Label(owner), Header | Room | Marker | Dimension) => owner != b.id,
+                (Marker, Header | Room) => true,
+                _ => false,
+            };
+            if check && overlap(&a.quad, &b.quad) {
+                record(
+                    a.name(),
+                    b.name(),
+                    a.line.max(b.line),
+                    item.rect,
+                    other.rect,
+                    false,
+                );
+            }
+        }
+        for other in paint.locate_in_envelope_intersecting(&item.envelope()) {
+            let obj = other.id;
+            if a.obstructed(obj) {
+                if a.kind == Dimension && obj.role == Surface::Swing {
+                    let door = obj.id.strip_suffix("_swing").unwrap_or(obj.id);
+                    record(
+                        a.name(),
+                        door.to_owned(),
+                        a.line.max(obj.line),
+                        item.rect,
+                        other.rect,
+                        true,
+                    );
+                } else {
+                    let name = if obj.role == Surface::Frame {
+                        format!("{}.frame", obj.id)
+                    } else {
+                        obj.id.to_owned()
+                    };
+                    record(
+                        a.name(),
+                        name,
+                        a.line.max(obj.line),
+                        item.rect,
+                        other.rect,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    // Physical swing/egress is checked independently by the plan pack. Here only
+    // annotation strokes are compared, never witnesses against the measured part.
+    for item in &paint {
+        let a = item.id;
+        if !matches!(a.role, Surface::Shaft | Surface::Witness) {
+            continue;
+        }
+        let Paint::Segment(p, q, h) = a.paint else {
+            continue;
+        };
+        let Some(strip) = stroke_quad(p, q, h) else {
+            continue;
+        };
+        for other in paint.locate_in_envelope_intersecting(&item.envelope()) {
+            let b = other.id;
+            if matches!(b.role, Surface::Door | Surface::Swing) && b.paint.hits(&strip) {
+                let door =
+                    b.id.strip_suffix("_swing")
+                        .or_else(|| b.id.strip_suffix("_leaf"))
+                        .unwrap_or(b.id);
+                record(
+                    a.id.to_owned(),
+                    door.to_owned(),
+                    a.line.max(b.line),
+                    item.rect,
+                    other.rect,
+                    true,
+                );
+            }
+        }
+    }
+    diagnostics.extend(findings.into_values());
 }

@@ -5,12 +5,13 @@ use std::error::Error;
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
+use sculta_core::lint::Rect2D;
 use sculta_core::meta::{
     BoundsMeta, ProducerMeta, SCHEMA_VERSION, SafeZone, ScultaMeta, SemanticAnchor,
 };
 use sculta_core::proof::{RgbaImage, encode_png};
 
-use crate::fonts::{FontRegistry, verify_font_registry};
+use crate::fonts::{FontInkMeasurer, FontRegistry, verify_font_registry};
 use crate::ir::{
     DimensionKind, NodeKind, Scene2D, SceneEdge, SceneGraphic, SceneNode, StrokeStyle, TextAnchor,
 };
@@ -129,7 +130,7 @@ fn format_scale(val: f64) -> String {
 /// Shared derived geometry for linear, radial, and diametric [`SceneGraphic::Dimension`]
 /// annotations, consumed uniformly by `lint.rs`, `render.rs`, and `dxf.rs`.
 #[derive(Debug, Clone)]
-pub(crate) struct DimensionGeometry {
+pub struct DimensionGeometry {
     /// Extension lines (linear dimensions when `offset.abs() > 1e-6`).
     pub extension_lines: Vec<([f64; 2], [f64; 2])>,
     /// Main dimension line (`Linear`: `d0 -> d1`, `Radial`: `p0 -> end`, `Diameter`: `p0 -> end`).
@@ -140,6 +141,10 @@ pub(crate) struct DimensionGeometry {
     pub center_marks: Vec<([f64; 2], [f64; 2])>,
     /// Label anchor position (horizontal `Middle`, baseline `text_pos[1]`).
     pub text_pos: [f64; 2],
+    /// Clockwise angle of the readable baseline.
+    pub rotation_deg: f64,
+    /// Measured, rotated ink quad per nonblank line in scene coordinates.
+    pub text_ink: Vec<[[f64; 2]; 4]>,
     /// DXF `DIMENSION` definition point (`Linear`: `d1`, `Radial`: `p0`, `Diameter`: `p0`).
     pub def_point: [f64; 2],
     /// Measured physical distance in render units (`|p1 - p0|`).
@@ -162,13 +167,79 @@ fn dim_arrow_wedge(tip: [f64; 2], dir_x: f64, dir_y: f64) -> [[f64; 2]; 3] {
     [tip, [bx + px, by + py], [bx - px, by - py]]
 }
 
-pub(crate) fn compute_dimension_geometry(
-    kind: DimensionKind,
-    p0: [f64; 2],
-    p1: [f64; 2],
-    offset: f64,
-) -> Option<DimensionGeometry> {
-    if !pt_is_finite(p0) || !pt_is_finite(p1) || !offset.is_finite() {
+impl FontInkMeasurer {
+    /// Measure dimension text before translation or rotation. Store on the dimension so
+    /// font-free SVG and DXF export use the very same metrics as the producer.
+    #[must_use]
+    pub fn measure_dimension_ink(&self, label: &str, font_size: f64) -> Vec<Rect2D> {
+        dimension_lines(label, font_size, Some(self))
+    }
+}
+
+fn dimension_lines(label: &str, size: f64, fonts: Option<&FontInkMeasurer>) -> Vec<Rect2D> {
+    split_lines(label)
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, line)| {
+            let y = i as f64 * size * 1.3;
+            fonts
+                .and_then(|m| {
+                    m.measure_graphic_text_ink(
+                        [0.0, y],
+                        line,
+                        size,
+                        500,
+                        true,
+                        TextAnchor::Middle,
+                        0.0,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    // Default mono advances are 0.6 em. Reserve the full line
+                    // cell for diacritics and a descent for letters below the baseline.
+                    let half = line.chars().count() as f64 * size * 0.30;
+                    let ascent = if line.is_ascii() { 0.8 } else { 1.0 };
+                    let desc = if line.is_ascii()
+                        && !line.contains(['g', 'j', 'p', 'q', 'y', ',', '_', '(', ')', '[', ']'])
+                    {
+                        0.02
+                    } else {
+                        0.25
+                    };
+                    Rect2D::new(-half, y - size * ascent, half, y + size * desc)
+                })
+        })
+        .collect()
+}
+
+/// Single pose for SVG, proof, anonymous DXF blocks, clipping, and strict collision tests.
+/// Old scenes without baked metrics use the bundled faces or conservative mono metrics.
+#[must_use]
+pub fn compute_dimension_geometry(graphic: &SceneGraphic) -> Option<DimensionGeometry> {
+    let SceneGraphic::Dimension {
+        kind,
+        p0,
+        p1,
+        offset,
+        label,
+        label_ink,
+        font_size,
+        stroke_width,
+        ..
+    } = graphic
+    else {
+        return None;
+    };
+    let (p0, p1, offset) = (*p0, *p1, *offset);
+    if !pt_is_finite(p0)
+        || !pt_is_finite(p1)
+        || !offset.is_finite()
+        || !font_size.is_finite()
+        || *font_size <= 0.0
+        || !stroke_width.is_finite()
+        || *stroke_width <= 0.0
+    {
         return None;
     }
     let dx = p1[0] - p0[0];
@@ -177,103 +248,126 @@ pub(crate) fn compute_dimension_geometry(
     if !len.is_finite() || len <= 1e-9 {
         return None;
     }
-    let ux = dx / len;
-    let uy = dy / len;
-
-    let geom = match kind {
-        DimensionKind::Linear => {
-            let nx = -uy;
-            let ny = ux;
-            let d0 = [p0[0] + nx * offset, p0[1] + ny * offset];
-            let d1 = [p1[0] + nx * offset, p1[1] + ny * offset];
-            let mid = [(d0[0] + d1[0]) * 0.5, (d0[1] + d1[1]) * 0.5];
-            let label_shift = if offset > 0.0 { 4.0 } else { -4.0 };
-            let text_pos = if uy.abs() <= ux.abs() {
-                [mid[0], mid[1] - 4.0]
-            } else {
-                [mid[0] + nx * label_shift, mid[1] + ny * label_shift]
-            };
-            let extension_lines = if offset.abs() > 1e-6 {
-                vec![(p0, d0), (p1, d1)]
-            } else {
-                Vec::new()
-            };
-            DimensionGeometry {
-                extension_lines,
-                main_line: (d0, d1),
-                wedges: vec![dim_arrow_wedge(d0, -ux, -uy), dim_arrow_wedge(d1, ux, uy)],
-                center_marks: Vec::new(),
-                text_pos,
-                def_point: d1,
-                measurement_render: len,
-                leader_len_render: 0.0,
-            }
-        }
-        DimensionKind::Radial => {
-            let end = if offset.abs() > 1e-6 {
-                [p1[0] + ux * offset.abs(), p1[1] + uy * offset.abs()]
-            } else {
-                p1
-            };
-            let text_pos = if offset.abs() > 1e-6 {
-                [end[0] + ux * 4.0, end[1] - 4.0]
-            } else {
-                [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5 - 4.0]
-            };
-            let cross = 3.0;
-            DimensionGeometry {
-                extension_lines: Vec::new(),
-                main_line: (p0, end),
-                wedges: vec![dim_arrow_wedge(p1, ux, uy)],
-                center_marks: vec![
-                    ([p0[0] - cross, p0[1]], [p0[0] + cross, p0[1]]),
-                    ([p0[0], p0[1] - cross], [p0[0], p0[1] + cross]),
-                ],
-                text_pos,
-                def_point: p0,
-                measurement_render: len,
-                leader_len_render: offset.abs(),
-            }
-        }
-        DimensionKind::Diameter => {
-            let center = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
-            let leader_len = offset.abs();
-            let end = if leader_len > 1e-6 {
-                [p1[0] + ux * leader_len, p1[1] + uy * leader_len]
-            } else {
-                p1
-            };
-            let text_pos = if leader_len > 1e-6 {
-                if uy > 0.0 {
-                    [end[0] + ux * 4.0, end[1] + uy * 8.0 + 4.0]
-                } else {
-                    [end[0] + ux * 4.0, end[1] + uy * 4.0 - 4.0]
-                }
-            } else {
-                [center[0], center[1] - 4.0]
-            };
-            let cross = 3.0;
-            DimensionGeometry {
-                extension_lines: Vec::new(),
-                main_line: (p0, end),
-                wedges: vec![dim_arrow_wedge(p0, -ux, -uy), dim_arrow_wedge(p1, ux, uy)],
-                center_marks: vec![
-                    (
-                        [center[0] - cross, center[1]],
-                        [center[0] + cross, center[1]],
-                    ),
-                    (
-                        [center[0], center[1] - cross],
-                        [center[0], center[1] + cross],
-                    ),
-                ],
-                text_pos,
-                def_point: p0,
-                measurement_render: len,
-                leader_len_render: leader_len,
-            }
-        }
+    let (ux, uy) = (dx / len, dy / len);
+    let measured;
+    let lines = if label_ink.is_empty() {
+        #[cfg(feature = "bundled-fonts")]
+        let fonts = crate::lint::bundled_ink_measurer();
+        #[cfg(not(feature = "bundled-fonts"))]
+        let fonts = None;
+        measured = dimension_lines(label, *font_size, fonts);
+        &measured
+    } else {
+        label_ink
     };
+    if lines.iter().any(|&r| !rect_is_valid(r)) {
+        return None;
+    }
+    let ink = lines
+        .iter()
+        .copied()
+        .reduce(|a, b| {
+            Rect2D::new(
+                a.x0.min(b.x0),
+                a.y0.min(b.y0),
+                a.x1.max(b.x1),
+                a.y1.max(b.y1),
+            )
+        })
+        .unwrap_or(Rect2D::new(0.0, 0.0, 0.0, 0.0));
+    let gap = stroke_width * 0.5 + 3.0;
+    let mut geom = DimensionGeometry {
+        extension_lines: Vec::new(),
+        main_line: (p0, p1),
+        wedges: vec![dim_arrow_wedge(p1, ux, uy)],
+        center_marks: Vec::new(),
+        text_pos: p1,
+        rotation_deg: 0.0,
+        text_ink: Vec::new(),
+        def_point: p0,
+        measurement_render: len,
+        leader_len_render: 0.0,
+    };
+    match kind {
+        DimensionKind::Linear => {
+            let d0 = [p0[0] - uy * offset, p0[1] + ux * offset];
+            let d1 = [p1[0] - uy * offset, p1[1] + ux * offset];
+            geom.main_line = (d0, d1);
+            geom.def_point = d1;
+            geom.wedges = vec![dim_arrow_wedge(d0, -ux, -uy), dim_arrow_wedge(d1, ux, uy)];
+            if offset.abs() > 1e-6 {
+                geom.extension_lines = vec![(p0, d0), (p1, d1)];
+            }
+            // Canonical half-turn: reversed witnesses cannot invert the text.
+            geom.rotation_deg = (dy.atan2(dx).to_degrees() + 90.0).rem_euclid(180.0) - 90.0;
+            let (sin, cos) = geom.rotation_deg.to_radians().sin_cos();
+            // Compact dimensions sit above the shaft. When there is enough
+            // witness length for a full line and both clearances, place below
+            // with a bounded standoff. Reversing the span never flips the label.
+            let clearance = gap.max(stroke_width * 0.5 + (offset.abs() / 4.0).min(0.8 * font_size));
+            let short = ink.width() + 2.0 * gap > len;
+            let below =
+                !short && offset.abs() >= ink.height().max(font_size * 1.3) + 2.0 * clearance;
+            let shift = if below {
+                clearance - ink.y0
+            } else {
+                -gap - ink.y1
+            };
+            // When the text cannot fit between witnesses, end before the first arrow.
+            let along = if short {
+                -len * 0.5 - gap - ink.x1
+            } else {
+                0.0
+            };
+            geom.text_pos = [
+                (d0[0] + d1[0]) * 0.5 - sin * shift + cos * along,
+                (d0[1] + d1[1]) * 0.5 + cos * shift + sin * along,
+            ];
+        }
+        DimensionKind::Radial | DimensionKind::Diameter => {
+            let end = [p1[0] + ux * offset.abs(), p1[1] + uy * offset.abs()];
+            geom.main_line = (p0, end);
+            geom.leader_len_render = offset.abs();
+            let [cx, cy] = if *kind == DimensionKind::Diameter {
+                geom.wedges.insert(0, dim_arrow_wedge(p0, -ux, -uy));
+                [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5]
+            } else {
+                p0
+            };
+            geom.center_marks = vec![
+                ([cx - 3.0, cy], [cx + 3.0, cy]),
+                ([cx, cy - 3.0], [cx, cy + 3.0]),
+            ];
+            // A horizontal label beyond the terminal Y plane clears the entire leader.
+            // For shallow leaders also keep the near edge past the circumference.
+            let x = if ux.abs() <= uy.abs() {
+                end[0]
+            } else if ux > 0.0 {
+                end[0].max(p1[0] + gap - ink.x0)
+            } else {
+                end[0].min(p1[0] - gap - ink.x1)
+            };
+            let y = if uy > 0.0 {
+                end[1] + gap - ink.y0
+            } else {
+                end[1] - gap - ink.y1
+            };
+            geom.text_pos = [x, y];
+        }
+    }
+    let (sin, cos) = geom.rotation_deg.to_radians().sin_cos();
+    for r in lines {
+        let quad = [[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]].map(|[x, y]| {
+            [
+                geom.text_pos[0] + cos * x - sin * y,
+                geom.text_pos[1] + sin * x + cos * y,
+            ]
+        });
+        if !quad.iter().copied().all(pt_is_finite) {
+            return None;
+        }
+        geom.text_ink.push(quad);
+    }
 
     let all_finite = geom
         .extension_lines
@@ -484,6 +578,62 @@ fn render_edge_svg(out: &mut String, edge: &SceneEdge, stroke_width: f64) {
     );
 }
 
+/// Local first title and subtitle baselines, including leading/trailing blank lines.
+pub(crate) fn header_baselines(node: &SceneNode) -> (f64, f64, f64) {
+    let [x, y] = node
+        .presentation
+        .header_origin
+        .unwrap_or([12.0, node.font_size + 7.0]);
+    let count = split_lines(&node.label).len();
+    let sub = effective_sublabel_size(node.font_size);
+    let sy = if count == 0 {
+        y - node.font_size + sub
+    } else {
+        y + (count - 1) as f64 * node.font_size * 1.3 + sub * 1.3 + 2.0
+    };
+    (x, y, sy)
+}
+
+pub(crate) fn frame_stroke_width(kind: NodeKind, tokens: ThemeTokens) -> f64 {
+    match kind {
+        NodeKind::Room => tokens.stroke_width.max(1.5),
+        NodeKind::Corridor => tokens.stroke_width.max(1.25),
+        NodeKind::Modal => (tokens.stroke_width * 1.25).max(1.75),
+        NodeKind::Screen => tokens.stroke_width,
+        _ => tokens.zone_stroke_width,
+    }
+}
+
+pub(crate) enum HeaderControl {
+    Dots,
+    Close,
+    None,
+}
+
+pub(crate) fn header_chrome(node: &SceneNode) -> Option<(f64, HeaderControl)> {
+    let bar = node.font_size + 14.0;
+    if !matches!(node.kind, NodeKind::Modal | NodeKind::Screen)
+        || bar <= 4.0
+        || bar >= node.rect.height()
+    {
+        return None;
+    }
+    let control = match node.kind {
+        NodeKind::Screen if node.rect.width() >= 80.0 && node.rect.height() >= 36.0 => {
+            HeaderControl::Dots
+        }
+        NodeKind::Modal
+            if node.presentation.dismissible != Some(false)
+                && node.rect.width() >= 60.0
+                && node.rect.height() >= 36.0 =>
+        {
+            HeaderControl::Close
+        }
+        _ => HeaderControl::None,
+    };
+    Some((bar, control))
+}
+
 fn render_container_svg(
     out: &mut String,
     node: &SceneNode,
@@ -504,13 +654,7 @@ fn render_container_svg(
     } else {
         ""
     };
-    let stroke_width = match node.kind {
-        NodeKind::Room => tokens.stroke_width.max(1.5),
-        NodeKind::Corridor => tokens.stroke_width.max(1.25),
-        NodeKind::Modal => (tokens.stroke_width * 1.25).max(1.75),
-        NodeKind::Screen => tokens.stroke_width,
-        _ => tokens.zone_stroke_width,
-    };
+    let stroke_width = frame_stroke_width(node.kind, tokens);
     let _ = writeln!(
         out,
         "    <g data-sculta-id=\"{}\" data-role=\"{}\">",
@@ -541,55 +685,47 @@ fn render_container_svg(
             format_num(stroke_width),
         );
     }
-    if matches!(node.kind, NodeKind::Screen | NodeKind::Modal) {
-        let bar_y = (node.rect.y0 + node.font_size + 14.0).min(node.rect.y1);
-        if bar_y > node.rect.y0 + 4.0 && bar_y < node.rect.y1 {
-            let _ = writeln!(
-                out,
-                "      <line x1=\"{x}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{stroke}\" stroke-width=\"1\"/>",
-                format_num(bar_y),
-                format_num(node.rect.x1),
-                format_num(bar_y),
-            );
-            let ctrl_cy = (node.rect.y0 + bar_y) * 0.5;
-            if node.kind == NodeKind::Screen
-                && node.rect.width() >= 80.0
-                && node.rect.height() >= 36.0
-            {
-                for offset in [28.0_f64, 20.0, 12.0] {
-                    let _ = writeln!(
-                        out,
-                        "      <circle cx=\"{}\" cy=\"{}\" r=\"2.2\" fill=\"{stroke}\" opacity=\"0.45\"/>",
-                        format_num(node.rect.x1 - offset),
-                        format_num(ctrl_cy),
-                    );
-                }
-            } else if node.kind == NodeKind::Modal
-                && node.rect.width() >= 60.0
-                && node.rect.height() >= 36.0
-            {
-                let cx = node.rect.x1 - 14.0;
-                let d = 3.5;
+    if let Some((bar, control)) = header_chrome(node) {
+        let bar_y = node.rect.y0 + bar;
+        let _ = writeln!(
+            out,
+            "      <line x1=\"{x}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{stroke}\" stroke-width=\"1\"/>",
+            format_num(bar_y),
+            format_num(node.rect.x1),
+            format_num(bar_y),
+        );
+        let ctrl_cy = (node.rect.y0 + bar_y) * 0.5;
+        if matches!(control, HeaderControl::Dots) {
+            for offset in [28.0_f64, 20.0, 12.0] {
                 let _ = writeln!(
                     out,
-                    "      <path d=\"M {} {} L {} {} M {} {} L {} {}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>",
-                    format_num(cx - d),
-                    format_num(ctrl_cy - d),
-                    format_num(cx + d),
-                    format_num(ctrl_cy + d),
-                    format_num(cx + d),
-                    format_num(ctrl_cy - d),
-                    format_num(cx - d),
-                    format_num(ctrl_cy + d),
+                    "      <circle cx=\"{}\" cy=\"{}\" r=\"2.2\" fill=\"{stroke}\" opacity=\"0.45\"/>",
+                    format_num(node.rect.x1 - offset),
+                    format_num(ctrl_cy),
                 );
             }
+        } else if matches!(control, HeaderControl::Close) {
+            let cx = node.rect.x1 - 14.0;
+            let d = 3.5;
+            let _ = writeln!(
+                out,
+                "      <path d=\"M {} {} L {} {} M {} {} L {} {}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>",
+                format_num(cx - d),
+                format_num(ctrl_cy - d),
+                format_num(cx + d),
+                format_num(ctrl_cy + d),
+                format_num(cx + d),
+                format_num(ctrl_cy - d),
+                format_num(cx - d),
+                format_num(ctrl_cy + d),
+            );
         }
     }
 
-    let tx = format_num(node.rect.x0 + 12.0);
-    let label_y0 = node.rect.y0 + node.font_size + 7.0;
+    let (local_x, title_y, subtitle_y) = header_baselines(node);
+    let tx = format_num(node.rect.x0 + local_x);
+    let label_y0 = node.rect.y0 + title_y;
     let label_lines = split_lines(&node.label);
-    let label_line_count = label_lines.len();
     if !label_lines.is_empty() {
         write_multiline_text(
             out,
@@ -608,12 +744,7 @@ fn render_container_svg(
     if let Some(sub) = node.sublabel.as_deref().filter(|s| !s.is_empty()) {
         let sub_lines = split_lines(sub);
         let sub_size = effective_sublabel_size(node.font_size);
-        let sub_lh = sub_size * 1.3;
-        let sub_y0 = if label_line_count > 0 {
-            label_y0 + ((label_line_count - 1) as f64) * (node.font_size * 1.3) + sub_lh + 2.0
-        } else {
-            node.rect.y0 + sub_size + 7.0
-        };
+        let sub_y0 = node.rect.y0 + subtitle_y;
         let muted_color = hex_rgb(tokens.muted_ink);
         write_multiline_text(
             out,
@@ -630,6 +761,30 @@ fn render_container_svg(
     }
 
     let _ = writeln!(out, "    </g>");
+}
+
+pub(crate) fn solid_baselines(
+    node: &SceneNode,
+    cy: f64,
+    titles: usize,
+    subtitles: usize,
+) -> (f64, f64) {
+    let label_lh = node.font_size * 1.3;
+    let sub_size = effective_sublabel_size(node.font_size);
+    let sub_lh = sub_size * 1.3;
+    let label_h = (titles as f64) * label_lh;
+    let sub_h = (subtitles as f64) * sub_lh;
+    let gap = if titles > 0 && subtitles > 0 {
+        2.0
+    } else {
+        0.0
+    };
+    let top_y = cy - (label_h + gap + sub_h) * 0.5;
+
+    (
+        top_y + label_lh * 0.5 + node.font_size * 0.35,
+        top_y + label_h + gap + sub_lh * 0.5 + sub_size * 0.35,
+    )
 }
 
 fn render_solid_node_svg(
@@ -826,7 +981,19 @@ fn render_solid_node_svg(
         }
         NodeKind::Btn => {
             let btn_sw = format_num((tokens.stroke_width * 1.25).max(1.75));
-            let btn_r = format_num(node.radius.max(5.0));
+            use crate::ButtonVariant;
+            // Shape remains distinguishable in grayscale, without changing target size.
+            let btn_r = format_num(match node.presentation.button_variant {
+                Some(ButtonVariant::Primary) => rect_h.min(rect_w) * 0.5,
+                Some(ButtonVariant::Danger) => 1.0,
+                Some(ButtonVariant::Secondary) => 4.0,
+                None => node.radius.max(5.0),
+            });
+            let dash = if node.presentation.disabled {
+                " stroke-dasharray=\"2 3\""
+            } else {
+                dash
+            };
             let _ = writeln!(
                 out,
                 "      <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{btn_r}\" ry=\"{btn_r}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{btn_sw}\"{dash}/>",
@@ -849,20 +1016,9 @@ fn render_solid_node_svg(
         .map(split_lines)
         .unwrap_or_default();
 
-    let label_lh = node.font_size * 1.3;
+    let (label_y0, sub_y0) = solid_baselines(node, cy, label_lines.len(), sub_lines.len());
     let sub_size = effective_sublabel_size(node.font_size);
-    let sub_lh = sub_size * 1.3;
-    let label_h = (label_lines.len() as f64) * label_lh;
-    let sub_h = (sub_lines.len() as f64) * sub_lh;
-    let gap = if !label_lines.is_empty() && !sub_lines.is_empty() {
-        2.0
-    } else {
-        0.0
-    };
-    let top_y = cy - (label_h + gap + sub_h) * 0.5;
-
     if !label_lines.is_empty() {
-        let label_y0 = top_y + label_lh * 0.5 + node.font_size * 0.35;
         write_multiline_text(
             out,
             "      ",
@@ -877,7 +1033,6 @@ fn render_solid_node_svg(
         );
     }
     if !sub_lines.is_empty() {
-        let sub_y0 = top_y + label_h + gap + sub_lh * 0.5 + sub_size * 0.35;
         write_multiline_text(
             out,
             "      ",
@@ -892,6 +1047,21 @@ fn render_solid_node_svg(
         );
     }
 
+    if let Some(marker) = node.presentation.required_marker {
+        write_graphic_text_svg(
+            out,
+            "      ",
+            "",
+            [node.rect.x0 + marker.pos[0], node.rect.y0 + marker.pos[1]],
+            "*",
+            marker.font_size,
+            600,
+            TextAnchor::Start,
+            0.0,
+            sans_attr,
+            &text_color,
+        );
+    }
     let _ = writeln!(out, "    </g>");
 }
 
@@ -1057,9 +1227,6 @@ fn render_graphic_svg(out: &mut String, graphic: &SceneGraphic, sans_attr: &str,
             id,
             layer,
             kind,
-            p0,
-            p1,
-            offset,
             label,
             stroke,
             text_color,
@@ -1067,7 +1234,7 @@ fn render_graphic_svg(out: &mut String, graphic: &SceneGraphic, sans_attr: &str,
             stroke_width,
             ..
         } => {
-            let Some(geom) = compute_dimension_geometry(*kind, *p0, *p1, *offset) else {
+            let Some(geom) = compute_dimension_geometry(graphic) else {
                 return;
             };
             let stroke_hex = hex_rgb(*stroke);
@@ -1132,7 +1299,7 @@ fn render_graphic_svg(out: &mut String, graphic: &SceneGraphic, sans_attr: &str,
                     *font_size,
                     500,
                     TextAnchor::Middle,
-                    0.0,
+                    geom.rotation_deg,
                     mono_attr,
                     &text_hex,
                 );
@@ -1363,7 +1530,9 @@ fn has_visible_xml_text(s: &str) -> bool {
 
 fn scene_has_rendered_text(scene: &Scene2D) -> bool {
     scene.nodes.iter().any(|n| {
-        has_visible_xml_text(&n.label) || n.sublabel.as_deref().is_some_and(has_visible_xml_text)
+        n.presentation.required_marker.is_some()
+            || has_visible_xml_text(&n.label)
+            || n.sublabel.as_deref().is_some_and(has_visible_xml_text)
     }) || scene.labels.iter().any(|l| has_visible_xml_text(&l.text))
         || scene.graphics.iter().any(|g| match g {
             SceneGraphic::Dimension { label, .. } => has_visible_xml_text(label),
