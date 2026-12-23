@@ -1,7 +1,8 @@
 //! Permanent Phase 3 regression suite for `cad2d` specimens v2 (`CAD-D01`–`CAD-D07`, `draft.pipe`).
 
 use sculta_2d::{
-    CompileConfig, EvalRequest, SceneSession, compile_source, compile_source_with_assets,
+    CompileConfig, EvalRequest, InspectRequest, SceneSession, compile_source,
+    compile_source_with_assets,
 };
 use sculta_core::host::MemoryAssetStore;
 use sculta_core::lint::{DiagnosticCode, Severity};
@@ -868,11 +869,59 @@ bottom = poly(points=[[44,38],[77,38]], closed=false, layer="OUTLINE")
 hatch(target=plate, pattern="ansi31", spacing=6)
 "#;
     let out_open = compile_source(open_miss, &fonts, CompileConfig::default()).expect("open miss");
+    assert_eq!(out_open.report.warnings.len(), 1);
+    assert_eq!(
+        out_open.report.warnings[0].code,
+        DiagnosticCode::DataInkHygiene
+    );
     let segs_open = scene_hatch_lines_world(&out_open.scene.expect("scene"));
     assert!(
         hatch_length_inside_obround(&segs_open, 44.0, 77.0, 47.0, 9.0) > 20.0,
         "open near-miss must NOT silently erase hatch material"
     );
+
+    let plate = open_miss.split("left =").next().unwrap();
+    let hatch = "hatch(target=plate, pattern=\"ansi31\", spacing=6)";
+    let control =
+        compile_source(&format!("{plate}{hatch}"), &fonts, CompileConfig::default()).unwrap();
+    let intact = scene_hatch_lines_world(&control.scene.unwrap());
+    assert_eq!(segs_open, intact);
+    for (extra, expected) in [
+        (
+            "a=poly(points=[[44,38],[77,56],[44,56]],closed=false)\nb=poly(points=[[44,56],[77,38],[44,38]],closed=false)",
+            1,
+        ),
+        (
+            "a=poly(points=[[44,38],[77,38],[77,56]],closed=false)\nb=poly(points=[[77,56.00005],[44,56],[44,38.00005]],closed=false)",
+            1,
+        ),
+        (
+            "a=poly(points=[[44,38],[77,38],[77,56],[44,56],[44,38.2]],closed=false)",
+            0,
+        ),
+        (
+            "a=poly(points=[[144,38],[177,56],[144,56]],closed=false)\nb=poly(points=[[144,56],[177,38],[144,38]],closed=false)",
+            0,
+        ),
+    ] {
+        let out = compile_source(
+            &format!("{plate}{extra}\n{hatch}"),
+            &fonts,
+            CompileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.report
+                .warnings
+                .iter()
+                .filter(|w| w.code == DiagnosticCode::DataInkHygiene)
+                .count(),
+            expected,
+            "{extra}: {:?}",
+            out.report
+        );
+        assert_eq!(scene_hatch_lines_world(&out.scene.unwrap()), intact);
+    }
 
     // Control 3: standalone closed poly inside plate must NOT erase material!
     let closed_inner = r#"
@@ -904,7 +953,13 @@ hatch(target=plate, pattern="ansi31", spacing=6)
 "#;
     let out_branch =
         compile_source(branching, &fonts, CompileConfig::default()).expect("branching");
+    assert_eq!(out_branch.report.warnings.len(), 1);
+    assert_eq!(
+        out_branch.report.warnings[0].code,
+        DiagnosticCode::DataInkHygiene
+    );
     let segs_branch = scene_hatch_lines_world(&out_branch.scene.expect("scene"));
+    assert_eq!(segs_branch, intact);
     assert!(
         hatch_length_inside_obround(&segs_branch, 44.0, 77.0, 47.0, 9.0) > 20.0,
         "branching component must NOT erase hatch material"
@@ -1040,6 +1095,83 @@ hatch(target=body, pattern="cross", angle=0, spacing=10)
     let exp_c = 60.0 + (40.0_f64 * 40.0 - 15.0 * 15.0).sqrt();
     let got_c = y75[0].0[0].max(y75[0].1[0]);
     assert!((got_c - exp_c).abs() <= 1e-5);
+}
+
+#[test]
+fn inspect_dense_hatch_summarizes_ink_but_retains_exact_target() {
+    let mut session = SceneSession::with_fonts(test_fonts());
+    let out = session.eval(EvalRequest {
+        code: r#"pack("cad2d")
+units("mm")
+plate=poly(points=[[0,0],[100,0],[100,99],[0,99]],closed=true)
+hatch(target=plate,angle=0,spacing=0.0505)"#
+            .into(),
+        ..Default::default()
+    });
+    assert_eq!(out.exit_code, ExitCode::Success, "{}", out.json);
+    let all = session.inspect(InspectRequest::default()).unwrap();
+    let bytes = serde_json::to_vec(&all).unwrap();
+    assert!(bytes.len() < 8 * 1024);
+    let again = session.inspect(InspectRequest::default()).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&again).unwrap());
+    assert!(all.get("graphics_omitted").is_none());
+    assert_eq!(all["graphics"].as_array().unwrap().len(), 2);
+    let group = &all["graphics"][1];
+    assert_eq!(group["kind"], "hatch_group");
+    assert_eq!(group["layer"], "HATCH");
+    assert_eq!(group["count"], 1960);
+    let bounds = [
+        43.5875,
+        43.758523622047186,
+        422.3652559055119,
+        418.4902952755906,
+    ];
+    for (i, expected) in bounds.into_iter().enumerate() {
+        assert!(approx(group["bbox"][i].as_f64().unwrap(), expected, 1e-9));
+    }
+
+    let one = session
+        .inspect(InspectRequest {
+            target: Some("g_hatch_1960".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(one["graphics"].as_array().unwrap().len(), 1);
+    let line = &one["graphics"][0];
+    assert_eq!(line["id"], "g_hatch_1960");
+    assert_eq!(line["layer"], "HATCH");
+    assert_eq!(line["bbox"][1], group["bbox"][1]);
+    assert_ne!(line["bbox"], group["bbox"]);
+}
+
+#[test]
+fn inspect_cad_draft_caps_individuals_and_preserves_projection_lookup() {
+    let mut session =
+        SceneSession::with_fonts_and_assets(test_fonts(), Box::new(specimen_assets()));
+    let out = session.eval(EvalRequest {
+        code: include_str!("specimens_v2/cad2d/draft.pipe").into(),
+        strict: false,
+        ..Default::default()
+    });
+    assert_eq!(out.exit_code, ExitCode::Success, "{}", out.json);
+    let all = session.inspect(InspectRequest::default()).unwrap();
+    assert!(serde_json::to_vec(&all).unwrap().len() < 16 * 1024);
+    let graphics = all["graphics"].as_array().unwrap();
+    // The draft emits 849 individual graphics and 78 hatch segments.
+    assert_eq!(graphics.len(), 64 + 1);
+    assert_eq!(graphics[64]["count"], 78);
+    assert_eq!(all["graphics_omitted"], 849 - 64);
+    let id = "g_proj_001_0409";
+    assert!(!graphics.iter().any(|g| g["id"] == id));
+    let one = session
+        .inspect(InspectRequest {
+            target: Some(id.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(one["graphics"].as_array().unwrap().len(), 1);
+    assert_eq!(one["graphics"][0]["id"], id);
+    assert!(one.get("graphics_omitted").is_none());
 }
 
 #[test]

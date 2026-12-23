@@ -416,6 +416,7 @@ pub fn topic_reference(topic: &str) -> Result<Value, String> {
             "units": ["mm", "in", "px"],
             "default_units": "mm",
             "coordinate_frame": "Cartesian Y-up physical authoring frame (origin bottom-left of sheet working area + margin), lowered to Y-down render space for SVG/PNG and round-tripped back to Y-up physical coordinates in DXF",
+            "inspect": "inspect(target=ID) shows import_proj nodes or graphics by ID with render-space bbox. World x=X/unit_scale-ox, y=(height-Y)/unit_scale-oy using world_origin [ox,oy].",
             "dimension_notes": "Explicit numeric dimension labels with recognizable length units (mm, cm, m, in, ft, pt, px) are verified against geometry; reference conventions like \"(90)\", \"90*\", or \"≈90\" are treated as descriptive.",
             "canvas": "canvas(sheet=\"A4\"|\"A3\"|\"Letter\", scale=\"1:1\"|\"1:2\"|\"1:5\"|\"2:1\", w=NUM, h=NUM, pad=NUM)",
             "items": {

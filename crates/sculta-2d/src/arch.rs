@@ -1382,7 +1382,7 @@ a = service("API", replicas=1, ha=true)
     fn c6_directed_port_fanout_ignores_fanin_and_splits_across_ports() {
         let fonts = test_fonts();
 
-        // 0 out / 5 in -> clean (fan-in is not fan-out).
+        // 0 out / 5 in -> no directed warning. Closely spaced arrows still warn.
         let src_0_out_5_in = r#"
 pack("arch")
 hub = service("Hub")
@@ -1401,13 +1401,15 @@ flow(t5.west -> hub.east, label="f5")
             compile_source(src_0_out_5_in, &fonts, CompileConfig::default()).expect("0 out / 5 in");
         assert!(
             !out_0_5.report.warnings.iter().any(|d| {
-                d.code == DiagnosticCode::Clearance && d.target.as_deref() == Some("hub.east")
+                d.code == DiagnosticCode::Clearance
+                    && d.limit == Some(4.)
+                    && d.target.as_deref() == Some("hub.east")
             }),
             "0 out / 5 in must not trigger fan-out warning on hub.east: {:?}",
             out_0_5.report.warnings
         );
 
-        // 4 out / 1 in -> clean.
+        // 4 out / 1 in -> no directed warning.
         let src_4_out_1_in = r#"
 pack("arch")
 hub = service("Hub")
@@ -1426,7 +1428,9 @@ flow(t5.west -> hub.east, label="f5")
             compile_source(src_4_out_1_in, &fonts, CompileConfig::default()).expect("4 out / 1 in");
         assert!(
             !out_4_1.report.warnings.iter().any(|d| {
-                d.code == DiagnosticCode::Clearance && d.target.as_deref() == Some("hub.east")
+                d.code == DiagnosticCode::Clearance
+                    && d.limit == Some(4.)
+                    && d.target.as_deref() == Some("hub.east")
             }),
             "4 out / 1 in must not trigger fan-out warning on hub.east: {:?}",
             out_4_1.report.warnings

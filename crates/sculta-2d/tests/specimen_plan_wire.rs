@@ -529,6 +529,67 @@ fn plan_repro_07_flush_corridors_need_explicit_opening() {
 }
 
 #[test]
+fn plan_break_paint_stops_at_both_jambs_on_each_axis() {
+    for (side, axis, at) in [("east", 1, 0.2), ("south", 0, 0.2), ("south", 0, 0.01)] {
+        let src = format!(
+            r#"pack("plan")
+units("m")
+hall=corridor("Hall",w=4,h=4,min_width=1)
+door(on=hall,side="{side}",at={at},width=1,swing="none",egress=true)
+window(on=hall,side="north",at=1,width=1)
+"#
+        );
+        let scene = assert_clean("jambs", &src);
+        let svg = render_svg(&scene);
+        let SceneGraphic::Line {
+            p0,
+            p1,
+            stroke_width,
+            ..
+        } = graphic(&scene, "door_001_break")
+        else {
+            panic!()
+        };
+        assert_eq!(p0[1 - axis], p1[1 - axis]);
+        assert!(((p1[axis] - p0[axis]).abs() - 80.).abs() < 1e-6);
+        let eraser = svg
+            .lines()
+            .find(|l| l.contains("data-sculta-id=\"door_001_break\""))
+            .unwrap();
+        let attr = |key: &str| {
+            eraser
+                .split(&format!("{key}=\""))
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        // SVG coordinates are rounded to two decimal places.
+        let tolerance = 0.005 + 1e-9;
+        for (point, x, y) in [(p0, "x1", "y1"), (p1, "x2", "y2")] {
+            assert!((attr(x) - point[0]).abs() <= tolerance);
+            assert!((attr(y) - point[1]).abs() <= tolerance);
+        }
+        assert!((attr("stroke-width") - stroke_width).abs() <= tolerance);
+        // At the centerline and either trim a butt cap ends at the authored station.
+        for offset in [-3.375_f64, 0., 3.375] {
+            assert!(offset.abs() < stroke_width / 2.);
+        }
+        for line in svg.lines().filter(|line| line.contains("<line ")) {
+            if line.contains("_break\"") {
+                assert!(line.contains("stroke-linecap=\"butt\""), "{line}");
+            } else {
+                assert!(line.contains("stroke-linecap=\"round\""), "{line}");
+            }
+        }
+        assert_eq!(svg.matches("stroke-linecap=\"butt\"").count(), 2);
+    }
+}
+
+#[test]
 fn plan_repro_08_fixture_clearance_against_walls() {
     let out = assert_strict_negative(
         "plan/repro_08",
@@ -893,6 +954,55 @@ fn wire_repro_05_one_star_per_required_field() {
         "required state must be visible or diagnosed: {:?}",
         summary(&out)
     );
+}
+
+#[test]
+fn authored_required_stars_survive_fit_and_retry_verbatim() {
+    for (label, placeholder) in [
+        ("* Email", ""),
+        ("Email*", ""),
+        ("Email* ", ""),
+        ("Email", "* required"),
+    ] {
+        let src = format!(
+            "pack(\"wire\")\nf=form_field(\"{label}\",placeholder=\"{placeholder}\",required=true,w=160,h=64)\n"
+        );
+        for extra in [
+            "",
+            "s=screen(\"\",pad=0,w=92,h=48) | east_of(f,gap=32) { u=form_field(\"Username\",pad=15,required=true) }\n",
+        ] {
+            let scene = assert_clean("authored marker", &format!("{src}{extra}"));
+            let field = node(&scene, "f");
+            assert_eq!(field.label, label);
+            assert_eq!(field.sublabel.as_deref().unwrap_or(""), placeholder);
+            assert!(field.presentation.required_marker.is_none());
+            assert_eq!(
+                render_svg(&scene).matches('*').count(),
+                if extra.is_empty() { 1 } else { 2 }
+            );
+            if !extra.is_empty() {
+                let u = node(&scene, "u");
+                assert_eq!(u.label, "Username");
+                assert!(u.presentation.required_marker.is_some());
+            }
+        }
+    }
+    let email = assert_clean(
+        "constrained email",
+        "pack(\"wire\")\nf=form_field(\"Email\",required=true,w=45,h=48)",
+    );
+    assert_eq!(node(&email, "f").label, "Email");
+    assert!(node(&email, "f").presentation.required_marker.is_some());
+    let no_fit = compile(
+        "no fit",
+        "pack(\"wire\")\nf=form_field(\"MMMMM\",placeholder=\"MMMMM\",required=true,w=44,h=44)",
+    );
+    assert!(has(
+        &no_fit,
+        Severity::Error,
+        DiagnosticCode::Overflow,
+        "f.required"
+    ));
 }
 
 #[test]

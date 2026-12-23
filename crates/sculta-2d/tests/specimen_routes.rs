@@ -126,6 +126,26 @@ fn no_hug(scene: &Scene2D) {
     }
 }
 
+fn crossings(scene: &Scene2D) -> usize {
+    scene
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            e.points
+                .windows(2)
+                .map(|a| {
+                    scene.edges[..i]
+                        .iter()
+                        .flat_map(|other| other.points.windows(2))
+                        .filter(|b| sculta_route::segments_properly_cross(a[0], a[1], b[0], b[1]))
+                        .count()
+                })
+                .sum::<usize>()
+        })
+        .sum()
+}
+
 fn check_draft(src: &str) -> CompileOutput {
     let out = compile(src);
     let s = out.scene.as_ref().expect("solved scene");
@@ -267,6 +287,7 @@ fn figure_repro_05_shared_port_bidirectional_overlap() {
     let src =
         include_str!("specimens_v2/figure/repros/repro_05_shared_port_bidirectional_overlap.pipe");
     let s = compile(src).scene.unwrap();
+    assert_eq!(crossings(&s), 0);
     separated(&s, "lsu", "south", 3);
     separated(&s, "l1d", "north", 3);
     assert_eq!(render_svg(&s).matches("marker-end=").count(), 3);
@@ -294,6 +315,7 @@ fn figure_repro_06_uhook_micro_step_zigzag() {
     ))
     .scene
     .unwrap();
+    assert_eq!(crossings(&s), 0);
     separated(&s, "iq", "south", 3);
     assert!(ratio(edge(&s, "int_uop")) < 2.30);
     assert!(ratio(edge(&s, "fp_uop")) < 2.16);
@@ -328,6 +350,7 @@ fn figure_repro_08_parallel_bus_collapsed_stubs() {
 fn figure_draft() {
     let out = check_draft(include_str!("specimens_v2/figure/draft.pipe"));
     let s = out.scene.as_ref().expect("solved scene");
+    assert!(crossings(s) <= 17);
     assert_eq!((s.nodes.len(), s.edges.len()), (16, 20));
     near(edge(s, "mem_done"));
     assert!(ratio(edge(s, "int_uop")) < 2.0);
@@ -377,6 +400,18 @@ fn arch_repro_04_port_fanout_gt4() {
             w.code == DiagnosticCode::Clearance && w.target.as_deref() == Some("hub.south")
         })
     };
+    let scene = compile(src).scene.unwrap();
+    assert_eq!(crossings(&scene), 0);
+    // Only the original 6.28 px offset to the almost aligned central target.
+    assert_eq!(
+        scene
+            .edges
+            .iter()
+            .flat_map(|e| e.points.windows(2))
+            .filter(|w| distance(w[0], w[1]) < 10. - 1e-6)
+            .count(),
+        1
+    );
     assert!(warns(src));
     assert!(!warns(
         src.split("flow(hub.south -> e.north").next().unwrap()
@@ -388,7 +423,21 @@ fn arch_repro_04_port_fanout_gt4() {
             &format!("{id}.north -> hub.south"),
         );
     }
-    assert!(!warns(&reversed));
+    let incoming = compile(&reversed);
+    assert!(
+        !incoming.report.warnings.iter().any(
+            |w| w.code == DiagnosticCode::Clearance && w.target.as_deref() == Some("hub.south")
+        )
+    );
+    let reversed_scene = incoming.scene.unwrap();
+    for e in &scene.edges {
+        assert_eq!(
+            e.points.first(),
+            edge(&reversed_scene, e.label.as_deref().unwrap())
+                .points
+                .last()
+        );
+    }
 }
 
 #[test]
@@ -410,6 +459,7 @@ fn arch_repro_06_microjog_and_overlap_on_shared_port() {
     ))
     .scene
     .unwrap();
+    assert!(crossings(&s) <= 2);
     separated(&s, "signer", "north", 2);
     no_hug(&s);
 }
@@ -419,6 +469,7 @@ fn arch_draft() {
     let src = include_str!("specimens_v2/arch/draft.pipe");
     let out = check_draft(src);
     let s = out.scene.as_ref().expect("solved scene");
+    assert!(crossings(s) <= 22);
     assert_eq!(s.edges.len(), 22);
     assert!(
         out.report
@@ -545,5 +596,94 @@ fn route_advisories_are_distinct_from_proper_crossings() {
                 .count(),
             1
         );
+    }
+}
+
+fn stacked_fan(offset: i32, height: usize, count: usize, reverse: bool) -> String {
+    let mut src = format!("pack(\"figure\")\nhub=box(\"H\",w=80,h={height},pad=0)\n");
+    for i in 0..count {
+        let y = offset + (i as i32) * 80;
+        let side = if y < 0 { "north_of" } else { "south_of" };
+        let gap = y.unsigned_abs() as usize - height / 2 - 20;
+        src.push_str(&format!(
+            "t{i}=box(\"T\",w=60,h=40,pad=0) | east_of(hub,gap=160) | {side}(hub,gap={gap})\n"
+        ));
+    }
+    for i in 0..count {
+        let pair = if reverse {
+            format!("t{i}.west -> hub.east")
+        } else {
+            format!("hub.east -> t{i}.west")
+        };
+        src.push_str(&format!("route({pair},id=\"e{i}\")\n"));
+    }
+    src
+}
+
+#[test]
+fn stacked_fans_nest_in_both_directions_and_across_the_center() {
+    for offset in [120, -520, -200] {
+        let src = stacked_fan(offset, 40, 6, false);
+        let scene = compile(&src).scene.unwrap();
+        assert_eq!(crossings(&scene), 0);
+        for e in &scene.edges {
+            assert!(
+                e.points
+                    .windows(2)
+                    .all(|w| distance(w[0], w[1]) >= 10. - 1e-6)
+            );
+        }
+    }
+}
+
+#[test]
+fn reverse_edge_retains_its_slot_across_three_permutations() {
+    let src = stacked_fan(120, 120, 6, false);
+    let expected = compile(&src).scene.unwrap();
+    let src = src.replace("hub.east -> t2.west", "t2.west -> hub.east");
+    let (nodes, edges) = src.split_at(src.find("route(").unwrap());
+    let mut lines: Vec<_> = edges.lines().collect();
+    let mut reference = None;
+    for _ in 0..3 {
+        let scene = compile(&format!("{nodes}{}", lines.join("\n")))
+            .scene
+            .unwrap();
+        let paths: std::collections::BTreeMap<_, _> =
+            scene.edges.iter().map(|e| (&e.id, &e.points)).collect();
+        let bytes = serde_json::to_vec(&paths).unwrap();
+        assert_eq!(&bytes, reference.get_or_insert_with(|| bytes.clone()));
+        let original = expected.edges.iter().find(|e| e.id == "e2").unwrap();
+        assert_eq!(paths[&original.id].last(), original.points.first());
+        assert_eq!(crossings(&scene), 0);
+        lines.rotate_left(2);
+    }
+}
+
+#[test]
+fn terminal_clearance_depends_on_pitch_and_arrow_presence() {
+    for (height, count, inbound, warn) in [
+        (40, 6, true, true),
+        (40, 6, false, false),
+        (120, 3, true, false),
+        (40, 5, true, false),
+    ] {
+        let out = compile(&stacked_fan(120, height, count, inbound));
+        let diags: Vec<_> = out
+            .report
+            .warnings
+            .iter()
+            .filter(|d| {
+                d.code == DiagnosticCode::Clearance && d.target.as_deref() == Some("hub.east")
+            })
+            .collect();
+        assert_eq!(
+            diags.len(),
+            usize::from(warn),
+            "{height} {count} {inbound}: {diags:?}"
+        );
+        if warn {
+            assert_eq!(diags[0].limit, Some(7.));
+            assert!((diags[0].measured.unwrap() - 5.6).abs() < 1e-6);
+        }
     }
 }

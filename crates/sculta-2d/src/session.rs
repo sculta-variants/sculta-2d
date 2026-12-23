@@ -4,7 +4,7 @@
 //! `wasm32-unknown-unknown` with `--no-default-features`. Filesystem writes are gated
 //! behind `#[cfg(feature = "native")]`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "native")]
 use std::io::Write;
 #[cfg(feature = "native")]
@@ -24,7 +24,7 @@ use sculta_core::meta::sha256_hex;
 use sculta_core::meta::sidecar_path_for;
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_core::tx::{TxAction, TxError, TxStack, TxStatus};
-use sculta_scene2d::{FontRegistry, render_dxf, render_png_proof, render_svg};
+use sculta_scene2d::{FontRegistry, SceneGraphic, render_dxf, render_png_proof, render_svg};
 #[cfg(feature = "native")]
 use sculta_scene2d::{Scene2D, build_sculta_meta};
 use serde_json::{Value, json};
@@ -35,6 +35,8 @@ use crate::topics;
 
 /// Maximum permitted longest-edge PNG proof dimension in pixels.
 pub const MAX_PROOF_SIZE_PX: u32 = 16_384;
+
+const MAX_INSPECT_GRAPHICS: usize = 64;
 
 /// Copy-on-write session state managed inside [`TxStack`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,7 +336,7 @@ impl SceneSession {
             _ => None,
         };
 
-        let mut output = match compiled {
+        let output = match compiled {
             Ok(mut out) => {
                 out.report.summary.elapsed_ms = elapsed_ms;
                 out
@@ -462,8 +464,12 @@ impl SceneSession {
             clean.to_compact_json()
         };
 
-        // Keep cache report fresh for subsequent inspect() calls, bypassing cache when external assets are imported.
-        output.report.summary.elapsed_ms = elapsed_ms;
+        // Compact clean reports omit timing. Keep any measured duration without
+        // adding the verbose diagnostic arrays to a successful response.
+        if let Some(ms) = elapsed_ms {
+            payload["summary"]["elapsed_ms"] = json!(ms);
+        }
+        // External imports must be revalidated on the next inspect.
         if output.diagram.imported_assets.is_empty() {
             self.cache = Some((code_for_cache, output));
         } else {
@@ -596,6 +602,54 @@ impl SceneSession {
             "labels": labels,
         });
 
+        let mut graphics = Vec::new();
+        if let Some(scene) = &output.scene {
+            payload["unit_scale"] = json!(scene.world_scale());
+            payload["world_origin"] = json!(scene.world_origin);
+            let mut hatches = BTreeMap::<&str, (usize, Option<[f64; 4]>)>::new();
+            let mut omitted = 0usize;
+            // CAD and plan already emit graphics in stable ID order.
+            for graphic in scene
+                .graphics
+                .iter()
+                .filter(|g| target.is_none_or(|id| g.id() == id))
+            {
+                // hatch() allows custom layers, so use the producer's generated line ID.
+                let hatch = target.is_none()
+                    && matches!(graphic, SceneGraphic::Line { id, .. } if id.starts_with("g_hatch_"));
+                if target.is_none() && !hatch && graphics.len() >= MAX_INSPECT_GRAPHICS {
+                    omitted += 1;
+                    continue;
+                }
+                let bbox =
+                    sculta_scene2d::measure_graphic_ink_bounds(graphic, units, Some(&self.fonts))
+                        .map(|r| [r.x0, r.y0, r.x1, r.y1]);
+                if hatch {
+                    let (count, bounds) = hatches.entry(graphic.layer()).or_default();
+                    *count += 1;
+                    if let Some([x0, y0, x1, y1]) = bbox {
+                        let b = bounds.get_or_insert([x0, y0, x1, y1]);
+                        *b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
+                    }
+                    continue;
+                }
+                graphics.push(json!({
+                    "id": graphic.id(),
+                    "layer": graphic.layer(),
+                    "bbox": bbox,
+                }));
+            }
+            for (layer, (count, bbox)) in hatches {
+                graphics.push(json!({
+                    "kind": "hatch_group", "layer": layer, "count": count, "bbox": bbox,
+                }));
+            }
+            if omitted > 0 {
+                payload["graphics_omitted"] = json!(omitted);
+            }
+        }
+        payload["graphics"] = Value::Array(graphics);
+
         if req.lint {
             let known_ids: BTreeSet<&str> = output
                 .diagram
@@ -610,6 +664,7 @@ impl SceneSession {
                         .map(|n| n.id.as_str())
                         .chain(scene.edges.iter().map(|e| e.id.as_str()))
                         .chain(scene.labels.iter().map(|l| l.id.as_str()))
+                        .chain(scene.graphics.iter().map(|g| g.id()))
                 }))
                 .collect();
             let lint_val = filtered_lint_json(&output.report, target, &known_ids);
@@ -2919,6 +2974,91 @@ arrow(a.east -> b.west, role="flow", label="bad")
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn clean_eval_includes_only_measured_timing_and_counts() {
+        struct Ticks(std::cell::Cell<u64>);
+        impl sculta_core::host::Clock for Ticks {
+            fn utc_date(&self) -> String {
+                "2026-01-01".into()
+            }
+            fn elapsed_ms(&self) -> Option<u64> {
+                Some(self.0.replace(self.0.get() + 17))
+            }
+        }
+        let mut session = SceneSession::with_fonts_and_clock(
+            test_fonts(),
+            Box::new(Ticks(std::cell::Cell::new(0))),
+        );
+        for lint in [true, false] {
+            let out = session.eval(EvalRequest {
+                code: CLEAN_SRC.into(),
+                lint,
+                ..Default::default()
+            });
+            assert_eq!(
+                out.json,
+                serde_json::json!({"ok":true,"strict_failed":false,"summary":{"errors":0,"warnings":0,"elapsed_ms":17}})
+            );
+        }
+        let mut fixed = SceneSession::with_fonts_and_clock(
+            test_fonts(),
+            Box::new(sculta_core::host::FixedClock::new("2026-01-01")),
+        );
+        let out = fixed.eval(EvalRequest {
+            code: CLEAN_SRC.into(),
+            ..Default::default()
+        });
+        assert!(out.json["summary"].get("elapsed_ms").is_none());
+    }
+
+    #[test]
+    fn inspect_projection_node_and_individual_graphic_bounds() {
+        let mut assets = sculta_core::host::MemoryAssetStore::new();
+        assets
+            .insert(
+                "part.svg",
+                include_bytes!("../tests/specimens_v2/cad2d/assets/use_translation.svg").to_vec(),
+            )
+            .unwrap();
+        let mut session = SceneSession::with_fonts_and_assets(test_fonts(), Box::new(assets));
+        let out = session.eval(EvalRequest {
+            code: "pack(\"cad2d\")\nunits(\"mm\")\ncanvas(sheet=\"A4\",scale=\"1:1\")\nview=import_proj(\"part.svg\",role=\"plan\",x=20,y=20)".into(),
+            ..Default::default()
+        });
+        assert_eq!(out.exit_code, ExitCode::Success, "{}", out.json);
+        let all = session.inspect(InspectRequest::default()).unwrap();
+        assert_eq!(all["graphics"].as_array().unwrap().len(), 2);
+        assert_eq!(all["nodes"][0]["id"], "view");
+        let id = all["graphics"][0]["id"].as_str().unwrap();
+        let one = session
+            .inspect(InspectRequest {
+                target: Some(id.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(one["graphics"], serde_json::json!([all["graphics"][0]]));
+        assert_eq!(one["nodes"], serde_json::json!([]));
+        let bbox = one["graphics"][0]["bbox"].as_array().unwrap();
+        let scale = one["unit_scale"].as_f64().unwrap();
+        let origin = one["world_origin"].as_array().unwrap();
+        let cx = (bbox[0].as_f64().unwrap() + bbox[2].as_f64().unwrap()) / 2.;
+        let cy = (bbox[1].as_f64().unwrap() + bbox[3].as_f64().unwrap()) / 2.;
+        assert!((cx / scale - origin[0].as_f64().unwrap() - 41.5).abs() < 1e-6);
+        assert!(
+            ((one["height"].as_f64().unwrap() - cy) / scale - origin[1].as_f64().unwrap() - 51.)
+                .abs()
+                < 1e-6
+        );
+        let view = session
+            .inspect(InspectRequest {
+                target: Some("view".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(view["nodes"][0]["kind"], "projection");
+        assert_eq!(view["graphics"], serde_json::json!([]));
     }
 
     #[test]

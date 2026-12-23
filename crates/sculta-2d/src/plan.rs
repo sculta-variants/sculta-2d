@@ -4590,6 +4590,58 @@ mod tests {
     }
 
     #[test]
+    fn room_title_and_dimension_ink_agree_with_strict_lint() {
+        let fonts = test_fonts();
+        let ink = sculta_scene2d::FontInkMeasurer::new(&fonts).unwrap();
+        let mut scene = compile_source(
+            r#"pack("plan")
+units("m")
+r=room("Studio",w=4,h=3)
+door(on=r,side="south",at=1,width=1,swing="none",egress=true)
+dim(r.north_wall,offset=-0.45,label="4.00 m")
+"#,
+            &fonts,
+            CompileConfig::default(),
+        )
+        .unwrap()
+        .scene
+        .unwrap();
+        let room = scene.nodes[0].clone();
+        assert!(room.presentation.header_origin.is_none());
+        let header = ink.measure_header_ink(&room);
+        let title = header[0];
+        scene
+            .graphics
+            .retain(|g| matches!(g, sculta_scene2d::SceneGraphic::Dimension { .. }));
+        let graphic = &mut scene.graphics[0];
+        let sculta_scene2d::SceneGraphic::Dimension { p0, p1, offset, .. } = graphic else {
+            panic!()
+        };
+        *p0 = [room.rect.x0 + 4., room.rect.y0 + 40.];
+        *p1 = [room.rect.x0 + 72., room.rect.y0 + 40.];
+        *offset = 0.;
+        let dim = super::dimension_text_boxes(&scene)[0];
+        let dx = room.rect.x0 + (title.x0 + title.x1 - dim.x0 - dim.x1) * 0.5;
+        let dy = room.rect.y0 + title.y1 - dim.y1;
+        super::shift_graphic(&mut scene.graphics[0], dx, dy);
+        for expected_clear in [false, true] {
+            let paint_clear = super::room_title_is_clear(&room, &scene, Some(&ink));
+            assert!(paint_clear);
+            let clear = paint_clear
+                && super::local_ink_clear_of(&room, &header, &super::dimension_text_boxes(&scene));
+            let issues = sculta_scene2d::lint_scene_with_fonts(&scene, Some(&fonts));
+            assert_eq!(clear, expected_clear);
+            assert_eq!(
+                clear,
+                !issues.iter().any(|d| d.code == DiagnosticCode::Collision
+                    && d.target.as_deref().is_some_and(|t| t.contains("r.header"))),
+                "{issues:?}"
+            );
+            super::shift_graphic(&mut scene.graphics[0], 100., 60.);
+        }
+    }
+
+    #[test]
     fn recipe_pack_plan_compiles_cleanly_deterministically_with_png_and_dxf() {
         let topic = topic_reference("pack:plan").expect("pack:plan topic");
         let recipe = topic["recipe"].as_str().expect("recipe string");

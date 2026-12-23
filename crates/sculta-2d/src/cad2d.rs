@@ -1429,7 +1429,11 @@ fn cycle_is_simple(cycle: &[ContourElem]) -> bool {
 /// and standalone non-full arcs grouped by common profile layer (independent of declaration
 /// order, winding, or literal layer name), while retaining all profile elements by layer and
 /// recording ambiguous branching/non-simple components for warning emission.
-fn collect_cutout_analysis(polys: &[PolyRecord], arcs: &[ArcRecord]) -> CutoutAnalysis {
+fn collect_cutout_analysis(
+    polys: &[PolyRecord],
+    arcs: &[ArcRecord],
+    unit_mm: f64,
+) -> CutoutAnalysis {
     struct RawEdge {
         elem: ContourElem,
         bbox: [f64; 4],
@@ -1618,6 +1622,31 @@ fn collect_cutout_analysis(polys: &[PolyRecord], arcs: &[ArcRecord]) -> CutoutAn
             }
         }
 
+        // Diagnostic-only links between open ends. Never relax structural snapping:
+        // even a tiny gap preserves material. Include drawing-scale misses up to
+        // 0.05 mm as well as numerical misses within ten snap tolerances.
+        let near_tol = (10.0 * CUTOUT_SNAP_EPS).max(0.05 / unit_mm);
+        let mut loose_ends: Vec<_> = (0..nodes.len()).filter(|&i| adj[i].len() == 1).collect();
+        // Keep ambiguous groups independent of declaration order and winding.
+        loose_ends.sort_by(|&a, &b| {
+            nodes[a][0]
+                .total_cmp(&nodes[b][0])
+                .then(nodes[a][1].total_cmp(&nodes[b][1]))
+        });
+        let mut near = vec![None; nodes.len()];
+        for (i, &u) in loose_ends.iter().enumerate() {
+            for &v in loose_ends[..i].iter().rev() {
+                if nodes[u][0] - nodes[v][0] > near_tol + GEOM_EPS {
+                    break;
+                }
+                let gap = dist2d(nodes[u], nodes[v]);
+                if near[v].is_none() && gap > CUTOUT_SNAP_EPS && gap <= near_tol + GEOM_EPS {
+                    near[u] = Some(v);
+                    near[v] = Some(u);
+                    break;
+                }
+            }
+        }
         let mut visited_nodes = vec![false; nodes.len()];
         for start_node in 0..nodes.len() {
             if visited_nodes[start_node] || adj[start_node].is_empty() {
@@ -1630,6 +1659,12 @@ fn collect_cutout_analysis(polys: &[PolyRecord], arcs: &[ArcRecord]) -> CutoutAn
             visited_nodes[start_node] = true;
             while let Some(u) = stack.pop() {
                 comp_nodes.push(u);
+                if let Some(v) = near[u]
+                    && !visited_nodes[v]
+                {
+                    visited_nodes[v] = true;
+                    stack.push(v);
+                }
                 for &(e_idx, v) in &adj[u] {
                     comp_edge_set.insert(e_idx);
                     if !visited_nodes[v] {
@@ -1669,7 +1704,12 @@ fn collect_cutout_analysis(polys: &[PolyRecord], arcs: &[ArcRecord]) -> CutoutAn
                 || comp_nodes.iter().any(|&u| adj[u].len() != 2)
                 || has_self_loop
             {
-                if has_branch || has_self_loop {
+                let near_miss = comp_edge_set.len() >= 2
+                    && comp_nodes.iter().any(|&u| near[u].is_some())
+                    && comp_nodes
+                        .iter()
+                        .all(|&u| adj[u].len() == 2 || near[u].is_some());
+                if has_branch || has_self_loop || near_miss {
                     let contour: Vec<ContourElem> = comp_edge_set
                         .iter()
                         .map(|&e| raw_edges[e].elem.clone())
@@ -1682,6 +1722,8 @@ fn collect_cutout_analysis(polys: &[PolyRecord], arcs: &[ArcRecord]) -> CutoutAn
                             label,
                             reason: if has_branch {
                                 "contains a branch junction (degree >= 3)"
+                            } else if near_miss {
+                                "has an open gap beyond the snap tolerance"
                             } else {
                                 "contains a degenerate self-loop edge"
                             },
@@ -1804,9 +1846,13 @@ fn resolve_cutouts_for_poly<'a>(
         if !bboxes_overlap(rej.bbox, outer_bbox, bbox_pad(rej.bbox, outer_bbox)) {
             continue;
         }
-        let inside = rej.contour.iter().any(|elem| {
+        let inside = rej.contour.iter().all(|elem| {
             point_in_contour_exact(elem.start_point(), &outer_mono_h)
-                || point_in_contour_exact(elem.midpoint(), &outer_mono_h)
+                && point_in_contour_exact(elem.end_point(), &outer_mono_h)
+                && point_in_contour_exact(elem.midpoint(), &outer_mono_h)
+                && !outer_contour
+                    .iter()
+                    .any(|outer| contour_elems_intersect(elem, outer))
         });
         if inside {
             diagnostics.push(make_diag(
@@ -4621,7 +4667,7 @@ pub fn compile_cad2d(
 
     // 5b. Hatches (shared global segment budget, independent scanline work cap,
     // no silent spacing widening, duplicate target warning).
-    let cutout_analysis = collect_cutout_analysis(&polys, &arcs);
+    let cutout_analysis = collect_cutout_analysis(&polys, &arcs, unit_mm);
     let mut hatch_seq = 0usize;
     let mut remaining_hatch_budget = MAX_HATCH_LINES_TOTAL;
     let mut hatched_poly_indices: BTreeSet<usize> = BTreeSet::new();

@@ -415,6 +415,8 @@ mod tests {
         assert!(svg_bp.contains("sculta-blueprint-grid"));
         assert!(svg_bp.contains("id=\"sculta-bp-grid\""));
         assert!(svg_bp.contains("patternUnits=\"userSpaceOnUse\""));
+        assert!(!svg_bp.contains("opacity=\"0.14\""));
+        assert!(svg_bp.contains("stroke=\"#1d446b\""));
     }
 
     #[test]
@@ -5303,6 +5305,43 @@ mod tests {
     }
 
     #[test]
+    fn stale_dimension_metrics_remeasure_both_nonblank_lines() {
+        let mut s = empty_scene();
+        let mut dim = dimension("dim", [40., 160.], [240., 160.], 0.);
+        if let SceneGraphic::Dimension {
+            label, label_ink, ..
+        } = &mut dim
+        {
+            *label = "one\n \ntwo".into();
+            label_ink.push(Rect2D::new(-1., -1., 1., 1.));
+        }
+        let ink = compute_dimension_geometry(&dim).unwrap().text_ink;
+        assert_eq!(ink.len(), 2);
+        s.graphics.push(dim);
+        for (i, q) in ink.iter().enumerate() {
+            let y = (q[0][1] + q[2][1]) * 0.5;
+            s.graphics.push(SceneGraphic::Line {
+                id: format!("line{i}"),
+                layer: "OUTLINE".into(),
+                p0: [120., y],
+                p1: [160., y],
+                stroke: [0; 3],
+                stroke_width: 1.,
+                style: StrokeStyle::Solid,
+                provenance: SourceProvenance::default(),
+            });
+        }
+        let issues = lint_scene(&s);
+        for id in ["line0", "line1"] {
+            assert!(
+                issues.iter().any(|d| d.code == DiagnosticCode::Collision
+                    && d.target.as_deref() == Some(&format!("dim <-> {id}"))),
+                "{issues:?}"
+            );
+        }
+    }
+
+    #[test]
     fn oriented_dimension_collision_and_closed_outline() {
         let mut s = empty_scene();
         s.graphics
@@ -5443,7 +5482,7 @@ mod tests {
         let mid_deg = if side > 0.0 { 270.0 } else { 90.0 };
         s.graphics.push(dim);
         s.graphics.push(SceneGraphic::Arc {
-            id: "door_1_swing".into(),
+            id: "d1_swing".into(),
             layer: "SWING".into(),
             center: [tc[0], cy],
             radius: 30.0,
@@ -5459,7 +5498,7 @@ mod tests {
         assert!(
             issues.iter().any(|d| d.code == DiagnosticCode::Crossing
                 && d.severity == Severity::Warning
-                && d.target.as_deref() == Some("dim_t <-> door_1")),
+                && d.target.as_deref() == Some("dim_t <-> d1")),
             "{issues:?}"
         );
         assert!(
@@ -5467,8 +5506,8 @@ mod tests {
             "{issues:?}"
         );
 
-        s.graphics[1] = SceneGraphic::Line {
-            id: "door_1_leaf".into(),
+        s.graphics.push(SceneGraphic::Line {
+            id: "d1_leaf".into(),
             layer: "DOORS".into(),
             p0: [tc[0], tc[1] + side * 0.5],
             p1: [tc[0], tc[1] + side * 20.0],
@@ -5476,12 +5515,15 @@ mod tests {
             stroke_width: 2.0,
             style: StrokeStyle::Solid,
             provenance: SourceProvenance::default(),
-        };
+        });
         let issues = lint_scene(&s);
+        assert!(issues.iter().any(|d| d.code == DiagnosticCode::Crossing
+            && d.severity == Severity::Warning
+            && d.target.as_deref() == Some("dim_t <-> d1")));
         assert!(
             issues.iter().any(|d| d.code == DiagnosticCode::Collision
                 && d.severity == Severity::Error
-                && d.target.as_deref() == Some("dim_t <-> door_1_leaf")),
+                && d.target.as_deref() == Some("dim_t <-> d1")),
             "{issues:?}"
         );
     }

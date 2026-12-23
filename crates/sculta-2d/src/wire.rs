@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sculta_core::lint::{Diagnostic, DiagnosticCode, Location, Rect2D, Severity};
+use sculta_scene2d::lint::has_required_marker;
 use sculta_scene2d::{
     FontInkMeasurer, FontRegistry, NodeKind, Scene2D, SceneNode, SourceProvenance, TextLayout,
     TextMeasurer, ThemeTokens,
@@ -247,7 +248,7 @@ fn prepare_wire_diagram(
                 if synthesize_required_markers
                     && node.extra_args.get("required") == Some(&Value::Bool(true))
                     && !node.label.is_empty()
-                    && !node.label.ends_with('*')
+                    && !has_required_marker(&node.label, node.sublabel.as_deref())
                 {
                     let candidate = format!("{} *", node.label);
                     let fits = if node.fixed_w.is_none() && node.fixed_h.is_none() {
@@ -857,11 +858,17 @@ fn decorate_wire_scene(
                     node.presentation.dismissible = Some(*b);
                 }
             }
-            NodeKind::FormField
-                if src.extra_args.get("required") == Some(&Value::Bool(true))
-                    && !node.label.contains('*')
-                    && !node.sublabel.as_deref().is_some_and(|s| s.contains('*')) =>
-            {
+            NodeKind::FormField if has_required_marker(&src.label, src.sublabel.as_deref()) => {
+                // Text shaping trims trailing spaces. Restore authored text where
+                // shaping did not introduce a necessary line wrap.
+                if node.label == src.label.trim_end() {
+                    node.label.clone_from(&src.label);
+                }
+                if node.sublabel.as_deref() == src.sublabel.as_deref().map(str::trim_end) {
+                    node.sublabel.clone_from(&src.sublabel);
+                }
+            }
+            NodeKind::FormField if src.extra_args.get("required") == Some(&Value::Bool(true)) => {
                 let Some(ink) = ink else {
                     continue;
                 };

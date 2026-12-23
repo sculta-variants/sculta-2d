@@ -260,6 +260,12 @@ fn local_text_ink(node: &SceneNode, fonts: Option<&FontInkMeasurer>) -> Option<V
     Some(result)
 }
 
+/// A visible star in either authored field line already communicates required state.
+#[must_use]
+pub fn has_required_marker(label: &str, sublabel: Option<&str>) -> bool {
+    label.contains('*') || sublabel.is_some_and(|text| text.contains('*'))
+}
+
 impl FontInkMeasurer {
     /// Guarded node-local header ink, excluding fixed screen/modal chrome.
     /// Recompute after changing the header origin, content, or typography.
@@ -276,8 +282,7 @@ impl FontInkMeasurer {
     #[must_use]
     pub fn required_marker(&self, node: &SceneNode) -> Option<crate::RequiredMarker> {
         if node.kind != NodeKind::FormField
-            || node.label.contains('*')
-            || node.sublabel.as_deref().is_some_and(|s| s.contains('*'))
+            || has_required_marker(&node.label, node.sublabel.as_deref())
         {
             return None;
         }
@@ -2253,6 +2258,9 @@ impl Ink<'_> {
 
 /// Test a proposed room or corridor header against the same painted shapes as strict
 /// lint. Set the candidate's local origin and refresh its ink first. Nodes need not move.
+/// This checks paint and containment only. To match strict lint, also test title ink
+/// against other annotation ink (dimensions, labels and markers). The plan pack pairs
+/// this with local_ink_clear_of using the scene's dimension text boxes.
 #[must_use]
 pub fn room_title_is_clear(
     node: &SceneNode,
@@ -2301,6 +2309,12 @@ fn identical_measurement(a: &SceneGraphic, b: &SceneGraphic) -> bool {
         ) => ka == kb && la == lb && sa == sb && ((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0)),
         _ => false,
     }
+}
+
+fn door_id(id: &str) -> &str {
+    id.strip_suffix("_swing")
+        .or_else(|| id.strip_suffix("_leaf"))
+        .unwrap_or(id)
 }
 
 fn annotation_lints(
@@ -2461,31 +2475,19 @@ fn annotation_lints(
         for other in paint.locate_in_envelope_intersecting(&item.envelope()) {
             let obj = other.id;
             if a.obstructed(obj) {
-                if a.kind == Dimension && obj.role == Surface::Swing {
-                    let door = obj.id.strip_suffix("_swing").unwrap_or(obj.id);
-                    record(
-                        a.name(),
-                        door.to_owned(),
-                        a.line.max(obj.line),
-                        item.rect,
-                        other.rect,
-                        true,
-                    );
-                } else {
-                    let name = if obj.role == Surface::Frame {
-                        format!("{}.frame", obj.id)
-                    } else {
-                        obj.id.to_owned()
-                    };
-                    record(
-                        a.name(),
-                        name,
-                        a.line.max(obj.line),
-                        item.rect,
-                        other.rect,
-                        false,
-                    );
-                }
+                let name = match obj.role {
+                    Surface::Frame => format!("{}.frame", obj.id),
+                    Surface::Door | Surface::Swing => door_id(obj.id).to_owned(),
+                    _ => obj.id.to_owned(),
+                };
+                record(
+                    a.name(),
+                    name,
+                    a.line.max(obj.line),
+                    item.rect,
+                    other.rect,
+                    a.kind == Dimension && obj.role == Surface::Swing,
+                );
             }
         }
     }
@@ -2505,10 +2507,7 @@ fn annotation_lints(
         for other in paint.locate_in_envelope_intersecting(&item.envelope()) {
             let b = other.id;
             if matches!(b.role, Surface::Door | Surface::Swing) && b.paint.hits(&strip) {
-                let door =
-                    b.id.strip_suffix("_swing")
-                        .or_else(|| b.id.strip_suffix("_leaf"))
-                        .unwrap_or(b.id);
+                let door = door_id(b.id);
                 record(
                     a.id.to_owned(),
                     door.to_owned(),

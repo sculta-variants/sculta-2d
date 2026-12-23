@@ -191,12 +191,14 @@ impl HananAStarRouter {
                     penalties: &penalties,
                     weights: &weights,
                 };
-                route_single_edge(&ctx, &mut scratch).unwrap_or_else(|| {
-                    let fb = fallback_router.route_all(&[], std::slice::from_ref(req), cfg);
-                    fb.into_iter()
-                        .next()
-                        .map_or_else(|| vec![prep.p_src, prep.p_dst], |e| e.points)
-                })
+                preferred_fan_path(&ctx, &polylines)
+                    .or_else(|| route_single_edge(&ctx, &mut scratch))
+                    .unwrap_or_else(|| {
+                        let fb = fallback_router.route_all(&[], std::slice::from_ref(req), cfg);
+                        fb.into_iter()
+                            .next()
+                            .map_or_else(|| vec![prep.p_src, prep.p_dst], |e| e.points)
+                    })
             };
 
             let poly = ensure_valid_polyline(poly, req, prep, &fallback_router, cfg);
@@ -360,6 +362,8 @@ struct PreparedRequest {
     /// Secondary fan-out / fan-in rail coordinates for shared ports.
     fan_rail_x: Vec<f64>,
     fan_rail_y: Vec<f64>,
+    /// Preferred normal coordinate of a distributed face's turn, per end.
+    turn_rails: [Option<f64>; 2],
     /// Quantized Manhattan distance for deterministic routing order.
     manhattan_q: u64,
 }
@@ -412,8 +416,13 @@ fn prepare_requests(
     // Three or more slots need an extra normal rail for the interior
     // lanes. Their tangential separation is already provided at the face.
     let mut slots = BTreeMap::new();
-    for &(node, port, _) in port_groups.keys() {
-        *slots.entry((node, port)).or_insert(0usize) += 1;
+    // Distributed slots already encode the opposite-tangent order (including
+    // all tie breaks). Recover that rank from the face, independent of direction.
+    for &(node, port, point) in port_groups.keys() {
+        slots
+            .entry((node, port))
+            .or_insert_with(Vec::new)
+            .push(point);
     }
 
     let mut prepared: Vec<PreparedRequest> = requests
@@ -442,7 +451,7 @@ fn prepare_requests(
                 let mut limit = stub_len;
                 if slots
                     .get(&(end.node_id, end.side.as_str()))
-                    .is_some_and(|&n| n >= 3)
+                    .is_some_and(|points| points.len() >= 3)
                 {
                     limit = limit.min(clearance.max(10.0));
                 }
@@ -493,14 +502,32 @@ fn prepare_requests(
             // distributed ports. They are optional highways, never forced jogs.
             let mut bus_rail_x = Vec::new();
             let mut bus_rail_y = Vec::new();
-            for (end, branch) in [(src_end, s_stub), (dst_end, t_stub)] {
-                let count = slots
-                    .get(&(end.node_id, end.side.as_str()))
-                    .copied()
-                    .unwrap_or(1);
-                let [dx, dy] = end.side.outward_normal();
-                if count < 3 {
+            let mut turn_rails = [None; 2];
+            for (idx, end, branch, opposite) in
+                [(0, src_end, s_stub, p_dst), (1, dst_end, t_stub, p_src)]
+            {
+                let Some(face) = slots.get(&(end.node_id, end.side.as_str())) else {
                     continue;
+                };
+                let count = face.len();
+                if count < 3 || bus_spacing <= EPS || end.side == PortSide::Center {
+                    continue;
+                }
+                let [dx, dy] = end.side.outward_normal();
+                let axis = usize::from(dy != 0.0);
+                let tangent = 1 - axis;
+                let delta = opposite[tangent] - end.pt[tangent];
+                if delta.abs() > EPS
+                    && let Ok(rank) = face.binary_search(&end.pt.map(quantize_signed))
+                {
+                    let k = if delta > 0.0 { count - 1 - rank } else { rank };
+                    let rail = branch[axis] + [dx, dy][axis] * bus_spacing * 0.5 * k as f64;
+                    turn_rails[idx] = Some(rail);
+                    if axis == 0 {
+                        bus_rail_x.push(rail);
+                    } else {
+                        bus_rail_y.push(rail);
+                    }
                 }
                 for lane in 1..count.min(5) {
                     let offset = lane as f64 * bus_spacing * 0.5;
@@ -531,6 +558,7 @@ fn prepare_requests(
                 bus_rail_y,
                 fan_rail_x: Vec::new(),
                 fan_rail_y: Vec::new(),
+                turn_rails,
                 manhattan_q: quantize_cost(manhattan),
             }
         })
@@ -2479,6 +2507,76 @@ struct GridAnchor {
     dir: Dir,
     bridge: Vec<[f64; 2]>,
     inflated_clear: bool,
+}
+
+// Try the rank-selected Z before A*. Blocked turns, frame-hugging lanes and
+// conflicts still use the ordinary grid with all fallback rails available.
+fn preferred_fan_path(ctx: &AStarContext<'_>, routed: &[Vec<[f64; 2]>]) -> Option<Vec<[f64; 2]>> {
+    let p = ctx.prep;
+    let rail = match p.turn_rails {
+        [None, None] => return None,
+        [Some(r), None] | [None, Some(r)] => r,
+        [Some(a), Some(b)] => (a + b) * 0.5,
+    };
+    let normal = p.s_side.outward_normal();
+    let axis = usize::from(normal[1] != 0.0);
+    // A frame border can occupy the preferred lane. A single mirrored
+    // fallback across its clearance band preserves the same rank spacing.
+    let step = match p.turn_rails {
+        [Some(_), None] => normal[axis],
+        [None, Some(_)] => -normal[axis],
+        _ => 0.0,
+    };
+    let across = rail + step * 2.0 * ctx.frame_costs.band;
+    fan_path_at(ctx, routed, axis, normal[axis], rail).or_else(|| {
+        if step == 0.0 || ctx.frame_costs.frames.is_empty() {
+            return None;
+        }
+        fan_path_at(ctx, routed, axis, normal[axis], across)
+    })
+}
+
+fn fan_path_at(
+    ctx: &AStarContext<'_>,
+    routed: &[Vec<[f64; 2]>],
+    axis: usize,
+    direction: f64,
+    rail: f64,
+) -> Option<Vec<[f64; 2]>> {
+    let p = ctx.prep;
+    if !rail.is_finite()
+        || p.port_flush_blocked
+        || p.has_s_fan
+        || p.has_t_fan
+        || direction == 0.0
+        || p.t_side.outward_normal()[axis] != -direction
+        || (rail - p.s_branch[axis]) * direction < -EPS
+        || (p.t_branch[axis] - rail) * direction < -EPS
+    {
+        return None;
+    }
+    let mut path = vec![p.p_src, p.p_src, p.p_dst, p.p_dst];
+    path[1][axis] = rail;
+    path[2][axis] = rail;
+    for w in path.windows(2) {
+        if ctx.frame_costs.cost(w[0], w[1]) > EPS
+            || !segment_clear_of_obstacles(
+                w[0],
+                w[1],
+                ctx.obstacles,
+                &ctx.req.source.node_id,
+                &ctx.req.target.node_id,
+                true,
+            )
+            || routed.iter().flat_map(|line| line.windows(2)).any(|t| {
+                segments_properly_cross(w[0], w[1], t[0], t[1])
+                    || shared_rail(w[0], w[1], t[0], t[1]) > EPS
+            })
+        {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 fn route_single_edge(ctx: &AStarContext<'_>, scratch: &mut AStarScratch) -> Option<Vec<[f64; 2]>> {

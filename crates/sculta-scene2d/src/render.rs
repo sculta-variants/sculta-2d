@@ -250,7 +250,13 @@ pub fn compute_dimension_geometry(graphic: &SceneGraphic) -> Option<DimensionGeo
     }
     let (ux, uy) = (dx / len, dy / len);
     let measured;
-    let lines = if label_ink.is_empty() {
+    // Cached ink must cover exactly the painted lines, including after deserialization.
+    let lines = if label_ink.is_empty()
+        || label_ink.len()
+            != cosmic_text::LineIter::new(label)
+                .filter(|(range, _)| !label[range.clone()].trim().is_empty())
+                .count()
+    {
         #[cfg(feature = "bundled-fonts")]
         let fonts = crate::lint::bundled_ink_measurer();
         #[cfg(not(feature = "bundled-fonts"))]
@@ -1093,9 +1099,14 @@ fn render_graphic_svg(out: &mut String, graphic: &SceneGraphic, sans_attr: &str,
             style,
             ..
         } => {
+            let cap = if matches!(layer.as_str(), "DOORS" | "WINDOWS") && id.ends_with("_break") {
+                "butt"
+            } else {
+                "round"
+            };
             let _ = writeln!(
                 out,
-                "    <line data-sculta-id=\"{}\" data-layer=\"{}\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\"{}/>",
+                "    <line data-sculta-id=\"{}\" data-layer=\"{}\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\"{}/>",
                 escape_xml(id),
                 escape_xml(layer),
                 format_num(p0[0]),
@@ -1346,13 +1357,14 @@ fn render_graphic_svg(out: &mut String, graphic: &SceneGraphic, sans_attr: &str,
 /// default `IBM Plex Sans` / `JetBrains Mono` family stacks.
 #[must_use]
 pub fn render_svg(scene: &Scene2D) -> String {
-    render_svg_with_families(scene, "IBM Plex Sans", "JetBrains Mono")
+    render_svg_with_families(scene, "IBM Plex Sans", "JetBrains Mono", false)
 }
 
 pub(crate) fn render_svg_with_families(
     scene: &Scene2D,
     sans_family: &str,
     mono_family: &str,
+    proof: bool,
 ) -> String {
     let (sans_attr, mono_attr) = font_family_attrs(sans_family, mono_family);
     let tokens = ThemeTokens::for_theme(scene.theme);
@@ -1414,8 +1426,14 @@ pub(crate) fn render_svg_with_families(
         "      <path d=\"M 10 1 L 0 5 L 10 9 z\" fill=\"{arrow_hex}\"/>"
     );
     let _ = writeln!(out, "    </marker>");
-    if scene.theme == ThemeId::Blueprint {
-        let grid_hex = hex_rgb(tokens.accent);
+    // The backdrop is opaque. Blend once, avoiding an isolated full-canvas layer.
+    let grid_hex = hex_rgb(std::array::from_fn(|i| {
+        (0.14 * f64::from(tokens.accent[i]) + 0.86 * f64::from(tokens.background[i])).round() as u8
+    }));
+    // resvg samples a tiled pattern at every pixel. Emit its sparse strokes
+    // directly for proofs, keeping expansion bounded on very large canvases.
+    let direct_grid = proof && safe_w + safe_h <= 24.0 * 4096.0;
+    if scene.theme == ThemeId::Blueprint && !direct_grid {
         let _ = writeln!(
             out,
             "    <pattern id=\"sculta-bp-grid\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\">"
@@ -1432,10 +1450,26 @@ pub(crate) fn render_svg_with_families(
         "  <rect x=\"0\" y=\"0\" width=\"{w_str}\" height=\"{h_str}\" fill=\"{bg_hex}\"/>"
     );
 
-    if scene.theme == ThemeId::Blueprint {
+    if scene.theme == ThemeId::Blueprint && direct_grid {
+        // The tile clips the outer half of its 0.6-unit top and left strokes.
+        let _ = writeln!(out, "  <g fill=\"{grid_hex}\">");
+        for x in (0..safe_w.ceil() as usize).step_by(24) {
+            let _ = writeln!(
+                out,
+                "    <rect x=\"{x}\" width=\"0.3\" height=\"{h_str}\"/>"
+            );
+        }
+        for y in (0..safe_h.ceil() as usize).step_by(24) {
+            let _ = writeln!(
+                out,
+                "    <rect y=\"{y}\" width=\"{w_str}\" height=\"0.3\"/>"
+            );
+        }
+        let _ = writeln!(out, "  </g>");
+    } else if scene.theme == ThemeId::Blueprint {
         let _ = writeln!(
             out,
-            "  <rect id=\"sculta-blueprint-grid\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"url(#sculta-bp-grid)\" opacity=\"0.14\"/>"
+            "  <rect id=\"sculta-blueprint-grid\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"url(#sculta-bp-grid)\"/>"
         );
     }
 
@@ -1610,7 +1644,8 @@ pub fn render_png_proof(
         let verified =
             verify_font_registry(fonts).map_err(|e| RenderError::NoUsableFonts(e.to_string()))?;
         let fontdb = verified.build_usvg_fontdb();
-        let svg = render_svg_with_families(scene, &verified.sans_family, &verified.mono_family);
+        let svg =
+            render_svg_with_families(scene, &verified.sans_family, &verified.mono_family, true);
         let opt = usvg::Options {
             font_family: verified.sans_family,
             fontdb,
@@ -1623,7 +1658,10 @@ pub fn render_png_proof(
             fontdb: Arc::new(usvg::fontdb::Database::new()),
             ..usvg::Options::default()
         };
-        (opt, render_svg(scene))
+        (
+            opt,
+            render_svg_with_families(scene, "IBM Plex Sans", "JetBrains Mono", true),
+        )
     };
 
     let tree =

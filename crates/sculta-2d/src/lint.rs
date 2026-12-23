@@ -430,8 +430,12 @@ pub(crate) fn terminal_diagnostics(scene: &Scene2D) -> Vec<Diagnostic> {
     }
     let mut out = Vec::new();
     for ((node, side), mut ends) in ports {
+        const MARKER_WIDTH: f64 = 7.0;
+        if !ends.iter().any(|end| end.inbound) {
+            continue;
+        }
         ends.sort_by_key(|end| &end.edge.id);
-        let mut conflict = None;
+        let mut conflict: Option<(&End<'_>, &End<'_>, bool, f64)> = None;
         for (i, a) in ends.iter().enumerate() {
             for b in &ends[..i] {
                 if a.edge.id == b.edge.id {
@@ -439,7 +443,11 @@ pub(crate) fn terminal_diagnostics(scene: &Scene2D) -> Vec<Diagnostic> {
                 }
                 let gap = (a.point[0] - b.point[0]).hypot(a.point[1] - b.point[1]);
                 let mixed = (a.inbound && b.outbound) || (b.inbound && a.outbound);
-                if gap < 0.01 && (conflict.is_none() || mixed) {
+                if gap < MARKER_WIDTH
+                    && conflict.as_ref().is_none_or(|&(_, _, old_mixed, old_gap)| {
+                        gap < old_gap || (gap == old_gap && mixed && !old_mixed)
+                    })
+                {
                     conflict = Some((a, b, mixed, gap));
                 }
             }
@@ -460,11 +468,11 @@ pub(crate) fn terminal_diagnostics(scene: &Scene2D) -> Vec<Diagnostic> {
                     bbox: None,
                 }),
                 message: format!(
-                    "Port `{node}.{side}` has coincident {role} terminals on `{}` and `{}`.",
+                    "Port `{node}.{side}` has insufficient arrow clearance between {role} terminals on `{}` and `{}`.",
                     b.edge.id, a.edge.id
                 ),
                 measured: Some(gap),
-                limit: Some(0.01),
+                limit: Some(MARKER_WIDTH),
                 hint: Some("Choose another side or enlarge the usable port face.".into()),
             });
         }
